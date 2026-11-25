@@ -955,23 +955,55 @@ function runPsFile(scriptFile, extraArgs = []) {
   })
 }
 
+// ── 登录兜底还原（RunOnce）────────────────────────────────────
+// HideIcons=1 是跨重启持久的系统设置，只有壳知道要还回去。真实关机时壳与助手被系统
+// 直接杀掉、来不及还原（2026-11-23 23:53:46 实证），壳又没自启 → 下次开机空桌面。
+// 图标被本壳隐藏期间登记一条 RunOnce：系统下次登录只执行一次并自动清除，
+// 由助手 --once icons.recover 还「上一轮登录遗留」的图标；正常还原时撤掉。
+const RUNONCE_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce'
+const RUNONCE_NAME = 'DesktopShellIconRestore'
+let iconRecoverChain = Promise.resolve()
+
+/** 登记 / 撤销登录兜底。登记幂等；助手不存在时无法兜底，直接跳过 */
+function setIconRecoverHook(enabled) {
+  const helper = path.join(TOOLS_DIR, 'DesktopSvc.exe')
+  if (enabled && !fs.existsSync(helper)) return iconRecoverChain
+  // 串行执行：hide→add 与 show→delete 必须按调用顺序落库，乱序会让登记状态与图标实际状态相反
+  iconRecoverChain = iconRecoverChain
+    .then(() => new Promise((resolve) => {
+      const args = enabled
+        ? ['add', RUNONCE_KEY, '/v', RUNONCE_NAME, '/t', 'REG_SZ', '/f', '/d',
+          `"${helper}" --once icons.recover --state-dir "${DATA_DIR}"`]
+        : ['delete', RUNONCE_KEY, '/v', RUNONCE_NAME, '/f']
+      execFile('reg', args, { windowsHide: true, timeout: 5000 }, () => resolve())
+    }))
+    .catch(() => {})
+  return iconRecoverChain
+}
+
 // 图标显隐统一入口：优先常驻 helper（毫秒级），失败回退 PowerShell
 // 保持 -Out 文件契约不变，现有读取逻辑无需改动
 async function runDesktopTool(args) {
+  const action = args[1] || 'state'
+  // 图标将被本壳隐藏：先登记登录兜底（宁可多登记，一次性的 RunOnce 只在上一轮遗留时才动作）
+  if (action === 'hide') setIconRecoverHook(true)
   if (desktopService.isEnabled()) {
-    const action = args[1] || 'state'
     try {
       const res = await desktopService.callAction(action)
       const outIdx = args.indexOf('-Out')
       if (outIdx >= 0 && args[outIdx + 1]) {
         fs.writeFileSync(args[outIdx + 1], JSON.stringify(res), 'utf8')
       }
+      // 图标已还回去：兜底登记随之撤销
+      if (action === 'show') setIconRecoverHook(false)
       return JSON.stringify(res)
     } catch (e) {
       bootLog('helper fallback(' + action + '): ' + String((e && e.message) || e))
     }
   }
-  return runPsFile(toolFile('desktop-takeover.ps1'), args)
+  const out = await runPsFile(toolFile('desktop-takeover.ps1'), args)
+  if (action === 'show') setIconRecoverHook(false)
+  return out
 }
 
 function parseNotifyOutput(outFile) {
@@ -1655,6 +1687,9 @@ app.whenReady().then(async () => {
         bootLog('startup: restored leftover hidden desktop icons')
       }
     }
+    // 登录兜底登记与本轮实际状态对齐：壳没在隐藏图标就不留登记；接管遗留则补登记
+    const s1 = loadSettings()
+    setIconRecoverHook(!!(s1.takeover || s1.passthroughIcons))
   } catch {}
   createWindow()
   bootLog('window created')

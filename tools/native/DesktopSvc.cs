@@ -152,6 +152,11 @@ namespace DesktopShell
                 case "audio.get":
                     result = Json.Serialize(Audio.Snapshot());
                     break;
+                case "icons.recover":
+                    // 登录兜底（RunOnce 调用）：真实关机时壳与助手被系统直接杀掉、来不及还原，
+                    // HideIcons=1 跨重启残留而壳又没自启 → 空桌面。只还「本次登录之前遗留」的隐藏。
+                    result = Json.Serialize(StateStore.RecoverAtLogon(_stateDir));
+                    break;
                 case "audio.mute":
                     result = Json.Serialize(Audio.ToggleMute());
                     break;
@@ -830,6 +835,81 @@ namespace DesktopShell
             state.unclean = false;
             Write(dir, state);
         }
+
+        /// <summary>
+        /// 登录兜底还原：只处理「是本服务隐藏、且是本次登录之前遗留」的图标。
+        /// 判定用 helper-state.json 的 updated 对比本次登录起点（explorer 启动时间）：
+        /// 自启的壳如果已在本轮登录内重新隐藏，updated 必然晚于登录起点 → 不动，不与壳抢状态。
+        /// </summary>
+        internal static Dictionary<string, object> RecoverAtLogon(string dir)
+        {
+            SessionState state = Read(dir);
+            bool owned = state.owned && state.hidden;
+            bool stale = IsFromPreviousLogon(state.updated);
+            bool restored = false;
+            if (owned && stale)
+            {
+                Program.Log("recover at logon: icons left hidden by previous logon, restoring");
+                Icons.SetVisible(true);
+                Thread.Sleep(60);
+                state.owned = false;
+                state.hidden = false;
+                Write(dir, state);
+                restored = true;
+            }
+            else
+            {
+                Program.Log("recover at logon: nothing to restore (owned=" + owned + ", stale=" + stale + ")");
+            }
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            result["ok"] = true;
+            result["restored"] = restored;
+            result["hidden"] = Icons.Snapshot()["hidden"];
+            return result;
+        }
+
+        /// <summary>状态是否早于本次登录。时间戳损坏时按遗留处理（宁可见不可丢）</summary>
+        private static bool IsFromPreviousLogon(string updated)
+        {
+            DateTime written;
+            if (!DateTime.TryParseExact(updated, "yyyy-MM-ddTHH:mm:ss.fff",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out written))
+            {
+                return true;
+            }
+            DateTime logonStart = LogonStartTime();
+            return logonStart == DateTime.MinValue || written < logonStart;
+        }
+
+        /// <summary>本次登录起点：取最早的 explorer 启动时间（注销重登也会更新）；取不到退回系统启动时间</summary>
+        private static DateTime LogonStartTime()
+        {
+            DateTime earliest = DateTime.MaxValue;
+            try
+            {
+                foreach (Process p in Process.GetProcessesByName("explorer"))
+                {
+                    using (p)
+                    {
+                        try
+                        {
+                            if (p.StartTime < earliest) earliest = p.StartTime;
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            if (earliest != DateTime.MaxValue) return earliest;
+            // 没找到 explorer（极少见）：用系统运行时长推算启动时间；再失败返回 MinValue = 视为遗留
+            ulong ticks = GetTickCount64();
+            if (ticks == 0) return DateTime.MinValue;
+            return DateTime.Now - TimeSpan.FromMilliseconds(ticks);
+        }
+
+        [DllImport("kernel32")]
+        private static extern ulong GetTickCount64();
     }
 
     /// <summary>Windows 默认输出设备音量：直接走 Core Audio，不模拟多媒体键。</summary>
