@@ -661,6 +661,11 @@ async function raiseShellOverDesktop() {
   }
   if (!desktopPeekActive || !win || win.isDestroyed()) return
   try {
+    // 旧缺陷：这里直接用 res 却从未取值（实测日志：res is not defined），兜底分支从未生效过。
+    // hwnd 声明在上面的 try 块内，这里取不到，需要重新取一次。
+    if (!desktopService.isEnabled()) throw new Error('helper disabled')
+    const hwnd = Number(win.getNativeWindowHandle().readBigInt64LE(0))
+    const res = await desktopService.callAction('raise', hwnd)
     if (!res || res.ok !== true || res.raised !== true) throw new Error('raise rejected')
     return
   } catch (e) {
