@@ -379,6 +379,10 @@ namespace DesktopShell
                         if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
                         result = ShellLayer.Raise(Convert.ToInt64(req["value"]));
                         break;
+                    case "desk.lower":
+                        if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
+                        result = ShellLayer.LowerDesktop(Convert.ToInt64(req["value"]));
+                        break;
                     case "icons.hide":
                         Icons.SetVisible(false);
                         // 等视图重新排布后再取快照，避免 itemCount 短暂为 0
@@ -769,6 +773,9 @@ namespace DesktopShell
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr h);
 
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr h);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
@@ -796,6 +803,40 @@ namespace DesktopShell
             // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
             bool ok = SetWindowPos(shell, anchor, 0, 0, 0, 0, 0x0013);
             return new Dictionary<string, object> { { "raised", ok }, { "desk", desk.ToInt64() } };
+        }
+
+        /// <summary>系统「显示桌面」时把 Progman / WorkerW 抬到了壳上面：把它们按原相对顺序放回 Z 序最底部，
+        /// 壳留在原位（应用之下、桌面之上）。这样回应用时没有东西挡在前面，不会闪。</summary>
+        internal static Dictionary<string, object> LowerDesktop(long shellHwnd)
+        {
+            IntPtr shell = new IntPtr(shellHwnd);
+            // 句柄无效时枚举里遇不到壳，会把所有桌面窗口误判成「在壳上面」而乱动，必须先拦住
+            if (!IsWindow(shell)) throw new ArgumentException("invalid hwnd");
+            List<IntPtr> desks = new List<IntPtr>(); // 自上而下
+            bool covered = false;
+            bool shellSeen = false;
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                if (h == shell) { shellSeen = true; return false; }
+                StringBuilder sb = new StringBuilder(64);
+                GetClassName(h, sb, 64);
+                if (sb.ToString() != "Progman" && sb.ToString() != "WorkerW") return true;
+                if (!IsWindowVisible(h)) return true;
+                desks.Add(h);
+                if (!shellSeen) covered = true; // 壳还没出现就先遇到了桌面窗口 = 桌面窗口在壳上面
+                return true;
+            }, IntPtr.Zero);
+            int lowered = 0;
+            if (covered)
+            {
+                // 自上而下依次沉底：后沉的排在更下面，最终相对顺序与原来一致
+                foreach (IntPtr h in desks)
+                {
+                    // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE，HWND_BOTTOM
+                    if (SetWindowPos(h, new IntPtr(1), 0, 0, 0, 0, 0x0013)) lowered++;
+                }
+            }
+            return new Dictionary<string, object> { { "covered", covered }, { "lowered", lowered } };
         }
     }
 

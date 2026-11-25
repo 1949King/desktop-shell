@@ -507,6 +507,7 @@ let shellWasMinimized = false
 // 所以把壳抬回桌面窗口之上即可（见 raiseShellOverDesktop），不需要「最小化→还原」；那条路只在壳
 // 真被最小化或助手不可用时保留为兜底。
 let desktopPeekActive = false
+let peekDesktopLowered = false // 本轮进桌面走的是「把桌面窗口放回底部」，结束时无需校正层级
 let shellRepairing = false
 // 本轮「显示桌面」期间是否做过「最小化→还原」重建；结束时据此决定要不要再重建一次
 let peekShellRepaired = false
@@ -586,6 +587,12 @@ function handleForegroundClass(cls, hwnd) {
   const layerOnly = !peekShellRepaired && !!win && !win.isDestroyed() && win.isVisible() && !win.isMinimized()
   bootLog('desktop peek end: ' + (layerOnly ? 'layer only' : 'repair shell surface') + ' (fg=' + cls + ')')
   if (layerOnly) {
+    // 进桌面时走的是「把桌面窗口放回底部」：壳的层级和合成面都没被动过，这里什么都不用做。
+    if (peekDesktopLowered) {
+      peekDesktopLowered = false
+      rehideNativeIconsWhenShellBack()
+      return
+    }
     nudgeComposite()
     sinkBelowApps()
     rehideNativeIconsWhenShellBack()
@@ -604,6 +611,7 @@ function enterDesktopPeek(source) {
   if (desktopPeekActive) return
   desktopPeekActive = true
   peekShellRepaired = false
+  peekDesktopLowered = false
   if (!win || win.isDestroyed()) {
     showNativeIconsWhileShellHidden()
     return
@@ -615,7 +623,7 @@ function enterDesktopPeek(source) {
   }
   bootLog('desktop peek (' + source + '): bring shell back over native desktop')
   // 三指下滑这类手势只最小化当前窗口：系统把桌面窗口(WorkerW)抬到壳上面盖住它，壳自己没被最小化。
-  // 此时只抬层级即可：无还原动画、不抢焦点，也没有「最小化→还原」那几百毫秒延迟。
+  // 此时让壳重新露出即可：无还原动画、不抢焦点，也没有「最小化→还原」那几百毫秒延迟。
   if (win.isVisible() && !win.isMinimized()) {
     raiseShellOverDesktop()
     return
@@ -624,14 +632,26 @@ function enterDesktopPeek(source) {
   repairShellSurface()
 }
 
-/** 壳没被最小化、只是被系统抬起的桌面窗口(WorkerW / Progman)盖住时：把壳插到最上面的桌面窗口之上。
- *  不激活、不改尺寸，没有还原动画，也不抢焦点。助手不可用时回退到「最小化→还原」重建。 */
+/** 壳没被最小化、只是被系统抬起的桌面窗口(WorkerW / Progman)盖住时，让壳重新露出来。
+ *  首选「把桌面窗口放回底部」：壳留在原位（应用之下），回应用时没有东西挡在前面，不会闪；
+ *  不可用时退而把壳抬到桌面窗口之上；再不行回退到「最小化→还原」重建。全程不抢焦点。 */
 async function raiseShellOverDesktop() {
   if (!win || win.isDestroyed()) return
   try {
     if (!desktopService.isEnabled()) throw new Error('helper disabled')
     const hwnd = Number(win.getNativeWindowHandle().readBigInt64LE(0))
-    const res = await desktopService.callAction('raise', hwnd)
+    const low = await desktopService.callAction('lower', hwnd)
+    if (low && low.ok === true && low.covered === false) return // 桌面窗口没盖住壳，不用动
+    if (low && low.ok === true && low.lowered > 0) {
+      peekDesktopLowered = true
+      return
+    }
+    throw new Error('desktop windows not lowered')
+  } catch (e) {
+    bootLog('desktop peek: lower via helper failed, fallback to raise (' + ((e && e.message) || e) + ')')
+  }
+  if (!desktopPeekActive || !win || win.isDestroyed()) return
+  try {
     if (!res || res.ok !== true || res.raised !== true) throw new Error('raise rejected')
     return
   } catch (e) {

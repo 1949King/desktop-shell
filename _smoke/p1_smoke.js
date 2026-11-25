@@ -102,6 +102,12 @@ async function main() {
   const fg = await connectOnce('fg')
   check('P1-6 fg 返回前台窗口类名', !!(fg && fg.result && typeof fg.result.cls === 'string'), JSON.stringify(fg && fg.result))
 
+  // desk.lower：进桌面首选路径（把被系统抬起的桌面窗口放回底部）。这里壳句柄无效，
+  // 助手必须拒绝（否则会误判「桌面窗口在壳上面」而乱动系统窗口），且不能有副作用。
+  const lower = await connectOnce('desk.lower', 1500, 0).catch((e) => ({ error: e.message }))
+  check('P1-6c desk.lower 拒绝无效句柄', !!(lower && lower.ok !== true && !lower.result),
+    JSON.stringify(lower && (lower.error || lower)))
+
   // shell.raise：把壳抬到最上面的桌面窗口之上（进桌面不出现的主修复路径）。
   // 这里用无效句柄只验证命令存在且能定位到桌面窗口，不动任何真实窗口的层级。
   const raise = await connectOnce('shell.raise', 1500, 0).catch((e) => ({ error: e.message }))

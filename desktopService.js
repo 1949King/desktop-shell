@@ -27,6 +27,7 @@ const ACTION_TO_CMD = {
   'volume-set': 'audio.set',
   'volume-mute': 'audio.mute',
   'raise': 'shell.raise',
+  'lower': 'desk.lower',
 }
 
 let exePath = ''

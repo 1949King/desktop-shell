@@ -88,6 +88,14 @@ function tickClock() {
 }
 setInterval(tickClock, 1000)
 tickClock()
+// 壳被应用盖住期间页面被系统节流，1 秒定时器可能几分钟才走一次，时钟停在旧时间；
+// 页面重新露出（visibilitychange）时立刻补走，不让用户看到慢几分钟的钟。
+let clockWidgetTick = null // 时钟卡片自己的 tick，由 renderClockWidget 赋值
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return
+  tickClock()
+  if (clockWidgetTick) clockWidgetTick()
+})
 
 /* ── Dock ────────────────────────────────────────────── */
 function renderDock() {
@@ -2234,6 +2242,7 @@ async function renderClockWidget(body) {
     if (r && !r.error) l.textContent = (r.lunarText || '') + ' · ' + (r.ganzhiYear || '')
   } catch {}
   clearInterval(clockTimer)
+  clockWidgetTick = tick
   clockTimer = setInterval(tick, 1000)
 }
 
