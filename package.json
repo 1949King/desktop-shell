@@ -1,0 +1,68 @@
+{
+  "name": "win-desktop-shell",
+  "version": "0.5.0",
+  "private": true,
+  "description": "Windows 桌面外壳：桌面层模式 + 鸿蒙大文件夹 + Niagara 列表 + 通知中心",
+  "author": "local",
+  "main": "main.js",
+  "scripts": {
+    "build:helper": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-helper.ps1",
+    "prestart": "npm run build:helper",
+    "start": "electron .",
+    "shot": "electron . --screenshot",
+    "dist": "npm run build:helper && electron-builder --win nsis"
+  },
+  "devDependencies": {
+    "electron": "^44.7.0",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "lunar-javascript": "^1.7.7"
+  },
+  "build": {
+    "appId": "com.local.desktopshell",
+    "productName": "DesktopShell",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "desktopService.js",
+      "preload.js",
+      "renderer/**/*",
+      "tools/**/*",
+      "package.json",
+      "!data/**",
+      "!dist/**",
+      "!**/*.md",
+      "!shot-*.png",
+      "!screenshot.png",
+      "!layer-test.png",
+      "!_smoke/**",
+      "!_udd/**"
+    ],
+    "electronDist": "node_modules/electron/dist",
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "桌面外壳"
+    },
+    "asar": false
+  }
+}

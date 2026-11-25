@@ -1,0 +1,19 @@
+# 依赖与构建产物
+node_modules/
+dist/
+
+# 运行期数据（设置、缓存、日志，含本机状态，不入库）
+data/
+
+# 测试用临时数据目录与旧版备份
+_ud-test/
+_udd/
+_root_backup/
+
+# 日志
+*.log
+
+# 调试截图（根目录）
+/shot-*.png
+/screenshot.png
+/layer-test.png

@@ -1,0 +1,3718 @@
+'use strict'
+
+/* 桌面外壳 v3 · Win11 + 鸿蒙平板
+   鼠标优先：边缘标签点击 / 边缘滚轮 / Alt+1·2·3 / 拖拽 都能开抽屉 */
+
+const $ = (sel) => document.querySelector(sel)
+const el = (tag, cls, html) => {
+  const node = document.createElement(tag)
+  if (cls) node.className = cls
+  if (html != null) node.innerHTML = html
+  return node
+}
+
+const state = { apps: [], categories: [], byCat: new Map(), settings: {} }
+const sys = { brightness: 50, volume: 50, muted: false }
+const PANEL_KEY = new URLSearchParams(location.search).get('panel') || ''
+
+/* ── 基础 ────────────────────────────────────────────── */
+function iconNode(app) {
+  const wrap = el('div', 'icon-slot')
+  if (app.icon) {
+    const img = new Image()
+    img.src = app.icon
+    img.draggable = false
+    img.alt = ''
+    wrap.appendChild(img)
+  } else if (app.name) {
+    // 无图标（如 UWP）：用首字母色块代替
+    const ch = app.name.trim().charAt(0)
+    const hue = [...app.name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7)
+    const tile = el('div', 'ph-letter', ch)
+    tile.style.background = `linear-gradient(140deg, hsl(${hue} 70% 58%), hsl(${(hue + 40) % 360} 70% 44%))`
+    wrap.appendChild(tile)
+  } else {
+    wrap.appendChild(el('div', 'ph'))
+  }
+  return wrap
+}
+
+function toast(text) {
+  const t = $('#toast')
+  t.textContent = text
+  t.classList.remove('hidden')
+  clearTimeout(toast._timer)
+  toast._timer = setTimeout(() => t.classList.add('hidden'), 1600)
+}
+
+async function launch(app) {
+  if (!app) return
+  if (app.uwp) {
+    const r = await window.desktop.launchUwp(app.uwp)
+    toast(r && r.ok ? `正在启动：${app.name}` : `启动失败：${(r && r.error) || '未知错误'}`)
+    if (r && r.ok) closePanelsForLaunch()
+    return
+  }
+  const res = await window.desktop.launch(app.path)
+  if (res && res.ok) {
+    window.desktop.rememberApp({ name: app.name, path: app.path, icon: app.icon || '' })
+    toast(`正在启动：${app.name}`)
+    setTimeout(refreshRecent, 700)
+    closePanelsForLaunch()
+  } else {
+    toast(`启动失败：${(res && res.error) || '未知错误'}`)
+  }
+}
+
+// 启动应用后收起打开的面板，否则应用被抽屉/列表挡住，看起来像"没打开"
+function closePanelsForLaunch() {
+  try { closeTrayPop() } catch {}
+  try {
+    if (typeof panel !== 'undefined' && panel.current) panel.close(true)
+  } catch {}
+}
+
+/* ── 时间 ────────────────────────────────────────────── */
+function tickClock() {
+  const now = new Date()
+  const hhmm = now.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  const dateText = now.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })
+  $('#sb-clock').textContent = hhmm
+  $('#sb-date').textContent = dateText
+  $('#home-time').textContent = hhmm
+  $('#home-date').textContent = dateText
+  $('#shade-time').textContent = hhmm
+  $('#shade-date').textContent = dateText
+  const tbc = $('#tb-clock')
+  if (tbc) tbc.textContent = hhmm
+}
+setInterval(tickClock, 1000)
+tickClock()
+
+/* ── Dock ────────────────────────────────────────────── */
+function renderDock() {
+  const host = $('#dock')
+  host.innerHTML = ''
+  const preferred = [
+    /chrome|edge|firefox|浏览器/i,
+    /vscode|code|cursor|trae/i,
+    /terminal|powershell|cmd|终端/i,
+    /wechat|微信|qq|钉钉|飞书/i,
+    /explorer|资源管理器|文件/i,
+    /steam/i,
+  ]
+  const picked = []
+  const used = new Set()
+  for (const re of preferred) {
+    const hit = state.apps.find((a) => re.test(a.name) && !used.has(a.id))
+    if (hit) { picked.push(hit); used.add(hit.id) }
+  }
+  for (const a of state.apps) {
+    if (picked.length >= 7) break
+    if (!used.has(a.id)) { picked.push(a); used.add(a.id) }
+  }
+  for (const app of picked) {
+    const item = el('div', 'dock-item')
+    item.appendChild(iconNode(app))
+    const tip = el('div', 'tip')
+    tip.textContent = app.name
+    item.appendChild(tip)
+    item.addEventListener('click', () => launch(app))
+    host.appendChild(item)
+  }
+  // 右端 ^ 入口：托盘向上展开（非沉浸模式也能用，与沉浸栏 ^ 同一浮层）
+  const trayItem = el('div', 'dock-item dock-tray')
+  trayItem.id = 'dock-tray'
+  trayItem.appendChild(el('span', 'dock-tray-chevron', '⌃'))
+  const trayTip = el('div', 'tip')
+  trayTip.textContent = '托盘 · 后台应用'
+  trayItem.appendChild(trayTip)
+  trayItem.addEventListener('click', () => openTrayPop(trayItem))
+  host.appendChild(trayItem)
+}
+
+/* ── 桌面：文件夹图标 + 文件分类大卡片 ───────────────── */
+const EXT_IMAGE = /\.(png|jpe?g|gif|webp|bmp|svg|ico|heic|tiff?|raw|psd)$/i
+const EXT_DOC = /\.(docx?|xlsx?|pptx?|pdf|txt|md|csv|json|xml|html?|rtf|epub|log)$/i
+const EXT_PKG = /\.(exe|msi|msix|appx|bat|cmd|ps1|lnk|url)$/i
+
+function mkIcon(url) {
+  const box = el('div', 'dk-icon')
+  if (url) {
+    const img = new Image()
+    img.src = url
+    img.draggable = false
+    box.appendChild(img)
+  } else {
+    box.appendChild(el('div', 'ph'))
+  }
+  return box
+}
+
+function openFilePanel(title, items) {
+  $('#fm-title').textContent = `${title}（${items.length}）`
+  const grid = $('#fm-grid')
+  grid.innerHTML = ''
+
+  // 面板内图标顺序（拖拽排序后记住）
+  const savedOrder = (state.settings.fileOrder && state.settings.fileOrder[title]) || []
+  const sorted = items.slice().sort((a, b) => {
+    const ia = savedOrder.indexOf(a.path)
+    const ib = savedOrder.indexOf(b.path)
+    return (ia < 0 ? 9999 : ia) - (ib < 0 ? 9999 : ib)
+  })
+
+  for (const item of sorted) {
+    const tile = el('div', 'file-tile')
+    const box = el('div', 'dk-icon')
+    if (item.icon) {
+      const img = new Image()
+      img.src = item.icon
+      box.appendChild(img)
+    } else {
+      box.appendChild(el('div', 'ph'))
+    }
+    tile.appendChild(box)
+    tile.appendChild(el('div', 'ft-name', item.name))
+    tile.title = `${item.fullName}（可拖拽调整顺序）`
+    tile.addEventListener('click', () => launch({ name: item.fullName, path: item.path, icon: item.icon }))
+
+    // 可拖出去归到分类卡片
+    tile.draggable = true
+    tile.addEventListener('dragstart', (e) => {
+      e.dataTransfer.setData('application/json', JSON.stringify({ kind: 'file', path: item.path, name: item.name }))
+      e.dataTransfer.effectAllowed = 'move'
+      tile.classList.add('dragging')
+    })
+    tile.addEventListener('dragend', () => tile.classList.remove('dragging'))
+
+    // 面板内拖拽排序
+    tile.addEventListener('dragover', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      e.dataTransfer.dropEffect = 'move'
+      tile.classList.add('drop-target')
+    })
+    tile.addEventListener('dragleave', () => tile.classList.remove('drop-target'))
+    tile.addEventListener('drop', async (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      tile.classList.remove('drop-target')
+      let payload = null
+      try { payload = JSON.parse(e.dataTransfer.getData('application/json') || 'null') } catch {}
+      if (!payload || payload.kind !== 'file' || payload.path === item.path) return
+
+      const paths = sorted.map((x) => x.path).filter((p) => p !== payload.path)
+      const at = paths.indexOf(item.path)
+      paths.splice(at < 0 ? paths.length : at, 0, payload.path)
+
+      const map = { ...(state.settings.fileOrder || {}) }
+      map[title] = paths
+      state.settings.fileOrder = map
+      await window.desktop.settingsSet({ fileOrder: map })
+      openFilePanel(title, items)
+      toast('已调整图标顺序')
+    })
+
+    grid.appendChild(tile)
+  }
+  $('#file-modal').classList.remove('hidden')
+}
+
+
+/* 桌面图标自由摆放：pointer 拖动 + 保存偏移 */
+function makeIconDraggable(node, key) {
+  const map = () => (state.settings && state.settings.iconPos) || {}
+  const pos = map()[key]
+  if (pos) {
+    node.style.transform = 'translate(' + pos.x + 'px,' + pos.y + 'px)'
+    node.style.position = 'relative'
+    node.style.zIndex = '3'
+  }
+  node.style.cursor = 'grab'
+  // 短拖 = 自由摆放；长按 300ms 再拖 = HTML5 排序/归类。
+  // draggable 默认 false：否则一按下 HTML5 拖拽会抢走 pointer 自由拖动。
+  node.draggable = false
+  let suppressClick = false
+  // 真拖拽后吞掉一次 click（防分类卡片拖完松手误开面板）
+  node.addEventListener('click', (e) => {
+    if (!suppressClick) return
+    suppressClick = false
+    e.stopImmediatePropagation()
+    e.preventDefault()
+  }, true)
+  node.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return
+    e.stopPropagation()
+    const startX = e.clientX
+    const startY = e.clientY
+    const base = map()[key] || { x: 0, y: 0 }
+    let dragging = false
+    let html5 = false
+    node.style.cursor = 'grabbing'
+    // 长按不动 → 武装 HTML5 拖拽（排序/归类）；先移动 → 自由摆放
+    const armTimer = setTimeout(() => { if (!dragging) node.draggable = true }, 300)
+    const detachPointer = () => {
+      clearTimeout(armTimer)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+    }
+    const onMove = (ev) => {
+      if (node.draggable) return // 已长按武装：交给 HTML5 拖拽
+      const dx = ev.clientX - startX
+      const dy = ev.clientY - startY
+      if (!dragging && Math.hypot(dx, dy) < 6) return
+      dragging = true
+      clearTimeout(armTimer)
+      node.style.transform = 'translate(' + (base.x + dx) + 'px,' + (base.y + dy) + 'px)'
+      node.style.zIndex = '30'
+    }
+    const onUp = async (ev) => {
+      detachPointer()
+      node.removeEventListener('dragstart', onDragStart)
+      node.removeEventListener('dragend', onDragEnd)
+      node.draggable = false
+      node.style.cursor = 'grab'
+      if (!dragging || html5) return
+      suppressClick = true
+      const dx = ev.clientX - startX
+      const dy = ev.clientY - startY
+      const next = { ...map() }
+      next[key] = { x: Math.round(base.x + dx), y: Math.round(base.y + dy) }
+      state.settings.iconPos = next
+      await window.desktop.settingsSet({ iconPos: next })
+      node.style.zIndex = '3'
+    }
+    const onDragStart = () => {
+      html5 = true
+      dragging = true
+      detachPointer() // HTML5 拖拽接管，pointer 自由拖让位
+    }
+    const onDragEnd = () => {
+      node.removeEventListener('dragstart', onDragStart)
+      node.removeEventListener('dragend', onDragEnd)
+      node.draggable = false
+      node.style.cursor = 'grab'
+      suppressClick = true
+    }
+    node.addEventListener('dragstart', onDragStart)
+    node.addEventListener('dragend', onDragEnd)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  })
+}
+
+async function renderDesktopIcons() {
+  const host = $('#desktop-icons')
+  if (!host) return
+  let items = []
+  try {
+    items = await window.desktop.getDesktopItems()
+  } catch {}
+
+  host.innerHTML = ''
+  if (!items.length) {
+    host.appendChild(el('div', 'dk-name', '桌面为空'))
+    return
+  }
+
+  const folders = items.filter((i) => i.isDir)
+  const files = items.filter((i) => !i.isDir)
+
+  // 手动归组覆盖（拖拽产生）：path → doc/image/pkg/other
+  const overrides = state.settings.groupOverrides || {}
+  const groups = { doc: [], image: [], pkg: [], other: [] }
+  for (const f of files) {
+    const forced = overrides[f.path]
+    if (forced && groups[forced]) { groups[forced].push(f); continue }
+    if (EXT_IMAGE.test(f.fullName)) groups.image.push(f)
+    else if (EXT_DOC.test(f.fullName)) groups.doc.push(f)
+    else if (EXT_PKG.test(f.fullName)) groups.pkg.push(f)
+    else groups.other.push(f)
+  }
+
+  // 文件夹自定义顺序（拖拽排序产生）
+  const order = Array.isArray(state.settings.deskOrder) ? state.settings.deskOrder : []
+  if (order.length) {
+    const rank = new Map(order.map((p, i) => [p, i]))
+    folders.sort((a, b) => (rank.has(a.path) ? rank.get(a.path) : 999) - (rank.has(b.path) ? rank.get(b.path) : 999))
+  }
+
+  // 文件夹区：固定 2 列 × 5 行；超出时用第 10 格显示「+N」
+  const folderWrap = el('div', 'desk-folders')
+  const hasMore = folders.length > 10
+  const shown = folders.slice(0, hasMore ? 9 : 10)
+  for (const item of shown) {
+    const node = el('div', 'dk-item')
+    node.appendChild(mkIcon(item.icon))
+    node.appendChild(el('div', 'dk-name', item.name))
+    node.title = item.fullName
+    makeIconDraggable(node, item.path)
+    node.addEventListener('click', (e) => {
+      e.stopPropagation()
+      document.querySelectorAll('.dk-item.selected').forEach((n) => n.classList.remove('selected'))
+      node.classList.add('selected')
+    })
+    node.addEventListener('dblclick', (e) => {
+      e.stopPropagation()
+      launch({ name: item.fullName, path: item.path, icon: item.icon })
+    })
+    node.addEventListener('contextmenu', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      showFileMenu(e.clientX, e.clientY, item)
+    })
+
+    // 拖拽排序：把文件夹拖到另一个文件夹上交换顺序
+    // draggable 改由 makeIconDraggable 长按 300ms 武装；短拖为自由摆放
+    node.draggable = false
+    node.addEventListener('dragstart', (e) => {
+      e.dataTransfer.setData('application/json', JSON.stringify({ kind: 'folder', path: item.path, name: item.name }))
+      e.dataTransfer.effectAllowed = 'move'
+      node.classList.add('dragging')
+    })
+    node.addEventListener('dragend', () => node.classList.remove('dragging'))
+    node.addEventListener('dragover', (e) => {
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'move'
+      node.classList.add('drop-target')
+    })
+    node.addEventListener('dragleave', () => node.classList.remove('drop-target'))
+    node.addEventListener('drop', async (e) => {
+      e.preventDefault()
+      node.classList.remove('drop-target')
+      let payload = null
+      try { payload = JSON.parse(e.dataTransfer.getData('application/json') || 'null') } catch {}
+      if (!payload || payload.kind !== 'folder' || payload.path === item.path) return
+      const order = (Array.isArray(state.settings.deskOrder) ? state.settings.deskOrder : []).slice()
+      const all = folders.map((f) => f.path)
+      const next = all.filter((p) => p !== payload.path)
+      const at = next.indexOf(item.path)
+      next.splice(at < 0 ? next.length : at, 0, payload.path)
+      state.settings.deskOrder = next
+      await window.desktop.settingsSet({ deskOrder: next })
+      renderDesktopIcons()
+      toast('已调整顺序')
+    })
+
+    folderWrap.appendChild(node)
+  }
+  if (hasMore) {
+    const more = el('div', 'dk-item')
+    more.appendChild(mkIcon(''))
+    more.appendChild(el('div', 'dk-name', `+${folders.length - shown.length}`))
+    more.title = '查看全部文件夹'
+    more.addEventListener('click', () => openFilePanel('文件夹', folders))
+    folderWrap.appendChild(more)
+  }
+
+  // 文件分类卡片（顺序可拖拽调整）
+  const packWrap = el('div', 'desk-packs')
+  const PACK_DEFS = [
+    { key: 'doc', label: '文档' },
+    { key: 'image', label: '图片' },
+    { key: 'pkg', label: '安装包' },
+    { key: 'other', label: '其他文件' },
+  ]
+  const packOrder = Array.isArray(state.settings.packOrder) ? state.settings.packOrder : []
+  const PACKS = PACK_DEFS.slice().sort((a, b) => {
+    const ia = packOrder.indexOf(a.key)
+    const ib = packOrder.indexOf(b.key)
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib)
+  })
+  for (const p of PACKS) {
+    const list = groups[p.key]
+    if (!list.length) continue
+    const card = el('div', 'pack-card')
+    card.dataset.pack = p.key
+    const preview = el('div', 'pack-preview')
+    for (let i = 0; i < 4; i++) {
+      const mini = el('div', 'mini')
+      if (list[i] && list[i].icon) {
+        const img = new Image()
+        img.src = list[i].icon
+        mini.appendChild(img)
+      }
+      preview.appendChild(mini)
+    }
+    const foot = el('div', 'pack-foot')
+    foot.appendChild(el('div', 'pack-name', p.label))
+    foot.appendChild(el('div', 'pack-count', String(list.length)))
+    card.appendChild(preview)
+    card.appendChild(foot)
+    card.title = `查看全部${p.label}（可拖拽换位置，也能把文件拖进来归类）`
+    card.addEventListener('click', () => openFilePanel(p.label, list))
+    // 自由摆放：短拖整卡移动，坐标存 iconPos（长按仍走排序/归类）
+    makeIconDraggable(card, 'pack:' + p.key)
+
+    // 自身可拖拽：调整卡片顺序（长按 300ms 武装 HTML5 拖拽）
+    card.draggable = false
+    card.addEventListener('dragstart', (e) => {
+      e.dataTransfer.setData('application/json', JSON.stringify({ kind: 'pack', key: p.key }))
+      e.dataTransfer.effectAllowed = 'move'
+      card.classList.add('dragging')
+    })
+    card.addEventListener('dragend', () => card.classList.remove('dragging'))
+
+    // 拖入归类：把文件拖到分类卡片上 → 记住手动分组
+    // 关键：dragover 里必须设 dropEffect，否则浏览器判为「禁止放置」（有影子但放不下）
+    card.addEventListener('dragover', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      e.dataTransfer.dropEffect = 'move'
+      card.classList.add('drop-target')
+    })
+    card.addEventListener('dragenter', (e) => {
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'move'
+    })
+    card.addEventListener('dragleave', () => card.classList.remove('drop-target'))
+    card.addEventListener('drop', async (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      card.classList.remove('drop-target')
+      let payload = null
+      try { payload = JSON.parse(e.dataTransfer.getData('application/json') || 'null') } catch {}
+      if (!payload) return
+
+      // a) 卡片换位
+      if (payload.kind === 'pack') {
+        if (payload.key === p.key) return
+        const order = PACKS.map((x) => x.key).filter((k) => k !== payload.key)
+        const at = order.indexOf(p.key)
+        order.splice(at < 0 ? order.length : at, 0, payload.key)
+        state.settings.packOrder = order
+        await window.desktop.settingsSet({ packOrder: order })
+        renderDesktopIcons()
+        toast('已调整卡片顺序')
+        return
+      }
+
+      // b) 文件归类
+      if (payload.kind !== 'file') return
+      const overrides = { ...(state.settings.groupOverrides || {}) }
+      overrides[payload.path] = p.key
+      state.settings.groupOverrides = overrides
+      await window.desktop.settingsSet({ groupOverrides: overrides })
+      renderDesktopIcons()
+      toast(`已归入「${p.label}」`)
+    })
+
+    packWrap.appendChild(card)
+  }
+
+  host.appendChild(folderWrap)
+
+  // 钉到桌面的应用（从右侧列表/抽屉拖进来）
+  const pinned = Array.isArray(state.settings.desktopApps) ? state.settings.desktopApps : []
+  if (pinned.length) {
+    const appWrap = el('div', 'desk-apps')
+    pinned.forEach((a) => {
+      const node = el('div', 'dk-item pin-item')
+      node.dataset.path = a.path || a.uwp || a.name
+      if (a.icon) {
+        node.appendChild(mkIcon(a.icon))
+      } else {
+        const box = el('div', 'dk-icon')
+        box.appendChild(el('div', 'pin-letter', (a.name || '?').slice(0, 1)))
+        node.appendChild(box)
+      }
+      node.appendChild(el('div', 'dk-name', a.name))
+      const pinKey = 'pin:' + (a.path || a.uwp || a.name)
+      makeIconDraggable(node, pinKey)
+      node.title = (a.path || a.name) + '（双击打开 · 右键可移除）'
+
+      node.addEventListener('dblclick', (e) => {
+        e.stopPropagation()
+        launch({ name: a.name, path: a.path, icon: a.icon, uwp: a.uwp })
+      })
+      node.addEventListener('contextmenu', (e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        showPinnedMenu(e.clientX, e.clientY, a)
+      })
+      // 拖拽排序（长按 300ms 武装 HTML5 拖拽；短拖为自由摆放）
+      node.draggable = false
+      node.addEventListener('dragstart', (ev) => {
+        ev.dataTransfer.setData('application/json', JSON.stringify({ kind: 'pinned', key: a.path || a.uwp || a.name }))
+        ev.dataTransfer.effectAllowed = 'move'
+      })
+      node.addEventListener('dragover', (ev) => {
+        ev.preventDefault()
+        ev.stopPropagation()
+        ev.dataTransfer.dropEffect = 'move'
+        node.classList.add('drop-target')
+      })
+      node.addEventListener('dragleave', () => node.classList.remove('drop-target'))
+      node.addEventListener('drop', async (ev) => {
+        ev.preventDefault()
+        ev.stopPropagation()
+        node.classList.remove('drop-target')
+        let payload = null
+        try { payload = JSON.parse(ev.dataTransfer.getData('application/json') || 'null') } catch {}
+        if (!payload || payload.kind !== 'pinned') return
+        const key = a.path || a.uwp || a.name
+        if (payload.key === key) return
+        const list = pinned.slice()
+        const from = list.findIndex((x) => (x.path || x.uwp || x.name) === payload.key)
+        const to = list.findIndex((x) => (x.path || x.uwp || x.name) === key)
+        if (from < 0 || to < 0) return
+        const [moved] = list.splice(from, 1)
+        list.splice(to, 0, moved)
+        state.settings.desktopApps = list
+        await window.desktop.settingsSet({ desktopApps: list })
+        renderDesktopIcons()
+      })
+
+      appWrap.appendChild(node)
+    })
+    host.appendChild(appWrap)
+  }
+
+  if (packWrap.children.length) host.appendChild(packWrap)
+
+  // 桌面接收「应用」拖入 → 钉成图标
+  const homeEl = $('#home')
+  if (homeEl && !homeEl.dataset.pinBound) {
+    homeEl.dataset.pinBound = '1'
+    homeEl.addEventListener('dragover', (e) => {
+      let types = []
+      try { types = Array.from(e.dataTransfer.types || []) } catch {}
+      if (!types.includes('application/json')) return
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+    })
+    homeEl.addEventListener('drop', async (e) => {
+      let payload = null
+      try { payload = JSON.parse(e.dataTransfer.getData('application/json') || 'null') } catch {}
+      if (!payload || payload.kind !== 'app') return
+      e.preventDefault()
+      e.stopPropagation()
+      const list = Array.isArray(state.settings.desktopApps) ? state.settings.desktopApps.slice() : []
+      const key = payload.path || payload.uwp || payload.name
+      if (list.some((x) => (x.path || x.uwp || x.name) === key)) {
+        toast('这个应用已经在桌面上了')
+        return
+      }
+      list.push({ name: payload.name, path: payload.path || '', icon: payload.icon || '', uwp: payload.uwp || '' })
+      state.settings.desktopApps = list
+      await window.desktop.settingsSet({ desktopApps: list })
+      renderDesktopIcons()
+      toast(`已把「${payload.name}」放到桌面`)
+    })
+  }
+
+  // 全局接收「应用」拖入 → 钉到桌面（任意落点都生效）
+  // 注意：Document 没有 dataset，必须挂在 documentElement 上，否则 TypeError 中断后续绑定
+  if (!document.documentElement.dataset.appDropBound) {
+    document.documentElement.dataset.appDropBound = '1'
+    // 面板打开时 #scrim 全屏且 pointer-events:auto，会吞掉 dragover 导致 drop 不触发。
+    // 在 document 层统一放行「应用」拖拽，任何落点（含遮罩上）都能放下。
+    document.addEventListener('dragover', (e) => {
+      let types = []
+      try { types = Array.from(e.dataTransfer.types || []) } catch {}
+      if (!types.includes('application/json')) return
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+    })
+    document.addEventListener('drop', async (e) => {
+      let payload = null
+      try { payload = JSON.parse(e.dataTransfer.getData('application/json') || 'null') } catch {}
+      if (!payload || payload.kind !== 'app') return
+      e.preventDefault()
+      e.stopPropagation()
+      const list = Array.isArray(state.settings.desktopApps) ? state.settings.desktopApps.slice() : []
+      const key = payload.path || payload.uwp || payload.name
+      if (list.some((x) => (x.path || x.uwp || x.name) === key)) { toast('这个应用已经在桌面上了'); return }
+      list.push({ name: payload.name, path: payload.path || '', icon: payload.icon || '', uwp: payload.uwp || '' })
+      state.settings.desktopApps = list
+      await window.desktop.settingsSet({ desktopApps: list })
+      // 放下后收起抽屉/遮罩，让新图标直接可见
+      try { if (panel.current) panel.close() } catch {}
+      renderDesktopIcons()
+      toast('已把「' + payload.name + '」放到桌面')
+    })
+  }
+
+  // 点空白处取消选中
+  homeEl.addEventListener('click', () => {
+    document.querySelectorAll('.dk-item.selected').forEach((n) => n.classList.remove('selected'))
+  })
+}
+
+/* 桌面应用图标的右键菜单 */
+function showPinnedMenu(x, y, item) {
+  const menu = $('#cmenu')
+  if (!menu) return
+  menu.innerHTML = ''
+  const add = (label, run) => {
+    const it = el('div', 'cmenu-item', label)
+    it.addEventListener('click', async (e) => {
+      e.stopPropagation()
+      hideContextMenu()
+      await run()
+    })
+    menu.appendChild(it)
+  }
+  add('打开', () => launch({ name: item.name, path: item.path, icon: item.icon, uwp: item.uwp }))
+  add('从桌面移除', async () => {
+    const key = item.path || item.uwp || item.name
+    const list = (state.settings.desktopApps || []).filter((x) => (x.path || x.uwp || x.name) !== key)
+    state.settings.desktopApps = list
+    await window.desktop.settingsSet({ desktopApps: list })
+    renderDesktopIcons()
+    toast('已从桌面移除')
+  })
+  menu.classList.remove('hidden')
+  const rect = menu.getBoundingClientRect()
+  menu.style.left = Math.min(x, window.innerWidth - rect.width - 12) + 'px'
+  menu.style.top = Math.min(y, window.innerHeight - rect.height - 12) + 'px'
+}
+
+/* ── 系统通知（WinRT）────────────────────────────────── */
+let notiTimer = 0
+
+async function refreshNotifications(requestAccess = false) {
+  const list = $('#noti-list')
+  const statusEl = $('#noti-status')
+  const countEl = $('#noti-count')
+  if (!list) return
+
+  let res
+  try {
+    res = requestAccess ? await window.desktop.notifyRequest() : await window.desktop.notifyGet()
+  } catch {
+    res = { status: 'error', items: [], error: '调用失败' }
+  }
+
+  list.innerHTML = ''
+
+  if (res.status === 'Allowed') {
+    const hiddenSet = new Set((state.settings && state.settings.hiddenNotiIds) || [])
+    const restoreBtn = $('#noti-restore')
+    if (restoreBtn) restoreBtn.classList.toggle('hidden', !hiddenSet.size)
+    const items = (res.items || []).filter((n) => !hiddenSet.has(n.id)).slice(0, 30)
+    notiCache = items
+    if (statusEl) statusEl.textContent = items.length ? `${items.length} 条` : '暂无'
+    if (countEl) countEl.textContent = items.length ? String(items.length) : ''
+    // 底栏通知徽标
+    const badge = $('#tb-badge')
+    if (badge) {
+      badge.textContent = items.length > 99 ? '99+' : String(items.length)
+      badge.classList.toggle('hidden', !items.length)
+    }
+    if (!items.length) {
+      list.appendChild(el('div', 'noti-empty', '当前没有系统通知'))
+      return
+    }
+
+    // 新通知 → 流体云提示（首次加载不弹，避免一启动就刷屏）
+    try {
+      const first = items[0]
+      const key = String(first.time || '') + '|' + (first.title || '')
+      if (cloud.lastNotifyId && cloud.lastNotifyId !== key) {
+        cloudNotify(first.app, first.title, first.body, first.id)
+      }
+      cloud.lastNotifyId = key
+    } catch {}
+    for (const n of items) {
+      const item = el('div', 'noti-item')
+      item.appendChild(el('span', 'noti-dot'))
+      const body = el('div', 'noti-body')
+      const top = el('div', 'noti-top')
+      top.appendChild(el('span', 'noti-app', n.app || '应用'))
+      top.appendChild(el('span', 'noti-title', n.title || '(无标题)'))
+      body.appendChild(top)
+      if (n.body && n.body.trim() && n.body.trim() !== '\\n\\t\\t') {
+        body.appendChild(el('div', 'noti-text', n.body))
+      }
+      item.appendChild(body)
+      item.appendChild(el('span', 'noti-time', n.time ? relTime(n.time) : ''))
+      if (n.id) {
+        const del = el('button', 'noti-del', '×')
+        del.title = '删除这条通知'
+        del.addEventListener('click', async (ev) => {
+          ev.stopPropagation()
+          const hid = (state.settings.hiddenNotiIds || []).slice()
+          if (n.id && !hid.includes(n.id)) hid.push(n.id)
+          if (hid.length > 500) hid.splice(0, hid.length - 500) // 上限封顶，防 settings.json 无限增长
+          state.settings.hiddenNotiIds = hid
+          await window.desktop.settingsSet({ hiddenNotiIds: hid })
+          await refreshNotifications()
+          toast('已从列表移除（系统通知中心里仍保留）')
+        })
+        item.appendChild(del)
+      }
+      list.appendChild(item)
+    }
+    return
+  }
+
+  // 未授权 / 出错
+  if (countEl) countEl.textContent = ''
+  if (statusEl) statusEl.textContent = res.status === 'Denied' ? '未授权' : '不可用'
+  const empty = el('div', 'noti-empty')
+  empty.appendChild(el('div', null, res.status === 'Denied' ? '需要授权才能读取系统通知' : '通知读取不可用'))
+  if (res.error) empty.appendChild(el('div', 'noti-sub', res.error.slice(0, 80)))
+  if (res.status !== 'Unspecified' && res.status !== 'Denied') {
+    empty.appendChild(el('div', 'noti-sub', '状态：' + res.status))
+  }
+  const btn = el('button', 'noti-btn', '授权通知访问')
+  btn.addEventListener('click', async () => { await refreshNotifications(true) })
+  empty.appendChild(btn)
+  list.appendChild(empty)
+}
+
+/* 一键清除全部通知 */
+let notiCache = []
+
+async function clearAllNotifications() {
+  const btn = $('#noti-clear')
+  if (btn) { btn.disabled = true; btn.textContent = '清除中…' }
+  const hid = (state.settings.hiddenNotiIds || []).slice()
+  for (const n of notiCache) { if (n.id && !hid.includes(n.id)) hid.push(n.id) }
+  if (hid.length > 500) hid.splice(0, hid.length - 500) // 上限封顶，防 settings.json 无限增长
+  state.settings.hiddenNotiIds = hid
+  try { await window.desktop.settingsSet({ hiddenNotiIds: hid }) } catch {}
+  if (btn) { btn.disabled = false; btn.textContent = '清除全部' }
+  toast('已清空通知列表（系统通知中心里的未删除）')
+  await refreshNotifications()
+}
+
+async function restoreNotifications() {
+  state.settings.hiddenNotiIds = []
+  try { await window.desktop.settingsSet({ hiddenNotiIds: [] }) } catch {}
+  await refreshNotifications()
+  toast('已恢复全部隐藏的通知')
+}
+
+/* ── 抽屉一：大文件夹 ────────────────────────────────── */
+function renderFolders() {
+  const host = $('#drawer-folders')
+  host.innerHTML = ''
+  if (!state.apps.length) {
+    host.appendChild(el('div', 'empty', '没有扫描到开始菜单里的应用'))
+    return
+  }
+  for (const cat of state.categories) {
+    const apps = state.byCat.get(cat.id) || []
+    if (!apps.length) continue
+
+    const card = el('div', 'folder')
+    const preview = el('div', 'folder-preview')
+    for (let i = 0; i < 4; i++) {
+      const mini = el('div', 'mini')
+      if (apps[i]) mini.appendChild(iconNode(apps[i]))
+      else mini.appendChild(el('div', 'ph'))
+      preview.appendChild(mini)
+    }
+    const foot = el('div', 'folder-foot')
+    const name = el('div', 'folder-name')
+    const dot = el('span', 'folder-dot')
+    dot.style.background = cat.color
+    name.appendChild(dot)
+    name.appendChild(document.createTextNode(cat.name))
+    foot.appendChild(name)
+    foot.appendChild(el('span', 'folder-count', String(apps.length)))
+
+    card.appendChild(preview)
+    card.appendChild(foot)
+    card.addEventListener('click', () => openFolderDetail(cat, apps))
+    host.appendChild(card)
+  }
+}
+
+function appTile(app) {
+  const tile = el('div', 'app-tile')
+  const slot = iconNode(app)
+  slot.classList.add('tile-icon')
+  tile.appendChild(slot)
+  const label = el('div', 'tile-name')
+  label.textContent = app.name
+  tile.appendChild(label)
+  tile.title = app.name + '（可拖到桌面固定）'
+  tile.addEventListener('click', () => launch(app))
+
+  // 拖到桌面 → 钉成桌面图标
+  tile.draggable = true
+  tile.addEventListener('dragstart', (e) => {
+    e.dataTransfer.setData('application/json', JSON.stringify({
+      kind: 'app', name: app.name, path: app.path || '', icon: app.icon || '', uwp: app.uwp || '',
+    }))
+    e.dataTransfer.effectAllowed = 'copy'
+  })
+  return tile
+}
+
+function openFolderDetail(cat, apps) {
+  $('#dd-title').textContent = cat.name
+  const grid = $('#dd-grid')
+  grid.innerHTML = ''
+  apps.forEach((a) => grid.appendChild(appTile(a)))
+  $('#drawer-detail').classList.remove('hidden')
+}
+
+function closeFolderDetail() { $('#drawer-detail').classList.add('hidden') }
+
+/* ── 抽屉二：Niagara 波浪列表 ────────────────────────── */
+const niagara = { items: [], scroll: 0, target: 0, spacing: 66, dragging: false, moved: false, lastY: 0, raf: 0, idle: 0, dragNode: null }
+
+function letterOf(name) {
+  const c = (name || '').trim().charAt(0).toUpperCase()
+  return /[A-Z]/.test(c) ? c : '#'
+}
+
+function buildNiagara() {
+  const host = $('#niagara')
+  host.querySelectorAll('.ni-item, .ni-letter').forEach((n) => n.remove())
+  niagara.items = []
+
+  const sorted = [...state.apps].sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
+  sorted.forEach((app) => {
+    const node = el('div', 'ni-item')
+    node.appendChild(iconNode(app))
+    node.addEventListener('click', () => { if (!niagara.moved) launch(app) })
+
+    // 拖到桌面 → 钉成桌面图标
+    node.draggable = true
+    node.addEventListener('dragstart', (e) => {
+      // 关键：拖拽期间暂停该节点的动画帧写入，否则每帧改 transform 会中断原生拖拽
+      niagara.dragNode = node
+      node.classList.add('dragging')
+      e.dataTransfer.setData('application/json', JSON.stringify({
+        kind: 'app', name: app.name, path: app.path || '', icon: app.icon || '', uwp: app.uwp || '',
+      }))
+      e.dataTransfer.effectAllowed = 'copy'
+    })
+    node.addEventListener('dragend', () => {
+      niagara.dragNode = null
+      node.classList.remove('dragging')
+    })
+
+    host.appendChild(node)
+    niagara.items.push({ node, app, letter: letterOf(app.name) })
+  })
+
+  const letter = el('div', 'ni-letter')
+  letter.id = 'ni-letter'
+  host.appendChild(letter)
+  niagara.scroll = 0
+  niagara.target = 0
+  niagaraLoop()
+}
+
+function currentNode() {
+  const i = Math.round(niagara.scroll)
+  return niagara.items[Math.max(0, Math.min(niagara.items.length - 1, i))]
+}
+
+function niagaraLoop() {
+  const host = $('#niagara')
+  const centerY = window.innerHeight / 2
+  const rightX = host.clientWidth - 86
+
+  niagara.scroll += (niagara.target - niagara.scroll) * 0.22
+  if (Math.abs(niagara.target - niagara.scroll) < 0.002) niagara.scroll = niagara.target
+
+  for (let i = 0; i < niagara.items.length; i++) {
+    const item = niagara.items[i]
+    const d = i - niagara.scroll
+    const ad = Math.abs(d)
+    const node = item.node
+    if (node === niagara.dragNode) continue
+    if (ad > 10) { node.style.opacity = '0'; node.style.pointerEvents = 'none'; continue }
+    const bulge = Math.exp(-(d * d) / 1.5)
+    const y = centerY + d * niagara.spacing
+    const x = rightX - bulge * 58
+    const scale = 0.62 + 0.5 * bulge
+    node.style.opacity = String(Math.max(0.1, 1 - ad * 0.09))
+    node.style.pointerEvents = 'auto'
+    node.style.zIndex = String(200 - Math.round(ad * 10))
+    node.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) scale(${scale.toFixed(3)})`
+  }
+
+  const cur = currentNode()
+  const label = $('#ni-label')
+  if (label && cur) {
+    label.textContent = cur.app.name
+    const settled = Math.abs(Math.round(niagara.scroll) - niagara.scroll) < 0.28
+    label.classList.toggle('hidden', !(settled && panel.current === 'niagara'))
+  }
+  const letterEl = $('#ni-letter')
+  if (letterEl && cur) letterEl.textContent = cur.letter
+
+  niagara.raf = requestAnimationFrame(niagaraLoop)
+}
+
+function clampNiagara() {
+  niagara.target = Math.max(0, Math.min(niagara.items.length - 1, niagara.target))
+}
+
+function bindNiagaraInput() {
+  const host = $('#niagara')
+  host.addEventListener('wheel', (e) => {
+    if (panel.current !== 'niagara') return
+    e.preventDefault()
+    niagara.target += e.deltaY * 0.0075
+    clampNiagara()
+    clearTimeout(niagara.idle)
+    niagara.idle = setTimeout(() => { niagara.target = Math.round(niagara.target) }, 110)
+  }, { passive: false })
+
+  host.addEventListener('pointerdown', (e) => {
+    // 按在应用图标上时不接管指针，否则 HTML5 拖拽无法启动（拖不到桌面）
+    if (e.target && e.target.closest && e.target.closest('.ni-item')) return
+    niagara.dragging = true
+    niagara.moved = false
+    niagara.lastY = e.clientY
+    host.setPointerCapture(e.pointerId)
+  })
+  host.addEventListener('pointermove', (e) => {
+    if (!niagara.dragging) return
+    const dy = e.clientY - niagara.lastY
+    niagara.lastY = e.clientY
+    if (Math.abs(dy) > 2) niagara.moved = true
+    niagara.target -= dy * 0.022
+    clampNiagara()
+  })
+  const stop = () => {
+    if (!niagara.dragging) return
+    niagara.dragging = false
+    niagara.target = Math.round(niagara.target)
+    clampNiagara()
+    setTimeout(() => { niagara.moved = false }, 60)
+  }
+  host.addEventListener('pointerup', stop)
+  host.addEventListener('pointercancel', stop)
+}
+
+/* ── 系统控制：亮度 / 音量 ───────────────────────────── */
+let volumeAdjusting = false
+let volumeSyncing = false
+let brightnessSupported = true // 不支持时禁用滑块，杜绝假成功
+let brightnessConfirmed = null // 最后一次 Windows 确认值，失败回滚用
+
+/** 亮度接口不可用：禁用滑块并标注原因。 */
+function setBrightnessDisabled(reason) {
+  brightnessSupported = false
+  const row = $('#sl-brightness')
+  if (!row) return
+  row.classList.add('disabled')
+  row.title = reason
+  const val = row.querySelector('.sl-val')
+  if (val) val.textContent = '不支持'
+}
+
+function setSlider(kind, value) {
+  if (kind === 'brightness' && !brightnessSupported) return
+  const pct = Math.max(0, Math.min(100, Math.round(value)))
+  if (kind === 'brightness') sys.brightness = pct
+  else sys.volume = pct
+  const row = kind === 'brightness' ? $('#sl-brightness') : $('#sl-volume')
+  if (!row) return
+  row.querySelector('.sl-fill').style.width = pct + '%'
+  row.querySelector('.sl-thumb').style.left = pct + '%'
+  row.querySelector('.sl-val').textContent = (kind === 'volume' && sys.muted ? '静音' : pct + '%')
+}
+
+/** 用 Windows 读回值刷新音量与静音按钮，不再由界面猜测操作结果。 */
+function applyVolumeState(value) {
+  const volume = Number(value && value.volume)
+  if (!value || value.ok === false || !Number.isFinite(volume)) return false
+  sys.muted = !!value.muted
+  setSlider('volume', volume)
+  document.querySelectorAll('#q-mute, [data-action="mute"]').forEach((b) => b.classList.toggle('active', sys.muted))
+  return true
+}
+
+/** 同步任务栏、其他应用等外部入口造成的音量变化。 */
+async function syncVolume(showError) {
+  if (volumeAdjusting || volumeSyncing) return false
+  volumeSyncing = true
+  try {
+    const current = await window.desktop.getVolume()
+    if (!applyVolumeState(current)) throw new Error((current && current.error) || '原生助手无响应')
+    return true
+  } catch (e) {
+    if (showError) toast('系统音量不可用：' + String((e && e.message) || e))
+    return false
+  } finally {
+    volumeSyncing = false
+  }
+}
+
+function bindSlider(kind) {
+  const row = kind === 'brightness' ? $('#sl-brightness') : $('#sl-volume')
+  if (!row) return
+  const track = row.querySelector('.sl-track')
+  let dragging = false
+  let pending = 0
+
+  const applyFromEvent = (e) => {
+    const rect = track.getBoundingClientRect()
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    const value = Math.round(ratio * 100)
+    if (kind === 'volume') volumeAdjusting = true
+    setSlider(kind, value)
+    return value
+  }
+
+  const commit = (value) => {
+    if (kind === 'brightness') {
+      if (!brightnessSupported) return
+      clearTimeout(pending)
+      // 写后读回：成功跟随读回值，失败提示并回滚到最后确认值
+      pending = setTimeout(async () => {
+        let r = null
+        try { r = await window.desktop.setBrightness(value) } catch (e) { r = { ok: false, error: String((e && e.message) || e) } }
+        if (r && r.ok && Number.isFinite(r.value)) {
+          brightnessConfirmed = r.value
+          setSlider('brightness', r.value)
+        } else {
+          toast('亮度调节失败：' + ((r && r.error) || '无响应'))
+          if (brightnessConfirmed !== null) setSlider('brightness', brightnessConfirmed)
+        }
+      }, 110)
+    } else {
+      // 拖动只提交最后一次绝对值，避免高频指针事件压垮 IPC。
+      clearTimeout(pending)
+      pending = setTimeout(async () => {
+        let success = false
+        try {
+          const result = await window.desktop.setVolume(value)
+          success = applyVolumeState(result)
+          if (!success) toast('音量调节失败：' + ((result && result.error) || '原生助手无响应'))
+        } catch (e) {
+          toast('音量调节失败：' + String((e && e.message) || e))
+        }
+        volumeAdjusting = false
+        if (!success) syncVolume(false)
+      }, 60)
+    }
+  }
+
+  track.addEventListener('pointerdown', (e) => {
+    if (kind === 'brightness' && !brightnessSupported) return
+    dragging = true
+    track.setPointerCapture(e.pointerId)
+    const v = applyFromEvent(e)
+    commit(v)
+  })
+  track.addEventListener('pointermove', (e) => {
+    if (!dragging) return
+    const v = applyFromEvent(e)
+    commit(v)
+  })
+  const end = (e) => {
+    if (!dragging) return
+    dragging = false
+    try { track.releasePointerCapture(e.pointerId) } catch {}
+  }
+  track.addEventListener('pointerup', end)
+  track.addEventListener('pointercancel', end)
+}
+
+async function initSystem() {
+  bindSlider('brightness')
+  bindSlider('volume')
+  try {
+    const b = await window.desktop.getBrightness()
+    // 统一真实状态契约：不支持即禁用滑块，不再给假默认值
+    if (b && b.ok && Number.isFinite(b.value) && b.value >= 0) {
+      brightnessConfirmed = b.value
+      setSlider('brightness', b.value)
+    } else {
+      setBrightnessDisabled((b && b.error) || '不支持亮度调节')
+    }
+  } catch {
+    setBrightnessDisabled('亮度接口无响应')
+  }
+  setSlider('volume', sys.volume)
+  await syncVolume(true)
+  setInterval(() => { syncVolume(false) }, 1000)
+}
+
+/* ── 沉浸式底栏 ─────────────────────────────────────── */
+const taskbar = { on: false, timer: 0 }
+
+function updateTaskbarClock() {
+  const c = $('#tb-clock')
+  if (!c) return
+  const now = new Date()
+  c.textContent = now.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
+async function refreshWindowList() {
+  if (!taskbar.on) return
+  const host = $('#tb-windows')
+  if (!host) return
+  let list = []
+  try { list = await window.desktop.windowsList() } catch {}
+  host.innerHTML = ''
+  if (!list.length) {
+    host.appendChild(el('div', 'tb-empty', '没有打开的窗口'))
+    return
+  }
+  for (const w of list) {
+    const btn = el('button', 'tb-win', w.title)
+    btn.title = w.title
+    btn.addEventListener('click', () => window.desktop.windowsActivate(w.h))
+    host.appendChild(btn)
+  }
+}
+
+async function applyTaskbar(on) {
+  taskbar.on = !!on
+  document.body.classList.toggle('taskbar-on', taskbar.on)
+  const bar = $('#taskbar')
+  if (bar) bar.classList.toggle('hidden', !taskbar.on)
+  clearInterval(taskbar.timer)
+  if (taskbar.on) {
+    updateTaskbarClock()
+    refreshWindowList()
+    taskbar.timer = setInterval(async () => {
+      updateTaskbarClock()
+      refreshWindowList()
+      // 系统任务栏又出现（被系统恢复/隐藏失败）→ 我们让位，绝不出现两条任务栏
+      try {
+        const st = await window.desktop.taskbarState()
+        if (st && st.systemVisible) {
+          toast('系统任务栏已恢复，自动退出沉浸模式')
+          taskbar.on = false
+          clearInterval(taskbar.timer)
+          document.body.classList.remove('taskbar-on')
+          if (bar) bar.classList.add('hidden')
+          const t = $('#q-taskbar')
+          if (t) t.classList.remove('active')
+          try { await window.desktop.taskbarSet(false) } catch {}
+        }
+      } catch {}
+    }, 2500)
+  }
+  const t = $('#q-taskbar')
+  if (t) t.classList.toggle('active', taskbar.on)
+}
+
+async function toggleTaskbar() {
+  let r = null
+  try { r = await window.desktop.taskbarToggle() } catch {}
+  const wantOn = !!(r && r.hidden)
+  await applyTaskbar(wantOn)
+
+  if (wantOn) {
+    // 确认真的隐藏了，否则回退（避免双任务栏）
+    let st = null
+    try { st = await window.desktop.taskbarState() } catch {}
+    if (st && st.systemVisible) {
+      await applyTaskbar(false)
+      try { await window.desktop.taskbarSet(false) } catch {}
+      toast('系统任务栏隐藏失败（可能被安全软件拦截），已保持原样')
+      return
+    }
+    toast('沉浸模式：系统任务栏已隐藏（Ctrl+Alt+T 切换）')
+  } else {
+    toast('已恢复系统任务栏')
+  }
+}
+
+// 主进程快捷键（Ctrl+Alt+T）切换后广播 taskbar:state → 渲染层跟随同步，避免界面与系统任务栏脱节
+if (window.desktop.onTaskbarState) {
+  window.desktop.onTaskbarState((hidden) => { applyTaskbar(!!hidden) })
+}
+
+/* ── 托盘向上展开（原生 ^ 显示隐藏图标 + 后台应用）───────────── */
+const trayPop = { open: false, timer: 0 }
+
+function closeTrayPop() {
+  if (!trayPop.open) return
+  trayPop.open = false
+  clearInterval(trayPop.timer)
+  const pop = $('#traypop')
+  if (pop) pop.classList.remove('open')
+  window.desktop.panelClose() // 与面板一致：关闭后壳沉回应用之下
+}
+
+async function openTrayPop(anchor) {
+  const pop = $('#traypop')
+  if (!pop) return
+  if (trayPop.open) { closeTrayPop(); return } // 再点入口 = 收起
+  if (panel.current) panel.close(true)
+  trayPop.open = true
+  // 定位：入口正上方展开，右对齐并夹在视口内；锚点不可见（零尺寸）时落右下角默认位
+  const width = 320
+  const rect = anchor ? anchor.getBoundingClientRect() : null
+  const r = rect && rect.width > 0 && rect.height > 0 ? rect : null
+  const left = r ? Math.min(Math.max(8, r.right - width), window.innerWidth - width - 8) : window.innerWidth - width - 8
+  const bottom = r ? window.innerHeight - r.top + 10 : 60
+  pop.style.left = left + 'px'
+  pop.style.bottom = bottom + 'px'
+  pop.classList.add('open')
+  window.desktop.panelOpen() // 抬起壳，浮层不被应用窗口挡住
+  await refreshTrayPop()
+  clearInterval(trayPop.timer)
+  trayPop.timer = setInterval(refreshTrayPop, 5000) // 打开期间跟随托盘/后台变化
+}
+
+async function refreshTrayPop() {
+  if (!trayPop.open) return
+  const pop = $('#traypop')
+  if (!pop) return
+  let r = null
+  try { r = await window.desktop.trayList() } catch {}
+  if (!trayPop.open) return // await 期间可能已关闭，避免复活
+  pop.innerHTML = ''
+  const head = el('div', 'tp-head')
+  head.appendChild(el('span', 'tp-title', '托盘 · 后台应用'))
+  const closeBtn = el('button', 'tp-close', '关闭')
+  closeBtn.addEventListener('click', closeTrayPop)
+  head.appendChild(closeBtn)
+  pop.appendChild(head)
+
+  const tray = (r && r.tray) || []
+  const bg = (r && r.bg) || []
+  pop.appendChild(el('div', 'tp-sec', '通知区图标'))
+  const grid = el('div', 'tp-grid')
+  if (!tray.length) grid.appendChild(el('div', 'tp-empty', '没有托盘图标'))
+  for (const t of tray) {
+    const b = el('button', 'tp-icon')
+    b.title = (t.name || '未知应用') + (t.hidden ? '（隐藏图标）' : '')
+    if (t.icon) {
+      const img = new Image()
+      img.src = t.icon
+      img.draggable = false
+      b.appendChild(img)
+    } else {
+      b.appendChild(el('span', 'tp-ph', (t.name || '?').slice(0, 1).toUpperCase()))
+    }
+    // 点图标：有可见窗口直接置前，否则发托盘双击消息唤起后台应用
+    b.addEventListener('click', async () => {
+      try { await window.desktop.trayClick(t) } catch {}
+      closeTrayPop()
+    })
+    grid.appendChild(b)
+  }
+  pop.appendChild(grid)
+
+  pop.appendChild(el('div', 'tp-sec', '后台应用'))
+  const list = el('div', 'tp-list')
+  if (!bg.length) list.appendChild(el('div', 'tp-empty', '没有后台应用'))
+  for (const w of bg) {
+    const row = el('button', 'tp-row')
+    row.title = w.title
+    if (w.icon) {
+      const img = new Image()
+      img.src = w.icon
+      img.draggable = false
+      row.appendChild(img)
+    } else {
+      row.appendChild(el('span', 'tp-ph', (w.title || '?').slice(0, 1)))
+    }
+    const tx = el('div', 'tp-text')
+    tx.appendChild(el('div', 'tp-name', w.title))
+    tx.appendChild(el('div', 'tp-sub', (w.min ? '已最小化' : '后台运行') + ' · pid ' + w.pid))
+    row.appendChild(tx)
+    row.addEventListener('click', async () => {
+      try { await window.desktop.windowsActivate(w.h) } catch {}
+      closeTrayPop()
+    })
+    list.appendChild(row)
+  }
+  pop.appendChild(list)
+}
+
+// 沉浸栏 ^ 入口（与 Windows 托盘 ^ 同位置）
+const tbTrayBtn = $('#tb-tray')
+if (tbTrayBtn) tbTrayBtn.addEventListener('click', () => openTrayPop(tbTrayBtn))
+
+// 浮层外点击 / Esc 收起（捕获阶段，先于手势与元素 click）
+document.addEventListener('pointerdown', (e) => {
+  if (!trayPop.open) return
+  const t = e.target
+  if (t && t.closest && (t.closest('#traypop') || t.closest('#tb-tray') || t.closest('#dock-tray'))) return
+  closeTrayPop()
+}, true)
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && trayPop.open) closeTrayPop()
+})
+
+/* ── 统一系统开关动作定义：控制中心与快捷卡片共用同一逻辑入口 ── */
+function openSettingsAction(uri) {
+  return async () => {
+    let r = null
+    try { r = await window.desktop.openUri(uri) } catch (e) { r = { ok: false, error: String(e) } }
+    if (!r || !r.ok) toast('打不开系统设置：' + ((r && r.error) || uri))
+  }
+}
+
+// 真实无线开关：成功就原地切；失败不再弹设置页，而是提示提权
+function toggleRadioAction(kind, label) {
+  return async (btn) => {
+    const wantOn = !btn.classList.contains('active')
+    let r = null
+    try { r = await window.desktop.radioSet(kind, wantOn ? 'on' : 'off') } catch {}
+    if (r && r.ok) {
+      btn.classList.toggle('active', wantOn)
+      toast(`${label}已${wantOn ? '开启' : '关闭'}`)
+      refreshRadios()
+    } else {
+      toast(`${label}需要管理员权限 —— 点「管理员」提权一次即可`)
+      cloudNotify('权限', `切换${label}需要管理员权限`, '点右侧「管理员」按钮，UAC 确认一次后所有开关都能用')
+    }
+  }
+}
+
+async function flyAction(btn) {
+  const wantOn = !btn.classList.contains('active')
+  let r = null
+  try { r = await window.desktop.radioSet('all', wantOn ? 'off' : 'on') } catch {}
+  if (r && r.ok) {
+    toast(wantOn ? '已开启飞行模式（无线已关闭）' : '已关闭飞行模式')
+    refreshRadios()
+  } else {
+    toast('飞行模式需要管理员权限 —— 点「管理员」提权一次')
+  }
+}
+
+async function focusAction(btn) {
+  const wantOn = !btn.classList.contains('active')
+  let r = null
+  try { r = await window.desktop.toggleSet('focus', wantOn ? 'on' : 'off') } catch {}
+  if (r && r.ok) {
+    btn.classList.toggle('active', wantOn)
+    toast(wantOn ? '已开启请勿打扰（屏蔽通知弹窗）' : '已关闭请勿打扰')
+    refreshToggles()
+  } else {
+    toast('切换请勿打扰失败（注册表被保护）')
+  }
+}
+
+async function muteAction(btn) {
+  if (btn.dataset.busy === '1') return
+  btn.dataset.busy = '1'
+  try {
+    const result = await window.desktop.toggleMute()
+    if (!applyVolumeState(result)) throw new Error((result && result.error) || '原生助手无响应')
+    toast(sys.muted ? '已静音' : '已取消静音')
+  } catch (e) {
+    toast('静音切换失败：' + String((e && e.message) || e))
+    syncVolume(false)
+  } finally {
+    delete btn.dataset.busy
+  }
+}
+
+async function autostartAction(btn) {
+  if (btn.dataset.busy === '1') return
+  btn.dataset.busy = '1'
+  try {
+    const on = !btn.classList.contains('active')
+    const r = await window.desktop.setAutostart(on).catch(() => null)
+    const enabled = !!(r && r.ok && r.enabled)
+    btn.classList.toggle('active', enabled)
+    // 真实状态提示：失败时不得显示“已开启/已关闭”
+    if (r && r.ok) toast(enabled ? '已设置开机自启' : '已关闭开机自启')
+    else toast('开机自启切换失败：' + ((r && r.error) || '无响应'))
+  } finally {
+    delete btn.dataset.busy
+  }
+}
+
+/* ── 快捷开关（对齐 Win11 快速设置）──────────────────── */
+function renderQuick() {
+  const host = $('#quick-grid')
+  host.innerHTML = ''
+
+  const items = [
+    // 系统设置页（这些本身就是打开设置，不是"失败兜底"）
+    { icon: '⚙️', label: '设置', run: openSettingsAction('ms-settings:') },
+    { icon: '✂️', label: '截图', run: openSettingsAction('ms-screenclip:') },
+    { icon: '📶', label: 'WLAN', toggle: true, id: 'q-wifi', run: toggleRadioAction('wifi', 'WLAN') },
+    { icon: '🔷', label: '蓝牙', toggle: true, id: 'q-bt', run: toggleRadioAction('bluetooth', '蓝牙') },
+    { icon: '🌗', label: '夜间', run: openSettingsAction('ms-settings:nightlight') },
+    { icon: '📍', label: '定位', run: openSettingsAction('ms-settings:privacy-location') },
+    { icon: '🔋', label: '节电', run: openSettingsAction('ms-settings:batterysaver') },
+    { icon: '📡', label: '热点', run: openSettingsAction('ms-settings:network-mobilehotspot') },
+    { icon: '✈️', label: '飞行', toggle: true, id: 'q-fly', run: flyAction },
+    { icon: '🔗', label: '就近共享', run: openSettingsAction('ms-settings:crossdevice') },
+    { icon: '🌐', label: '网络', run: openSettingsAction('ms-settings:network') },
+    { icon: '🔌', label: '设备', run: openSettingsAction('ms-settings:connecteddevices') },
+    { icon: '🖥️', label: '投影', run: openSettingsAction('ms-settings:display') },
+    { icon: '🔐', label: 'VPN', run: openSettingsAction('ms-settings:network-vpn') },
+    { icon: '🌙', label: '专注', toggle: true, id: 'q-focus', run: focusAction },
+
+    // 管理员模式（一次 UAC，之后权限类开关都能真用）
+    {
+      icon: '🛡️', label: '管理员', toggle: true, id: 'q-admin',
+      run: async (btn) => {
+        const on = btn.classList.contains('active')
+        if (on) { toast('已经是管理员权限'); return }
+        toast('正在请求管理员权限，请在 UAC 弹窗点「是」')
+        const r = await window.desktop.relaunchAdmin().catch(() => null)
+        if (!r || !r.ok) toast('提权失败：' + ((r && r.error) || '请手动以管理员身份运行'))
+      },
+    },
+
+    // 真实开关
+    { icon: '🔇', label: '静音', toggle: true, id: 'q-mute', run: muteAction },
+    { icon: '🚀', label: '开机自启', toggle: true, id: 'q-autostart', run: autostartAction },
+
+    // 常用工具
+    { icon: '🪟', label: '沉浸栏', toggle: true, id: 'q-taskbar', run: () => toggleTaskbar() },
+    { icon: '📁', label: '资源管理器', run: () => window.desktop.launch('C:\\Windows\\explorer.exe') },
+    { icon: '📋', label: '任务管理器', run: () => window.desktop.launch('C:\\Windows\\System32\\Taskmgr.exe') },
+    { icon: '🏠', label: '回到桌面', run: () => window.desktop.showDesktop() },
+  ]
+
+  for (const it of items) {
+    const btn = el('div', 'quick')
+    if (it.id) btn.id = it.id
+    btn.appendChild(el('div', 'q-icon', it.icon))
+    btn.appendChild(el('div', 'q-label', it.label))
+    btn.title = it.toggle ? it.label + '（真实开关）' : '打开系统「' + it.label + '」设置'
+    btn.addEventListener('click', () => it.run(btn))
+    if (it.id === 'q-autostart') {
+      window.desktop.getAutostart().then((r) => {
+        if (r && r.enabled) btn.classList.add('active')
+      }).catch(() => {})
+    }
+    host.appendChild(btn)
+  }
+  refreshRadios()
+  refreshToggles()
+  // 管理员状态（异步更新按钮）
+  window.desktop.isAdmin().then((a) => {
+    const btn = $('#q-admin')
+    if (!btn) return
+    btn.classList.toggle('active', !!(a && a.admin))
+    btn.title = a && a.admin ? '已是管理员权限' : '点击以管理员身份重启（只弹一次 UAC）'
+  }).catch(() => {})
+}
+
+// 读取注册表开关状态（请勿打扰 / 附近共享）
+async function refreshToggles() {
+  let j = null
+  try { j = await window.desktop.toggleGet() } catch {}
+  if (!j || !j.ok) return
+  document.querySelectorAll('#q-focus, [data-action="focus"]').forEach((b) => b.classList.toggle('active', !!j.focus))
+}
+
+// 读取真实无线状态，点亮对应开关
+async function refreshRadios() {
+  let j = null
+  try { j = await window.desktop.radioGet() } catch {}
+  const radios = (j && j.radios) || []
+  if (!radios.length) return
+  const wifi = radios.find((r) => /WiFi|Wlan/i.test(r.kind))
+  const bt = radios.find((r) => r.kind === 'Bluetooth')
+  const allOff = radios.every((r) => r.state === 'Off')
+  const wifiBtn = $('#q-wifi')
+  const btBtn = $('#q-bt')
+  const flyBtn = $('#q-fly')
+  if (wifiBtn) wifiBtn.classList.toggle('active', !!(wifi && wifi.state === 'On'))
+  if (btBtn) btBtn.classList.toggle('active', !!(bt && bt.state === 'On'))
+  if (flyBtn) flyBtn.classList.toggle('active', allOff)
+}
+
+/* ── 流体云（灵动岛）& 卡片系统 ───────────────────────── */
+const cloud = {
+  state: 'idle',
+  timer: 0,
+  expandTimer: 0,
+  media: null,
+  lastNotifyId: '',
+  queue: [],
+  // 灵动岛升级（参考 fly-island / 岛仔）：暂存架、歌词、morph 动效
+  shelf: [],
+  view: '',
+  last: null,
+  lyricKey: '',
+  lyrics: null,
+  pollAt: 0,
+  // 播放进度锚点：网易云等播放器 SMTC 不上报 position/duration，
+  // 用「曲目切换锚点 + 本地经过时间」补齐真实进度，配合检索结果补时长
+  track: { key: '', base: 0, anchor: 0, playing: false },
+  songDur: 0,
+  dropPrev: null,
+  lyricTimer: 0,
+}
+
+function cloudSet(state, title, sub, opts = {}) {
+  const el0 = $('#fluid-cloud')
+  if (!el0) return
+  const changed = el0.dataset.state !== state
+  el0.dataset.state = state
+  cloud.state = state // 补上状态归集（旧版漏赋值，停播后岛不回落）
+  cloud.last = { state, title, sub, opts } // 拖入投放结束后可恢复
+  $('#fc-title').textContent = title || '桌面外壳'
+  $('#fc-sub').textContent = sub || ''
+
+  const cover = $('#fc-cover')
+  cover.innerHTML = ''
+  if (opts.cover) {
+    const img = new Image()
+    // cover 兼容纯 base64 与完整 dataURL（桌面应用图标）
+    img.src = String(opts.cover).startsWith('data:') ? opts.cover : 'data:image/png;base64,' + opts.cover
+    cover.appendChild(img)
+  }
+
+  // 波形律动：仅播放中点亮（参考 fly-island 音乐波形）
+  const wave = $('#fc-wave')
+  if (wave) wave.classList.toggle('on', !!opts.wave)
+  cloudRefreshBadge()
+
+  const actions = $('#fc-actions')
+  actions.innerHTML = ''
+  if (opts.actions) {
+    for (const a of opts.actions) {
+      const btn = el('button', 'fc-btn', a.icon)
+      btn.title = a.title || ''
+      btn.addEventListener('click', (e) => { e.stopPropagation(); a.run() })
+      actions.appendChild(btn)
+    }
+  }
+
+  const prog = $('#fc-progress')
+  if (typeof opts.progress === 'number') {
+    prog.innerHTML = ''
+    const bar = document.createElement('i')
+    bar.style.width = Math.max(0, Math.min(100, opts.progress)) + '%'
+    prog.appendChild(bar)
+  } else if (state !== 'media') {
+    prog.innerHTML = '' // 离开媒体态清掉进度条
+  }
+
+  // morph：状态切换时重播「外框形变 + 图标先文字后」入场（参考 fly-island 收起态消息动画）
+  if (changed) {
+    el0.classList.remove('fc-swap')
+    void el0.offsetWidth
+    el0.classList.add('fc-swap')
+  }
+  cloudRenderExtra()
+  cloudFit()
+}
+
+/* 流体云宽高：弹簧物理驱动（替代 CSS cubic-bezier，产生预膨胀/过冲/阻尼回弹） */
+// 阻尼比 ζ≈0.73：过冲约 3~5%，贴近 ColorOS / 灵动岛的原生手感
+const CLOUD_SPRING = { stiffness: 230, damping: 22, mass: 1 }
+// 固定展开宽度：弹簧需要稳定目标，否则内容异步刷新会让目标来回跳变
+// 高度不再写死，改为「固定宽度下量一次内容高度」，避免歌词/暂存架被裁切
+const CLOUD_EXPANDED = { width: 520 }
+let cloudSpringRaf = 0
+let cloudSpringTimer = 0
+// 连续重定向时保留速度，弹簧才能连续，而不是每次从零速重新起跳
+let cloudSpringVel = { w: 0, h: 0 }
+
+/* 展开态目标尺寸：宽度固定，高度按「固定宽度下的内容高度」量一次 */
+function cloudExpandedTarget(inner) {
+  const maxW = Math.max(240, window.innerWidth - 24)
+  const targetW = Math.min(CLOUD_EXPANDED.width, maxW)
+  const prevW = inner.style.width
+  const prevH = inner.style.height
+  let targetH = inner.offsetHeight
+  try {
+    // 同一任务内先把宽度锁到目标值再量高度：宽度固定后换行稳定，
+    // 量完立即还原，浏览器不会画出中间态，弹簧目标因此不再跳变。
+    // 布局属性不在 CSS 中过渡，因此这里量到的就是最终状态。
+    inner.style.width = targetW + 'px'
+    inner.style.height = 'auto'
+    targetH = inner.offsetHeight + 1
+  } catch {
+    // 降级：量不到就用当前布局高度，至少不阻塞动画
+    targetH = inner.offsetHeight
+  } finally {
+    inner.style.width = prevW
+    inner.style.height = prevH
+  }
+  return { w: targetW, h: targetH }
+}
+
+function cloudSpringSize(inner, targetW, targetH) {
+  // 160ms 内的多次目标变化合并成最后一次，避免展开/收起抖动叠加
+  if (cloudSpringTimer) clearTimeout(cloudSpringTimer)
+  cloudSpringTimer = setTimeout(() => {
+    cloudSpringTimer = 0
+    if (cloudSpringRaf) { cancelAnimationFrame(cloudSpringRaf); cloudSpringRaf = 0 }
+    // 起点用布局宽高（inline px → offset），不能用 getBoundingClientRect：
+    // 那会被 fcMorph 入场动画的 scale 放大（520 量成 536），弹簧会凭空反向弹一下
+    let w = parseFloat(inner.style.width) || inner.offsetWidth
+    let h = parseFloat(inner.style.height) || inner.offsetHeight
+    let vw = cloudSpringVel.w
+    let vh = cloudSpringVel.h
+    // 系统开启「减少动态效果」时直接落位，不做弹跳
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      inner.style.width = targetW + 'px'
+      inner.style.height = targetH + 'px'
+      cloudSpringVel = { w: 0, h: 0 }
+      return
+    }
+    let last = performance.now()
+    const step = (now) => {
+      // 掉帧时限制步长，避免积分发散
+      const dt = Math.min((now - last) / 1000, 1 / 30)
+      last = now
+      const { stiffness: k, damping: c, mass: m } = CLOUD_SPRING
+      vw += ((-k * (w - targetW) - c * vw) / m) * dt
+      vh += ((-k * (h - targetH) - c * vh) / m) * dt
+      w += vw * dt
+      h += vh * dt
+      const settled = Math.abs(w - targetW) < 0.4 && Math.abs(vw) < 6 &&
+        Math.abs(h - targetH) < 0.4 && Math.abs(vh) < 6
+      if (settled) {
+        inner.style.width = targetW + 'px'
+        inner.style.height = targetH + 'px'
+        cloudSpringRaf = 0
+        cloudSpringVel = { w: 0, h: 0 }
+        return
+      }
+      cloudSpringVel = { w: vw, h: vh }
+      inner.style.width = Math.max(0, w).toFixed(2) + 'px'
+      inner.style.height = Math.max(0, h).toFixed(2) + 'px'
+      cloudSpringRaf = requestAnimationFrame(step)
+    }
+    cloudSpringRaf = requestAnimationFrame(step)
+  }, 160)
+}
+
+/* 宽高由 auto 改显式像素值，交给弹簧积分插值（morph 核心） */
+function cloudFit() {
+  const node = document.getElementById('fluid-cloud')
+  const inner = node && node.querySelector('.fc-inner')
+  if (!inner) return
+  // 展开态用固定宽度 + 内容高度：内容异步刷新不再改变宽度目标，弹簧才能稳定
+  if (node.dataset.expanded === 'true') {
+    const s = cloudExpandedTarget(inner)
+    cloudSpringSize(inner, s.w, s.h)
+    return
+  }
+  // 起点只看布局尺寸：getBoundingClientRect 会把 fcMorph 的 scale 一并量入
+  const fromW = parseFloat(inner.style.width) || inner.offsetWidth
+  const fromH = parseFloat(inner.style.height) || inner.offsetHeight
+  try {
+    // 同步量收起态尺寸：同一任务内读完立即还原，浏览器不会把中间态画出来
+    inner.style.width = ''
+    inner.style.height = ''
+    const targetW = inner.offsetWidth + 2
+    inner.style.width = targetW + 'px'
+    // 宽度落定后再量高度，否则量到换行态的旧高度
+    const targetH = inner.offsetHeight + 1
+    inner.style.width = fromW ? fromW + 'px' : ''
+    inner.style.height = fromH ? fromH + 'px' : ''
+    cloudSpringSize(inner, targetW, targetH)
+  } catch {
+    // 降级：退回原来的两帧测量写法，保证极端情况下仍能展开
+    inner.style.width = ''
+    inner.style.height = ''
+    requestAnimationFrame(() => {
+      inner.style.width = (inner.offsetWidth + 2) + 'px'
+      requestAnimationFrame(() => {
+        inner.style.height = (inner.offsetHeight + 1) + 'px'
+      })
+    })
+  }
+}
+
+/* 收起态暂存架数量胶囊（中性白，参考 fly-island 数量标签） */
+function cloudRefreshBadge() {
+  const b = $('#fc-badge')
+  if (!b) return
+  b.textContent = String(cloud.shelf.length)
+  b.classList.toggle('hidden', !cloud.shelf.length)
+}
+
+/* 展开区内容：歌词（media 视图）/ 暂存架（shelf 视图） */
+function cloudRenderExtra() {
+  const el0 = $('#fluid-cloud')
+  const expanded = el0 && el0.dataset.expanded === 'true'
+  const ly = $('#fc-lyrics')
+  const sh = $('#fc-shelf')
+  const tm = $('#fc-time')
+  if (ly) ly.classList.toggle('hidden', !(expanded && cloud.view === 'media'))
+  if (sh) sh.classList.toggle('hidden', !(expanded && cloud.view === 'shelf'))
+  // 时间文本仅展开 + 媒体视图显示（收起态保持胶囊简洁）
+  if (tm) tm.classList.toggle('hidden', !(expanded && cloud.view === 'media'))
+  if (expanded && cloud.view === 'media') cloudLyricTick(true)
+  if (expanded && cloud.view === 'shelf') cloudRenderShelf()
+}
+
+/* 当前歌词行号：轮询 position + 本地经过时间插值 */
+function cloudLyricIndex() {
+  const m = cloud.media
+  if (!m || !cloud.lyrics || !cloud.lyrics.length) return -1
+  const pos = (m.position || 0) + (m.status === 'Playing' ? (Date.now() - cloud.pollAt) / 1000 : 0)
+  let idx = -1
+  for (let i = 0; i < cloud.lyrics.length; i++) {
+    if (cloud.lyrics[i].t <= pos) idx = i
+    else break
+  }
+  return idx
+}
+
+/* 收起单行歌词 / 展开三行歌词（参考岛仔顶 dock 单行歌词） */
+function cloudLyricTick(force) {
+  const m = cloud.media
+  if (!m || !m.hasMedia) return
+  const el0 = $('#fluid-cloud')
+  const expanded = el0 && el0.dataset.expanded === 'true'
+  const idx = cloudLyricIndex()
+  if (!expanded && cloud.state === 'media') {
+    const line = idx >= 0 && cloud.lyrics[idx] ? cloud.lyrics[idx].text : ''
+    const sub = $('#fc-sub')
+    const want = line || m.artist || m.album || ''
+    if (sub && sub.textContent !== want) { sub.textContent = want; cloudFit() }
+  }
+  if (expanded && cloud.view === 'media') {
+    const host = $('#fc-lyrics')
+    if (!host) return
+    if (!cloud.lyrics || !cloud.lyrics.length) {
+      if (host.dataset.idx !== 'none') {
+        host.dataset.idx = 'none'
+        host.innerHTML = '<div class="fc-ly-line cur">暂无歌词 · ' + (m.artist || '未知歌手') + '</div>'
+        cloudFit()
+      }
+      return
+    }
+    if (!force && host.dataset.idx === String(idx)) return
+    host.dataset.idx = String(idx)
+    host.innerHTML = ''
+    for (let i = idx - 1; i <= idx + 1; i++) {
+      const l = cloud.lyrics[i]
+      host.appendChild(el('div', 'fc-ly-line' + (i === idx ? ' cur' : ''), l ? l.text : ' '))
+    }
+    cloudFit()
+  }
+}
+
+/* 每首歌取一次歌词（主进程代理网易云），失败静默回退歌手行 */
+function cloudEnsureLyrics(m) {
+  const key = (m.title || '') + '|' + (m.artist || '')
+  if (key === cloud.lyricKey) return
+  cloud.lyricKey = key
+  cloud.lyrics = null
+  window.desktop.mediaLyrics(m.title || '', m.artist || '').then((r) => {
+    if (cloud.lyricKey !== key) return // 歌已切换，丢弃旧结果
+    cloud.lyrics = (r && r.ok && r.lines) || []
+    cloud.songDur = Number(r && r.durationSec) || 0
+    // 时长一到立即补齐进度条，不等下一轮 4s 轮询
+    if (cloud.songDur > 0 && cloud.media && !(cloud.media.duration > 0)) {
+      cloud.media.duration = cloud.songDur
+      cloud.media.position = Math.min(cloud.songDur, cloudTrackPos(Date.now()))
+      cloudProgressTick()
+      refreshMediaWidget()
+    }
+    cloudLyricTick(true)
+  }).catch(() => { if (cloud.lyricKey === key) cloud.lyrics = [] })
+}
+
+/* 秒 → mm:ss（流体云音乐时间文本） */
+function cloudFmtSec(s) {
+  s = Math.max(0, Math.floor(s || 0))
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0')
+}
+
+/* 当前曲目估算播放位置（秒）：轮询锚点 + 本地经过时间（暂停时冻结） */
+function cloudTrackPos(now) {
+  const t = cloud.track
+  const extra = t.playing ? Math.max(0, (now - t.anchor) / 1000) : 0
+  return Math.max(0, t.base + extra)
+}
+
+/* 1s 进度插值：轮询 4s 一次，用本地经过时间补齐间隔，
+   进度条平滑滑动 + 发光滑点，展开态显示 mm:ss / mm:ss（ColorOS 流体云风格） */
+function cloudProgressTick() {
+  const m = cloud.media
+  const tm = $('#fc-time')
+  if (!m || !m.hasMedia || cloud.state !== 'media') { if (tm) tm.textContent = ''; return }
+  const prog = $('#fc-progress')
+  const bar = document.querySelector('#fc-progress i')
+  if (!(m.duration > 0)) {
+    // 部分播放器（如网易云）不上报时长：滑动光条代替误导性的 0%
+    if (prog) prog.classList.add('indeterminate')
+    if (tm) tm.textContent = ''
+    return
+  }
+  if (prog) prog.classList.remove('indeterminate')
+  const pos = Math.min(m.duration, (m.position || 0) + (m.status === 'Playing' ? (Date.now() - cloud.pollAt) / 1000 : 0))
+  if (bar) bar.style.width = Math.max(0, Math.min(100, (pos / m.duration) * 100)) + '%'
+  if (tm) tm.textContent = cloudFmtSec(pos) + ' / ' + cloudFmtSec(m.duration)
+}
+
+/* 媒体轮询：驱动流体云与播放器卡片 */
+async function pollMedia() {
+  let m = null
+  try { m = await window.desktop.mediaGet() } catch {}
+  cloud.media = m || null
+
+  // 进度校准：播放器上报真实 position 时以它为准；网易云恒为 0，
+  // 则用「曲目锚点 + 本地经过时间」推算，时长优先 SMTC、缺失时用检索时长
+  if (m && m.hasMedia) {
+    const now = Date.now()
+    const key = [m.title, m.artist, m.source].join('|')
+    const isPlaying = m.status === 'Playing'
+    const t = cloud.track
+    if (key !== t.key) {
+      cloud.track = { key, base: Math.max(0, Number(m.position) || 0), anchor: now, playing: isPlaying }
+      cloud.songDur = 0 // 新曲目：旧时长失效，等检索结果回填
+    } else if (m.position > 0) {
+      t.base = m.position // 有真实位置：跟随播放器（含拖动进度）
+      t.anchor = now
+      t.playing = isPlaying
+    } else if (t.playing !== isPlaying) {
+      t.base = cloudTrackPos(now) // 暂停/恢复：先结算已播放量再重新起锚
+      t.anchor = now
+      t.playing = isPlaying
+    } else {
+      t.playing = isPlaying
+    }
+    const dur = m.duration > 0 ? m.duration : (cloud.songDur || 0)
+    const pos = m.position > 0 ? m.position : cloudTrackPos(now)
+    m.duration = dur
+    m.position = dur > 0 ? Math.min(dur, pos) : pos
+  } else {
+    cloud.track = { key: '', base: 0, anchor: 0, playing: false }
+    cloud.songDur = 0
+  }
+
+  const playing = m && m.hasMedia && (m.status === 'Playing' || m.status === 'Paused')
+
+  if (playing && m.status === 'Playing') {
+    cloud.pollAt = Date.now()
+    cloudEnsureLyrics(m)
+    const idx = cloudLyricIndex()
+    const lyric = idx >= 0 && cloud.lyrics[idx] ? cloud.lyrics[idx].text : ''
+    const pct = m.duration > 0 ? (m.position / m.duration) * 100 : 0
+    cloudSet('media', m.title || m.source || '正在播放', lyric || m.artist || m.album || '', {
+      cover: m.cover,
+      progress: pct,
+      wave: true,
+      actions: [
+        { icon: '⏮', title: '上一首', run: () => mediaControl('prev') },
+        { icon: '⏸', title: '暂停', run: () => mediaControl('toggle') },
+        { icon: '⏭', title: '下一首', run: () => mediaControl('next') },
+        { icon: '↗', title: '打开 ' + (m.source || '播放器'), run: () => cloudOpenSource() },
+      ],
+    })
+  } else if (playing && m.status === 'Paused' && cloud.state === 'media') {
+    // 暂停：波形停、换播放键，卡片保留
+    cloudSet('media', m.title || m.source || '已暂停', m.artist || m.album || '', {
+      cover: m.cover,
+      wave: false,
+      actions: [
+        { icon: '⏮', title: '上一首', run: () => mediaControl('prev') },
+        { icon: '▶', title: '播放', run: () => mediaControl('play') },
+        { icon: '⏭', title: '下一首', run: () => mediaControl('next') },
+        { icon: '↗', title: '打开 ' + (m.source || '播放器'), run: () => cloudOpenSource() },
+      ],
+    })
+  } else if (cloud.state === 'media') {
+    // 停止播放后回到默认
+    cloudIdle()
+  }
+  refreshMediaWidget()
+}
+
+async function mediaControl(action) {
+  let r = null
+  try {
+    r = await window.desktop.mediaControl(action)
+  } catch (e) {
+    r = { ok: false, error: String(e) }
+  }
+
+  const names = { play: '播放', pause: '暂停', toggle: '播放/暂停', next: '下一首', prev: '上一首' }
+  if (!r || !r.ok) {
+    toast(`无法${names[action] || '控制'}：没找到正在播放的媒体`)
+    return
+  }
+  if (!r.hasMedia) {
+    toast('当前没有播放器会话 —— 先打开音乐/视频应用放一首')
+    return
+  }
+  if (r.actionOk === false) {
+    toast(`播放器拒绝了「${names[action] || action}」操作`)
+  } else {
+    toast(`已${names[action] || '操作'}`)
+  }
+  setTimeout(pollMedia, 450)
+}
+
+function cloudIdle() {
+  const now = new Date()
+  const t = now.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  cloudSet('idle', '桌面外壳', t)
+}
+
+
+/* 流体云点击：展开/收起（歌词 / 暂存架 / 媒体控制）；双击：打开对应应用 */
+function cloudToggleExpand(forceView) {
+  const el0 = document.getElementById('fluid-cloud')
+  if (!el0) return
+  const next = el0.dataset.expanded === 'true' ? 'false' : 'true'
+  el0.dataset.expanded = next
+  clearTimeout(cloud.expandTimer)
+  if (next === 'true') {
+    cloud.view = forceView || (cloud.state === 'media' ? 'media' : (cloud.shelf.length ? 'shelf' : 'main'))
+    if (cloud.media && cloud.media.hasMedia) pollMedia() // 展开时刷新一次，保证封面/标题最新
+    cloudRenderExtra()
+    cloudFit()
+    // 6 秒无操作自动收回，避免长期占屏
+    cloud.expandTimer = setTimeout(() => {
+      const node = document.getElementById('fluid-cloud')
+      if (node && node.dataset.expanded === 'true') { node.dataset.expanded = 'false'; cloud.view = ''; cloudRenderExtra(); cloudFit() }
+    }, 6000)
+  } else {
+    cloud.view = ''
+    cloudRenderExtra()
+    cloudFit()
+  }
+}
+
+async function cloudOpenSource() {
+  const m = cloud.media
+  if (m && m.hasMedia && m.source) {
+    try { await window.desktop.launchMediaSource(m.source) } catch {}
+    return
+  }
+  panel.open('shade')
+}
+
+/* 通知弹出：短暂占用流体云（参考岛仔：收起亮图标、点击切源应用） */
+function cloudNotify(app, title, body, id) {
+  if (cloud.state === 'media' && cloud.media && cloud.media.status === 'Playing') return // 播放时不抢
+  // 匹配桌面应用：通知态显示其图标 + 一键打开源应用
+  const hit = (state.apps || []).find((a) => a.name && app && (a.name === app || a.name.includes(app) || app.includes(a.name)))
+  const actions = [{ icon: '↗', title: '查看通知中心', run: () => panel.open('shade') }]
+  if (hit) actions.push({ icon: '⧉', title: '打开 ' + hit.name, run: () => launch(hit) })
+  if (id) actions.push({
+    icon: '×', title: '隐藏这条通知', run: async () => {
+      const hid = (state.settings.hiddenNotiIds || []).slice()
+      if (!hid.includes(id)) hid.push(id)
+      state.settings.hiddenNotiIds = hid
+      try { await window.desktop.settingsSet({ hiddenNotiIds: hid }) } catch {}
+      refreshNotifications()
+      cloudIdle()
+    },
+  })
+  cloudSet('notify', title || app || '新通知', body || app || '', {
+    cover: hit && hit.icon ? hit.icon : undefined,
+    actions,
+  })
+  clearTimeout(cloud.timer)
+  cloud.timer = setTimeout(() => {
+    cloudIdle()
+    pollMedia()
+  }, 5200)
+}
+
+/* 任务进度（如扫描、安装） */
+function cloudTask(title, sub, pct) {
+  cloudSet('task', title, sub, { progress: typeof pct === 'number' ? pct : undefined })
+  clearTimeout(cloud.timer)
+  if (pct === undefined || pct >= 100) {
+    cloud.timer = setTimeout(() => { cloudIdle(); pollMedia() }, 2600)
+  }
+}
+
+/* ── 文件暂存架（参考 fly-island 文件中转 / 岛仔置物架）──
+   只记路径不复制文件；拖出保留条目；移除不删原文件 */
+function cloudShelfLoad() {
+  const raw = (state.settings && state.settings.shelf) || []
+  cloud.shelf = Array.isArray(raw) ? raw.filter((x) => x && x.path) : []
+}
+function cloudShelfSave() {
+  state.settings.shelf = cloud.shelf
+  window.desktop.settingsSet({ shelf: cloud.shelf }).catch(() => {})
+}
+const SHELF_TYPES = [
+  [/\.(png|jpe?g|gif|webp|bmp|svg)$/i, '图片', '#e8a87c'],
+  [/\.(mp3|flac|wav|m4a|ogg)$/i, '音频', '#b48ce8'],
+  [/\.(mp4|mkv|mov|avi|webm)$/i, '视频', '#e88cb4'],
+  [/\.(zip|rar|7z|tar|gz)$/i, '压缩包', '#d8b46b'],
+  [/\.(docx?|pdf|txt|md)$/i, '文档', '#7ca8e8'],
+  [/\.(xlsx?|csv)$/i, '表格', '#8ce8b4'],
+  [/\.(pptx?)$/i, '演示', '#e8c07c'],
+  [/\.(exe|msi)$/i, '程序', '#8c9ce8'],
+]
+function shelfType(name) {
+  for (const [re, label, color] of SHELF_TYPES) if (re.test(name)) return { label, color }
+  return { label: '文件', color: '#9aa4b8' }
+}
+function fmtSize(n) {
+  if (!n && n !== 0) return ''
+  if (n < 1024) return n + ' B'
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB'
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB'
+  return (n / 1073741824).toFixed(1) + ' GB'
+}
+function cloudRenderShelf() {
+  const host = $('#fc-shelf')
+  if (!host) return
+  host.innerHTML = ''
+  if (!cloud.shelf.length) {
+    const empty = el('div', 'fc-shelf-empty')
+    empty.innerHTML = '把文件拖到岛上，就会暂存在这里<br>只记住位置，不复制文件；移除也不会删掉原文件'
+    host.appendChild(empty)
+    return
+  }
+  for (const item of cloud.shelf) {
+    const t = shelfType(item.name || '')
+    const tile = el('div', 'fc-shelf-item' + (item.fresh ? ' fresh' : ''))
+    tile.title = item.path
+    tile.draggable = true
+    const ic = el('div', 'fc-shelf-ic', t.label.charAt(0))
+    ic.style.background = t.color + '33'
+    ic.style.color = t.color
+    tile.appendChild(ic)
+    const meta = el('div', 'fc-shelf-meta')
+    meta.appendChild(el('div', 'fc-shelf-name', item.name || ''))
+    meta.appendChild(el('div', 'fc-shelf-sub', t.label + (item.size ? ' · ' + fmtSize(item.size) : '')))
+    tile.appendChild(meta)
+    const ops = el('div', 'fc-shelf-ops')
+    const mk = (icon, title, run) => {
+      const b = el('button', 'fc-btn', icon)
+      b.title = title
+      b.addEventListener('click', (e) => { e.stopPropagation(); run() })
+      ops.appendChild(b)
+    }
+    mk('↗', '打开', () => window.desktop.launch(item.path))
+    mk('📁', '在文件夹中显示', () => window.desktop.fsShowInFolder(item.path))
+    mk('⧉', '复制路径', () => { navigator.clipboard.writeText(item.path).then(() => toast('已复制路径')).catch(() => {}) })
+    mk('×', '移除（不删原文件）', () => {
+      cloud.shelf = cloud.shelf.filter((x) => x.path !== item.path)
+      cloudShelfSave()
+      cloudRenderShelf()
+      cloudRefreshBadge()
+      cloudFit()
+    })
+    tile.appendChild(ops)
+    tile.addEventListener('click', (e) => e.stopPropagation()) // 点图块不收起岛
+    tile.addEventListener('dblclick', (e) => { e.stopPropagation(); window.desktop.launch(item.path) })
+    // 拖出：原生 startDrag，默认复制、岛内保留条目
+    tile.addEventListener('dragstart', (e) => {
+      e.stopPropagation()
+      try { e.dataTransfer.setData('text/plain', item.path) } catch {}
+      window.desktop.shelfDragOut(item.path)
+    })
+    host.appendChild(tile)
+  }
+}
+
+/* ── 卡片系统 ───────────────────────────────────────── */
+const WIDGET_KINDS = {
+  clock: { name: '时钟', icon: '🕐' },
+  quick: { name: '快捷操作', icon: '⚡' },
+  weather: { name: '天气', icon: '🌤️' },
+  media: { name: '播放器', icon: '🎵' },
+  calendar: { name: '日历', icon: '📅' },
+  system: { name: '系统状态', icon: '📊' },
+  process: { name: '进程任务', icon: '⚙' },
+  note: { name: '便签', icon: '📝' },
+}
+
+const widgets = { list: [], root: null }
+
+function widgetLoad() {
+  const raw = (state.settings && state.settings.widgets) || null
+  if (Array.isArray(raw) && raw.length) {
+    widgets.list = raw.filter((w) => WIDGET_KINDS[w.kind])
+  } else {
+    widgets.list = [
+      { id: 'w-weather', kind: 'weather' },
+      { id: 'w-media', kind: 'media' },
+      { id: 'w-cal', kind: 'calendar' },
+      { id: 'w-sys', kind: 'system' },
+    ]
+  }
+}
+
+function widgetSave() {
+  try { window.desktop.settingsSet({ widgets: widgets.list }) } catch {}
+}
+
+function widgetAdd(kind) {
+  if (!WIDGET_KINDS[kind]) return
+  widgets.list.push({ id: 'w-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), kind })
+  widgetSave()
+  renderWidgets()
+}
+
+function widgetRemove(id) {
+  widgets.list = widgets.list.filter((w) => w.id !== id)
+  widgetSave()
+  renderWidgets()
+}
+
+function renderWidgets() {
+  const host = $('#widgets')
+  if (!host) return
+  host.innerHTML = ''
+  host.scrollTop = 0
+
+  for (const w of widgets.list) {
+    const card = el('div', 'widget')
+    card.dataset.id = w.id
+    // 注意：卡片本身不设 draggable —— 否则内部按钮点击会被拖拽手势吞掉
+    // 只让标题栏当拖拽把手
+
+    card.addEventListener('dragover', (e) => {
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'move'
+      card.classList.add('drop-target')
+    })
+    card.addEventListener('dragleave', () => card.classList.remove('drop-target'))
+    card.addEventListener('drop', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      card.classList.remove('drop-target')
+      let payload = null
+      try { payload = JSON.parse(e.dataTransfer.getData('application/json') || 'null') } catch {}
+      if (!payload || payload.kind !== 'widget' || payload.id === w.id) return
+      const from = widgets.list.findIndex((x) => x.id === payload.id)
+      const to = widgets.list.findIndex((x) => x.id === w.id)
+      if (from < 0 || to < 0) return
+      const [moved] = widgets.list.splice(from, 1)
+      widgets.list.splice(to, 0, moved)
+      widgetSave()
+      renderWidgets()
+    })
+
+    const head = el('div', 'wg-head')
+    // 标题栏作为拖拽把手（卡片内容区不受影响，按钮可正常点）
+    head.draggable = true
+    head.style.cursor = 'grab'
+    head.addEventListener('dragstart', (e) => {
+      e.dataTransfer.setData('application/json', JSON.stringify({ kind: 'widget', id: w.id }))
+      e.dataTransfer.effectAllowed = 'move'
+      card.classList.add('dragging')
+    })
+    head.addEventListener('dragend', () => card.classList.remove('dragging'))
+    head.appendChild(el('span', 'wg-title', WIDGET_KINDS[w.kind].name + ' · ' + WIDGET_KINDS[w.kind].icon))
+    const tools = el('div', 'wg-tools')
+    const del = el('button', 'wg-tool', '×')
+    del.title = '移除卡片'
+    del.addEventListener('click', (ev) => { ev.stopPropagation(); widgetRemove(w.id) })
+    tools.appendChild(del)
+    head.appendChild(tools)
+    card.appendChild(head)
+
+    const body = el('div', 'wg-body')
+    card.appendChild(body)
+    host.appendChild(card)
+
+    if (w.kind === 'clock') renderClockWidget(body)
+    else if (w.kind === 'quick') renderQuickWidget(body)
+    else if (w.kind === 'weather') renderWeatherWidget(body)
+    else if (w.kind === 'media') renderMediaWidget(body)
+    else if (w.kind === 'calendar') renderCalendarWidget(body)
+    else if (w.kind === 'system') renderSystemWidget(body)
+    else if (w.kind === 'process') renderProcessWidget(body)
+    else if (w.kind === 'note') renderNoteWidget(body, w)
+  }
+}
+
+/* 时钟卡片 */
+let clockTimer = null // 模块级保存定时器，重渲染卡片时先清旧的，防泄漏
+async function renderClockWidget(body) {
+  body.innerHTML = ''
+  const box = el('div', 'wg-clock')
+  const t = el('div', 'wg-clock-time', '--:--')
+  const d = el('div', 'wg-clock-date', '')
+  const l = el('div', 'wg-clock-lunar', '')
+  box.appendChild(t)
+  box.appendChild(d)
+  box.appendChild(l)
+  body.appendChild(box)
+  const tick = () => {
+    const now = new Date()
+    t.textContent = now.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+    d.textContent = now.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })
+  }
+  tick()
+  try {
+    const r = await window.desktop.lunarDay(new Date().getFullYear(), new Date().getMonth() + 1, new Date().getDate())
+    if (r && !r.error) l.textContent = (r.lunarText || '') + ' · ' + (r.ganzhiYear || '')
+  } catch {}
+  clearInterval(clockTimer)
+  clockTimer = setInterval(tick, 1000)
+}
+
+/* 快捷操作卡片 */
+function renderQuickWidget(body) {
+  body.innerHTML = ''
+  const grid = el('div', 'wg-quick')
+  // 与控制中心共用同一套动作定义：专注可关、静音处理失败
+  const items = [
+    { icon: '⚙', label: '设置', run: openSettingsAction('ms-settings:') },
+    { icon: '📁', label: '文件', run: () => window.desktop.launch('C:\\Windows\\explorer.exe') },
+    { icon: '📋', label: '任务', run: () => window.desktop.launch('C:\\Windows\\System32\\Taskmgr.exe') },
+    { icon: '✂', label: '截图', run: openSettingsAction('ms-screenclip:') },
+    { icon: '🔍', label: '搜索', run: () => { try { palOpen() } catch {} } },
+    { icon: '🌙', label: '专注', action: 'focus', run: focusAction },
+    { icon: '🔇', label: '静音', action: 'mute', run: muteAction },
+    { icon: '🪟', label: '沉浸', run: () => toggleTaskbar() },
+  ]
+  for (const it of items) {
+    const b = el('div', 'wg-quick-btn')
+    if (it.action) b.dataset.action = it.action
+    b.appendChild(el('div', 'qi', it.icon))
+    b.appendChild(el('div', null, it.label))
+    b.addEventListener('click', () => it.run(b))
+    grid.appendChild(b)
+  }
+  body.appendChild(grid)
+  // 初始状态与控制中心一致：专注读注册表、静音读当前真实状态
+  refreshToggles()
+  const muteBtn = grid.querySelector('[data-action="mute"]')
+  if (muteBtn) muteBtn.classList.toggle('active', sys.muted)
+}
+
+/* 天气卡片 */
+async function renderWeatherWidget(body) {
+  body.innerHTML = ''
+  body.appendChild(el('div', 'wg-empty', '获取天气…'))
+
+  let w = null
+  try { w = await window.desktop.weatherGet(false) } catch {}
+
+  body.innerHTML = ''
+  if (!w || !w.ok) {
+    body.appendChild(el('div', 'wg-empty', '天气获取失败（检查网络）'))
+    return
+  }
+
+  const row = el('div', 'wg-weather')
+  row.appendChild(el('div', 'wg-wx-icon', w.icon || '🌤️'))
+
+  const main = el('div', 'wg-wx-main')
+  main.appendChild(el('div', 'wg-wx-temp', `${w.temp}°`))
+  main.appendChild(el('div', 'wg-wx-text', `${w.text} · 体感 ${w.feels}°`))
+  main.appendChild(el('div', 'wg-wx-city', w.city || ''))
+  row.appendChild(main)
+  body.appendChild(row)
+
+  const meta = el('div', 'wg-wx-meta')
+  meta.appendChild(el('span', null, `最高 ${w.high}° / 最低 ${w.low}°`))
+  meta.appendChild(el('span', null, `湿度 ${w.humidity}%`))
+  meta.appendChild(el('span', null, `风 ${w.wind} km/h`))
+  body.appendChild(meta)
+
+  // 逐小时预报（未来 6 小时：时间 / 图标 / 温度 / 降水概率）
+  if (Array.isArray(w.hourly) && w.hourly.length) {
+    const strip = el('div', 'wg-wx-hours')
+    for (const h of w.hourly) {
+      const cell = el('div', 'wg-wx-hour')
+      cell.appendChild(el('span', null, h.t))
+      cell.appendChild(el('i', null, h.icon))
+      cell.appendChild(el('b', null, h.temp + '°'))
+      if (h.rain > 0) cell.appendChild(el('em', null, h.rain + '%'))
+      strip.appendChild(cell)
+    }
+    body.appendChild(strip)
+  }
+  // 详情网格：风向 / 湿度 / 日出 / 日落
+  const detail = el('div', 'wg-wx-detail')
+  detail.appendChild(el('span', null, `风向 ${w.windDir || ''} ${w.wind} km/h`))
+  detail.appendChild(el('span', null, `湿度 ${w.humidity}%`))
+  if (w.sunrise) detail.appendChild(el('span', null, `日出 ${w.sunrise}`))
+  if (w.sunset) detail.appendChild(el('span', null, `日落 ${w.sunset}`))
+  body.appendChild(detail)
+}
+
+
+function renderMediaWidget(body) {
+  const m = cloud.media || {}
+  body.dataset.media = '1'
+  body.innerHTML = ''
+
+  const row = el('div', 'wg-media')
+  const cover = el('div', 'wg-cover', m.cover ? '' : '🎵')
+  if (m.cover) {
+    const img = new Image()
+    img.src = 'data:image/png;base64,' + m.cover
+    cover.innerHTML = ''
+    cover.appendChild(img)
+  }
+  row.appendChild(cover)
+
+  const meta = el('div', 'wg-meta')
+  meta.appendChild(el('div', 'wg-media-title', m.title || '未在播放'))
+  meta.appendChild(el('div', 'wg-media-artist', m.artist || (m.hasMedia ? m.source : '打开任意播放器即可显示')))
+  const bar = el('div', 'wg-media-bar')
+  const fill = document.createElement('i')
+  const pct = m.duration > 0 ? Math.min(100, (m.position / m.duration) * 100) : 0
+  fill.style.width = pct + '%'
+  bar.appendChild(fill)
+  meta.appendChild(bar)
+  row.appendChild(meta)
+  body.appendChild(row)
+
+  const ctrls = el('div', 'wg-controls')
+  const mk = (icon, cls, action) => {
+    const b = el('button', 'wg-ctrl' + (cls ? ' ' + cls : ''), icon)
+    b.addEventListener('click', () => mediaControl(action))
+    return b
+  }
+  ctrls.appendChild(mk('⏮', '', 'prev'))
+  ctrls.appendChild(mk(m.status === 'Playing' ? '⏸' : '▶', 'main', 'toggle'))
+  ctrls.appendChild(mk('⏭', '', 'next'))
+  body.appendChild(ctrls)
+}
+
+function refreshMediaWidget() {
+  const body = document.querySelector('.wg-body[data-media="1"]')
+  if (body) renderMediaWidget(body)
+}
+
+async function renderCalendarWidget(body) {
+  body.innerHTML = ''
+  const now = new Date()
+  const y = now.getFullYear()
+  const m = now.getMonth() + 1
+
+  const head = el('div', 'wg-cal-head')
+  head.appendChild(el('div', 'wg-cal-month', `${m} 月 ${y}`))
+  body.appendChild(head)
+
+  const grid = el('div', 'wg-cal-grid')
+  for (const d of ['日', '一', '二', '三', '四', '五', '六']) grid.appendChild(el('div', 'wg-cal-wd', d))
+
+  let cells = []
+  try {
+    const data = await window.desktop.lunarMonth(y, m)
+    cells = (data && data.cells) || []
+  } catch {}
+
+  // 详情区（默认显示今天），点任意日期切换
+  const info = el('div', 'wg-cal-info')
+  body.appendChild(grid)
+  body.appendChild(info)
+
+  async function showDay(c) {
+    info.innerHTML = ''
+    const title = el('div', 'wg-cal-detail-title', `${c.m} 月 ${c.d} 日 · ${c.lunarText || ''}`)
+    title.style.fontWeight = '600'
+    title.style.color = 'var(--text)'
+    info.appendChild(title)
+
+    let d = c
+    // 跨月补位日期需要精确查一次
+    if (c.other) {
+      try {
+        const r = await window.desktop.lunarDay(c.y, c.m, c.d)
+        if (r && !r.error) d = r
+      } catch {}
+    }
+    info.appendChild(el('div', null, `${d.ganzhiYear || ''} · 属${d.shengxiao || ''} · 日柱 ${d.dayGanzhi || ''}`))
+    info.appendChild(el('div', null, `宜：${(d.yi || []).slice(0, 5).join('、') || '—'}`))
+    info.appendChild(el('div', null, `忌：${(d.ji || []).slice(0, 5).join('、') || '—'}`))
+    if (d.jieQi) info.appendChild(el('div', null, `节气：${d.jieQi}`))
+    if (d.festival) info.appendChild(el('div', null, `节日：${d.festival}`))
+
+    const back = el('button', 'wg-tool', '今天')
+    back.style.width = 'auto'
+    back.style.padding = '2px 8px'
+    back.style.marginTop = '6px'
+    back.addEventListener('click', (e) => {
+      e.stopPropagation()
+      const t = cells.find((x) => x.isToday) || cells.find((x) => !x.other)
+      if (t) showDay(t)
+    })
+    info.appendChild(back)
+  }
+
+  if (!cells.length) {
+    grid.appendChild(el('div', 'wg-cal-info', '农历数据不可用'))
+  } else {
+    for (const c of cells.slice(0, 42)) {
+      const cell = el('div', 'wg-cal-cell' + (c.other ? ' other' : '') + (c.isToday ? ' today' : ''))
+      cell.appendChild(el('span', null, String(c.day)))
+      const sub = c.jieQi || c.festival || (c.day === 1 ? c.lunarMonth + '月' : c.lunarDay)
+      if (sub) cell.appendChild(el('span', 'cl', sub))
+      cell.title = `${c.y}-${c.m}-${c.d} ${c.lunarText || ''}`
+      cell.style.cursor = 'pointer'
+      cell.addEventListener('click', (e) => {
+        e.stopPropagation()
+        grid.querySelectorAll('.wg-cal-cell.sel').forEach((n) => n.classList.remove('sel'))
+        cell.classList.add('sel')
+        showDay(c)
+      })
+      grid.appendChild(cell)
+    }
+  }
+
+  const today = cells.find((x) => x.isToday) || cells.find((x) => !x.other)
+  if (today) showDay(today)
+}
+
+async function renderSystemWidget(body) {
+  body.innerHTML = ''
+  const box = el('div', 'wg-stats')
+  body.appendChild(box)
+
+  let s = null
+  try { s = await window.desktop.getStats() } catch {}
+
+  const rows = []
+  if (s) {
+    const memPct = typeof s.memPct === 'number' ? s.memPct : 0
+    rows.push({ label: 'CPU', value: (s.cpu || 0) + '%', pct: s.cpu || 0 })
+    rows.push({
+      label: '内存',
+      value: `${(s.memUsed / 1073741824).toFixed(1)} / ${(s.memTotal / 1073741824).toFixed(0)} GB`,
+      pct: memPct,
+    })
+    if (s.battery != null) {
+      rows.push({ label: '电量', value: s.battery + '%', pct: s.battery })
+    }
+    if (typeof s.uptimeMin === 'number') {
+      rows.push({ label: '运行时长', value: s.uptimeMin < 60 ? s.uptimeMin + ' 分' : (s.uptimeMin / 60).toFixed(1) + ' 小时', pct: 0 })
+    }
+  }
+
+  if (!rows.length) {
+    box.appendChild(el('div', 'wg-empty', '读取失败'))
+    return
+  }
+
+  for (const r of rows) {
+    const item = el('div', 'wg-stat')
+    const top = el('div', 'wg-stat-top')
+    top.appendChild(el('span', null, r.label))
+    top.appendChild(el('b', null, r.value))
+    item.appendChild(top)
+    if (r.pct > 0) {
+      const bar = el('div', 'wg-stat-bar')
+      const fill = document.createElement('i')
+      fill.style.width = Math.min(100, r.pct) + '%'
+      if (r.pct >= 85) fill.className = 'low'
+      else if (r.pct >= 70) fill.className = 'warn'
+      bar.appendChild(fill)
+      item.appendChild(bar)
+    }
+    box.appendChild(item)
+  }
+}
+
+async function renderProcessWidget(body) {
+  body.innerHTML = ''
+  const list = el('div', 'wg-procs')
+  body.appendChild(list)
+  let p = null
+  try { p = await window.desktop.procTop(6) } catch {}
+  const items = (p && p.list) || []
+  if (!items.length) {
+    list.appendChild(el('div', 'wg-empty', '读取失败'))
+    return
+  }
+  for (const it of items) {
+    const row = el('div', 'wg-proc')
+    row.appendChild(el('span', null, it.name))
+    row.appendChild(el('b', null, it.mb >= 1024 ? (it.mb / 1024).toFixed(1) + ' GB' : it.mb + ' MB'))
+    list.appendChild(row)
+  }
+  if (p && p.percent) {
+    list.appendChild(el('div', 'wg-stat-top', `内存占用 ${p.percent}%`))
+  }
+}
+
+function renderNoteWidget(body, w) {
+  body.innerHTML = ''
+  const ta = document.createElement('textarea')
+  ta.className = 'wg-note'
+  ta.placeholder = '写点什么…（自动保存）'
+  ta.value = (w.text || '')
+  let timer = 0
+  ta.addEventListener('input', () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      w.text = ta.value
+      widgetSave()
+    }, 400)
+  })
+  body.appendChild(ta)
+}
+
+function bindWidgetPicker() {
+  const addBtn = $('#widget-add')
+  if (!addBtn) return
+  let picker = null
+
+  addBtn.addEventListener('click', (e) => {
+    e.stopPropagation()
+    if (picker) { picker.remove(); picker = null; return }
+    picker = el('div', 'wg-picker')
+    for (const [kind, meta] of Object.entries(WIDGET_KINDS)) {
+      const item = el('div', 'wg-pick')
+      item.appendChild(el('span', null, meta.icon))
+      item.appendChild(el('span', null, meta.name))
+      item.addEventListener('click', () => {
+        widgetAdd(kind)
+        picker.remove()
+        picker = null
+      })
+      picker.appendChild(item)
+    }
+
+    // 卡片主题切换
+    picker.appendChild(el('div', 'cmenu-sep'))
+    const themes = [
+      { key: 'glass', name: '毛玻璃' },
+      { key: 'solid', name: '纯色' },
+      { key: 'clear', name: '透明' },
+    ]
+    const cur = (state.settings && state.settings.widgetTheme) || 'glass'
+    for (const t of themes) {
+      const item = el('div', 'wg-pick' + (cur === t.key ? ' active' : ''))
+      item.appendChild(el('span', null, '◐'))
+      item.appendChild(el('span', null, '主题：' + t.name))
+      item.addEventListener('click', async () => {
+        state.settings.widgetTheme = t.key
+        document.body.dataset.widgetTheme = t.key
+        await window.desktop.settingsSet({ widgetTheme: t.key })
+        picker.remove()
+        picker = null
+        toast('卡片主题：' + t.name)
+      })
+      picker.appendChild(item)
+    }
+
+    document.body.appendChild(picker)
+  })
+
+  document.addEventListener('pointerdown', (e) => {
+    if (picker && !picker.contains(e.target) && e.target !== addBtn) {
+      picker.remove()
+      picker = null
+    }
+  })
+}
+
+
+/* ── 抽屉三：设备状态 & 最近使用 ─────────────────────── */
+function relTime(ms) {
+  const diff = Date.now() - ms
+  const min = Math.floor(diff / 60000)
+  if (min < 1) return '刚刚'
+  if (min < 60) return `${min} 分钟前`
+  const h = Math.floor(min / 60)
+  if (h < 24) return `${h} 小时前`
+  const d = Math.floor(h / 24)
+  if (d < 30) return `${d} 天前`
+  return `${Math.floor(d / 30)} 个月前`
+}
+
+function fmtDuration(min) {
+  if (min < 60) return `${min} 分`
+  const h = Math.floor(min / 60)
+  const m = min % 60
+  return m ? `${h} 小时 ${m} 分` : `${h} 小时`
+}
+
+function setBar(id, pct, cls) {
+  const bar = $(id)
+  if (!bar) return
+  bar.style.width = Math.max(0, Math.min(100, pct)) + '%'
+  bar.className = cls || ''
+}
+
+async function refreshStats() {
+  try {
+    const s = await window.desktop.getStats()
+    const batt = $('#st-battery')
+    if (s.battery >= 0) {
+      batt.textContent = s.battery + '%'
+      setBar('#st-battery-bar', s.battery, s.battery <= 20 ? 'low' : '')
+    } else {
+      batt.textContent = '电源'
+      setBar('#st-battery-bar', 100, '')
+    }
+    $('#st-mem').textContent = s.memPct + '%'
+    setBar('#st-mem-bar', s.memPct, s.memPct >= 85 ? 'warn' : '')
+    $('#st-cpu').textContent = s.cpu + '%'
+    setBar('#st-cpu-bar', s.cpu, s.cpu >= 80 ? 'warn' : '')
+    $('#st-uptime').textContent = fmtDuration(s.uptimeMin)
+  } catch {}
+}
+
+async function refreshRecent() {
+  const appsHost = $('#recent-apps')
+  const filesHost = $('#recent-files')
+  if (!appsHost || !filesHost) return
+
+  // 最近打开的应用
+  try {
+    const list = (await window.desktop.getRecentApps()).slice(0, 6)
+    appsHost.innerHTML = ''
+    if (!list.length) {
+      appsHost.appendChild(el('div', 'recent-empty', '从抽屉或 Dock 启动应用后，这里会出现快捷入口'))
+    } else {
+      for (const item of list) {
+        const btn = el('div', 'ra-item')
+        if (item.icon) {
+          const img = new Image()
+          img.src = item.icon
+          btn.appendChild(img)
+        } else {
+          btn.appendChild(el('div', 'ph'))
+        }
+        btn.title = item.name
+        btn.addEventListener('click', () => launch({ name: item.name, path: item.path, icon: item.icon }))
+        appsHost.appendChild(btn)
+      }
+    }
+  } catch {}
+
+  // 最近打开的文件
+  try {
+    const files = await window.desktop.getRecentFiles()
+    filesHost.innerHTML = ''
+    if (!files.length) {
+      filesHost.appendChild(el('div', 'recent-empty', '没有找到最近文件'))
+    } else {
+      for (const f of files) {
+        const row = el('div', 'rf-item')
+        row.appendChild(el('span', 'rf-dot'))
+        row.appendChild(el('span', 'rf-name', f.name))
+        row.appendChild(el('span', 'rf-time', relTime(f.at)))
+        row.title = `${f.name}（双击打开）`
+        // 单击选中 / 双击打开（与桌面一致）
+        row.addEventListener('click', (e) => {
+          e.stopPropagation()
+          document.querySelectorAll('.rf-item.selected').forEach((n) => n.classList.remove('selected'))
+          row.classList.add('selected')
+        })
+        row.addEventListener('dblclick', (e) => {
+          e.stopPropagation()
+          launch({ name: f.name, path: f.path })
+        })
+        filesHost.appendChild(row)
+      }
+    }
+  } catch {}
+}
+
+/* ── 日历（含农历 / 黄历详情）────────────────────────── */
+const cal = { year: 0, month: 0, detailOpen: false }
+
+function calWeekdays() {
+  const wd = $('#cal-weekdays')
+  wd.innerHTML = ''
+  for (const d of ['日', '一', '二', '三', '四', '五', '六']) wd.appendChild(el('div', null, d))
+}
+
+async function renderCalendar(year, month) {
+  const now = new Date()
+  if (!year) { year = now.getFullYear(); month = now.getMonth() + 1 }
+  cal.year = year
+  cal.month = month
+  cal.detailOpen = false
+
+  $('#cal-month').textContent = `${year} 年 ${month} 月`
+  if (!$('#cal-weekdays').children.length) calWeekdays()
+
+  const grid = $('#cal-grid')
+  grid.innerHTML = ''
+  $('#cal-main').style.display = ''
+  $('#cal-detail').classList.add('hidden')
+
+  let data = null
+  try {
+    data = await window.desktop.lunarMonth(year, month)
+  } catch {}
+
+  if (!data || !data.cells) {
+    // 黄历不可用时退回纯公历
+    const first = new Date(year, month - 1, 1).getDay()
+    const days = new Date(year, month, 0).getDate()
+    for (let i = first - 1; i >= 0; i--) grid.appendChild(el('div', 'cal-day other', String(new Date(year, month - 1, 0).getDate() - i)))
+    for (let d = 1; d <= days; d++) grid.appendChild(el('div', 'cal-day', String(d)))
+    return
+  }
+
+  for (const c of data.cells) {
+    const cell = el('div', 'cal-day' + (c.other ? ' other' : '') + (c.isToday ? ' today' : ''))
+    cell.appendChild(el('div', null, String(c.day)))
+    const sub = c.jieQi || c.festival || (c.day === 1 ? `${c.lunarMonth}月` : c.lunarDay)
+    if (sub) {
+      const small = el('div', 'cd-lunar', sub)
+      if (c.jieQi || c.festival) small.classList.add('cd-mark')
+      cell.appendChild(small)
+    }
+    cell.title = `${c.y}-${c.m}-${c.d} ${c.lunarText}`
+    cell.addEventListener('click', () => openCalDetail(c))
+    grid.appendChild(cell)
+  }
+}
+
+function openCalDetail(c) {
+  cal.detailOpen = true
+  $('#cal-main').style.display = 'none'
+  $('#cal-detail').classList.remove('hidden')
+
+  const week = ['日', '一', '二', '三', '四', '五', '六'][new Date(c.y, c.m - 1, c.d).getDay()]
+  $('#cd-title').textContent = `${c.m} 月 ${c.d} 日 周${week}`
+  $('#cd-lunar').textContent = `${c.lunarText}（${c.ganzhiYear} · 属${c.shengxiao}）`
+  $('#cd-ganzhi').textContent = `日柱 ${c.dayGanzhi}`
+  $('#cd-zhixing').textContent = c.zhiXing ? `${c.zhiXing}日` : '—'
+
+  const yi = (c.yi || []).join('、') || '—'
+  const ji = (c.ji || []).join('、') || '—'
+  $('#cd-yi').textContent = yi
+  $('#cd-ji').textContent = ji
+
+  const jqRow = $('#cd-jq-row')
+  if (c.jieQi) {
+    jqRow.style.display = ''
+    $('#cd-jieqi').textContent = c.jieQi
+  } else {
+    jqRow.style.display = 'none'
+  }
+}
+
+function closeCalDetail() {
+  cal.detailOpen = false
+  $('#cal-main').style.display = ''
+  $('#cal-detail').classList.add('hidden')
+}
+
+/* ── 面板管理 ────────────────────────────────────────── */
+const panel = {
+  current: null,
+  defs: {
+    drawer: { el: null, axis: 'y', sign: 1 },
+    niagara: { el: null, axis: 'x', sign: 1 },
+    shade: { el: null, axis: 'y', sign: -1 },
+  },
+  init() {
+    this.defs.drawer.el = $('#drawer')
+    this.defs.niagara.el = $('#niagara')
+    this.defs.shade.el = $('#shade')
+  },
+  open(name) {
+    if (this.current === name) return
+    closeTrayPop() // 边缘面板展开时收起托盘浮层，避免两层浮层叠加
+    this.close(true)
+    const def = this.defs[name]
+    if (!def) return
+    def.el.classList.add('open')
+    def.el.style.transition = ''
+    def.el.style.transform = ''
+    $('#scrim').classList.add('on')
+    this.current = name
+    document.body.classList.add('panel-open') // 面板打开时收起底栏，避免两条栏叠在一起
+    window.desktop.panelOpen()
+    if (name === 'niagara') $('#ni-label').classList.remove('hidden')
+    if (name === 'shade') { refreshStats(); refreshRecent(); refreshNotifications() }
+  },
+  close(immediate) {
+    if (!this.current) return
+    const def = this.defs[this.current]
+    if (def) {
+      if (immediate) {
+        def.el.style.transition = 'none'
+        def.el.classList.remove('open')
+        void def.el.offsetWidth
+        def.el.style.transition = ''
+        def.el.style.transform = ''
+      } else {
+        def.el.classList.remove('open')
+        def.el.style.transform = ''
+      }
+    }
+    $('#scrim').classList.remove('on')
+    $('#ni-label').classList.add('hidden')
+    closeFolderDetail()
+    this.current = null
+    document.body.classList.remove('panel-open')
+    window.desktop.panelClose()
+  },
+}
+
+/* ── 手势（拖拽，鼠标同样可用）───────────────────────── */
+// 关键：按下时【不捕获指针】，必须等移动超过阈值才捕获。
+// 否则边缘区（底部 Dock / 顶部通知 / 右侧列表）的点击会被捕获吞掉，按钮全点不动。
+const gesture = { active: null, startX: 0, startY: 0, progress: 0, capturing: false, pointerId: 0 }
+// 触控板手势累积器（方向 + 位移 + 事件数 + 输入源 + 冷却）
+const tp = { x: 0, y: 0, n: 0, last: 0, start: 0, fired: false, cool: 0, src: '' }
+const ZONE = { bottom: 90, right: 60, top: 46 }
+const DRAG_THRESHOLD = 8
+// 滚动豁免：可滚动容器上的滚轮/拖拽只滚动，不触发边缘手势
+// （修复右列卡片与右缘列表 / 控制中心手势重合的误触）
+const SCROLL_EXEMPT = '.widgets, .fm-grid, .dd-grid, .drawer-folders, .noti-list, .pal-list, .fc-shelf, .cd-body, .recent-files, #niagara'
+function inScrollable(t) {
+  try { return !!(t && t.closest && t.closest(SCROLL_EXEMPT)) } catch { return false }
+}
+// 右缘水平意图累积器（400ms 内同向 ≥2 事件才算意图，单事件不触发）
+const edgeTp = { n: 0, last: 0, dir: 0 }
+
+function gestureZone(x, y) {
+  const W = window.innerWidth
+  const H = window.innerHeight
+  if (y > H - ZONE.bottom) return 'drawer'
+  if (x > W - ZONE.right) return 'niagara'
+  if (y < ZONE.top) return 'shade'
+  return null
+}
+
+function applyProgress(name, p) {
+  const def = panel.defs[name]
+  if (!def) return
+  const v = (1 - p) * 102
+  const t = def.axis === 'x' ? `translateX(${v}%)` : `translateY(${def.sign > 0 ? v : -v}%)`
+  def.el.style.transition = 'none'
+  def.el.style.transform = t
+  $('#scrim').classList.toggle('on', p > 0.05)
+}
+
+function onPointerDown(e) {
+  gesture.active = null
+  gesture.capturing = false
+  if (inScrollable(e.target)) return // 可滚动容器上的拖动交给滚动/内部拖拽
+  const zone = gestureZone(e.clientX, e.clientY)
+  if (panel.current) {
+    if (zone && zone === panel.current) {
+      gesture.active = { name: panel.current, closing: true }
+    }
+  } else if (zone) {
+    gesture.active = { name: zone, closing: false }
+  }
+  if (!gesture.active) return
+  gesture.startX = e.clientX
+  gesture.startY = e.clientY
+  gesture.progress = 0
+  gesture.pointerId = e.pointerId
+}
+
+function onPointerMove(e) {
+  if (!gesture.active) return
+  const dx = e.clientX - gesture.startX
+  const dy = e.clientY - gesture.startY
+
+  // 还没超过阈值：可能是点击，不捕获、不拦截，让 click 正常派发
+  if (!gesture.capturing) {
+    if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return
+    gesture.capturing = true
+    try { document.body.setPointerCapture(gesture.pointerId) } catch {}
+  }
+
+  const { name, closing } = gesture.active
+  let raw = 0
+  if (name === 'drawer') raw = closing ? dy : -dy
+  else if (name === 'niagara') raw = closing ? dx : -dx
+  else if (name === 'shade') raw = closing ? -dy : dy
+
+  const size = name === 'niagara' ? 430 : window.innerHeight * (name === 'shade' ? 0.7 : 0.78)
+  const p = Math.max(0, Math.min(1, raw / (size * 0.8)))
+  gesture.progress = p
+  applyProgress(name, closing ? 1 - p : p)
+}
+
+function onPointerUp() {
+  if (!gesture.active) return
+  const { name, closing } = gesture.active
+  const p = gesture.progress
+  const captured = gesture.capturing
+  gesture.active = null
+  gesture.capturing = false
+  if (!captured) return // 纯点击：交给元素自己的 click
+
+  const def = panel.defs[name]
+  if (def) { def.el.style.transition = ''; def.el.style.transform = '' }
+  if (closing) { p > 0.3 ? panel.close() : panel.open(name) }
+  else { p > 0.28 ? panel.open(name) : panel.close() }
+}
+
+/* ── 全局搜索浮层（Alt+Space）───────────────────────── */
+const pal = { open: false, items: [], sel: 0, seq: 0 }
+
+function palOpen() {
+  pal.open = true
+  try { if (panel.current) panel.close(true) } catch {}
+  const box = $('#palette')
+  if (!box) return
+  box.classList.remove('hidden')
+  box.style.display = 'flex'   // 双保险：不受其它 .hidden 规则影响
+  const input = $('#pal-input')
+  if (input) { input.value = ''; input.focus() }
+  pal.sel = 0
+  palRender('')
+}
+
+function palClose() {
+  pal.open = false
+  const box = $('#palette')
+  if (box) { box.classList.add('hidden'); box.style.display = 'none' }
+  try { window.desktop.paletteClose() } catch {}
+}
+
+function palItemIcon(it) {
+  const span = el('span', 'pi-icon')
+  if (it.kind === 'app' && it.app && it.app.icon) {
+    const img = new Image()
+    img.src = it.app.icon
+    span.appendChild(img)
+  } else if (it.kind === 'app') {
+    span.textContent = (it.label || '?').slice(0, 1).toUpperCase()
+  } else if (it.kind === 'file') {
+    span.textContent = it.file && it.file.dir ? '📁' : '📄'
+  } else {
+    span.textContent = '='
+  }
+  return span
+}
+
+async function palRender(q) {
+  const list = $('#pal-list')
+  if (!list) return
+  const query = String(q || '').trim()
+  const items = []
+
+  if (!query) {
+    for (const a of state.apps.slice(0, 8)) items.push({ kind: 'app', app: a, label: a.name })
+  } else {
+    const lower = query.toLowerCase()
+    let remote = null
+    try { remote = await window.desktop.paletteQuery(query) } catch {}
+
+    // 计算
+    if (remote && typeof remote.calc === 'number') {
+      items.push({ kind: 'calc', label: `${query} = ${remote.calc}`, value: remote.calc })
+    }
+    // 应用（名称 + 拼音首字母）
+    for (const a of state.apps.filter((x) => matchApp(x, lower)).slice(0, 8)) {
+      items.push({ kind: 'app', app: a, label: a.name })
+    }
+    // 文件
+    for (const f of (remote && remote.files) || []) {
+      items.push({ kind: 'file', file: f, label: f.name })
+    }
+  }
+
+  pal.items = items
+  if (pal.sel >= items.length) pal.sel = 0
+  list.innerHTML = ''
+
+  if (!items.length) {
+    list.appendChild(el('div', 'pal-empty', query ? '没有匹配结果' : '输入应用名、文件名，或算式…'))
+    return
+  }
+
+  items.forEach((it, i) => {
+    const row = el('div', 'pal-item' + (i === pal.sel ? ' sel' : ''))
+    row.appendChild(palItemIcon(it))
+    row.appendChild(el('span', 'pi-name', it.label))
+    row.appendChild(el('span', 'pi-kind', it.kind === 'app' ? '应用' : it.kind === 'file' ? (it.file.dir ? '文件夹' : '文件') : '计算'))
+    row.addEventListener('mouseenter', () => { pal.sel = i; palHighlight() })
+    row.addEventListener('click', () => palActivate(i))
+    list.appendChild(row)
+  })
+}
+
+function palHighlight() {
+  const rows = document.querySelectorAll('#pal-list .pal-item')
+  rows.forEach((r, i) => r.classList.toggle('sel', i === pal.sel))
+  const cur = rows[pal.sel]
+  if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest' })
+}
+
+async function palActivate(index) {
+  const it = pal.items[index]
+  if (!it) return
+  if (it.kind === 'app') {
+    palClose()
+    launch(it.app)
+    return
+  }
+  if (it.kind === 'file') {
+    palClose()
+    launch({ name: it.file.name, path: it.file.path })
+    return
+  }
+  if (it.kind === 'calc') {
+    try {
+      await navigator.clipboard.writeText(String(it.value))
+      toast('已复制结果：' + it.value)
+    } catch {
+      toast('结果：' + it.value)
+    }
+    palClose()
+  }
+}
+
+function bindPalette() {
+  const input = $('#pal-input')
+  const box = $('#palette')
+  if (!input || !box) return
+
+  let timer = 0
+  input.addEventListener('input', () => {
+    clearTimeout(timer)
+    const v = input.value
+    timer = setTimeout(() => palRender(v), 140)
+  })
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      if (pal.items.length) { pal.sel = (pal.sel + 1) % pal.items.length; palHighlight() }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      if (pal.items.length) { pal.sel = (pal.sel - 1 + pal.items.length) % pal.items.length; palHighlight() }
+    } else if (e.key === 'Enter') {
+      e.preventDefault()
+      palActivate(pal.sel)
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      palClose()
+    }
+  })
+
+  box.addEventListener('pointerdown', (e) => { if (e.target === box) palClose() })
+
+  if (window.desktop.onPaletteOpen) window.desktop.onPaletteOpen(() => palOpen())
+  // 触控板三指手势：Windows 通过「程序 + --gesture=」把动作转给已有实例
+  if (window.desktop.onPanelOpen) {
+    window.desktop.onPanelOpen((name) => {
+      if (name && ['drawer', 'shade', 'niagara'].includes(name)) panel.open(name)
+    })
+  }
+}
+
+
+/* ── 搜索（支持名称子串 + 拼音首字母）───────────────── */
+function matchApp(app, q) {
+  const name = (app.name || '').toLowerCase()
+  if (name.includes(q)) return true
+  const py = (app.py || '').toLowerCase()
+  if (!py) return false
+  // wx → 微信；weixin → 微信（逐字母匹配首字母串）
+  return py.startsWith(q) || py.includes(q)
+}
+
+function bindSearch() {
+  const input = $('#drawer-search')
+  let timer = 0
+  input.addEventListener('input', () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      const q = input.value.trim().toLowerCase()
+      if (!q) { closeFolderDetail(); return }
+      const hits = state.apps.filter((a) => matchApp(a, q)).slice(0, 60)
+      $('#dd-title').textContent = `搜索「${input.value.trim()}」（${hits.length}）`
+      const grid = $('#dd-grid')
+      grid.innerHTML = ''
+      hits.forEach((a) => grid.appendChild(appTile(a)))
+      $('#drawer-detail').classList.remove('hidden')
+    }, 140)
+  })
+}
+
+/* ── 壁纸（系统 / 自选 / 轮播 / 视频 / 透明模式）────── */
+const wall = { mode: 'system', url: '', list: [], idx: 0, timer: 0, video: '', sysTimer: 0, sysUrl: '', engine: false }
+
+function setWallImage(url) {
+  const wp = $('#wallpaper')
+  const img = $('#wallpaper-img')
+  if (!wp || !img) return
+  wp.classList.remove('has-video')
+  const v = $('#wallpaper-video')
+  if (v) { try { v.pause(); v.removeAttribute('src') } catch {} }
+  img.src = url
+  wp.classList.add('has-image')
+}
+
+function setWallVideo(url) {
+  const wp = $('#wallpaper')
+  const v = $('#wallpaper-video')
+  if (!wp || !v) return
+  wp.classList.remove('has-image')
+  v.src = url
+  v.play().catch(() => {})
+  wp.classList.add('has-video')
+}
+
+async function applyWallpaper() {
+  const wp = $('#wallpaper')
+  if (!wp) return
+  // 系统壁纸模式下若第三方动态壁纸（Wallpaper Engine / Lively）在运行，
+  // 同样走透明穿透，否则外壳静态图会盖住动态壁纸
+  let engine = false
+  if (wall.mode === 'system') {
+    try { engine = !!(await window.desktop.wallEngineRunning()) } catch {}
+  }
+  wall.engine = engine
+  const isTransparent = wall.mode === 'transparent' || (wall.mode === 'system' && engine)
+  document.body.classList.toggle('wall-transparent', isTransparent)
+  // 关键：html 元素也有不透明背景，必须一起清掉，否则整窗仍然盖住 Wallpaper Engine
+  document.documentElement.style.background = isTransparent ? 'transparent' : ''
+  // 穿透露出原生桌面时隐藏 Explorer 图标防重合；退出穿透时由 main 还回（只还自己隐藏的）
+  if (window.desktop.wallPassthrough) window.desktop.wallPassthrough(isTransparent).catch(() => {})
+  clearInterval(wall.timer)
+  clearInterval(wall.sysTimer)
+
+  if (isTransparent) {
+    try { window.desktop.setWindowTransparent && window.desktop.setWindowTransparent(true) } catch {}
+    // system 模式穿透时仍需监听：动态壁纸进程开关 / 系统壁纸变化
+    if (wall.mode === 'system') startSysWatch()
+    return
+  }
+
+  if (wall.mode === 'video' && wall.video) {
+    setWallVideo(wall.video)
+    return
+  }
+
+  if (wall.mode === 'custom' && wall.url) {
+    setWallImage(wall.url)
+    return
+  }
+
+  if (wall.mode === 'slideshow' && wall.list.length) {
+    wall.idx = 0
+    setWallImage(wall.list[0])
+    wall.timer = setInterval(() => {
+      wall.idx = (wall.idx + 1) % wall.list.length
+      setWallImage(wall.list[wall.idx])
+    }, 30000)
+    return
+  }
+
+  // 默认：跟随系统壁纸
+  try {
+    const url = await window.desktop.getWallpaper()
+    if (url) { wall.sysUrl = url; setWallImage(url) }
+    else {
+      wp.classList.remove('has-image')
+      wp.style.backgroundImage = ''
+    }
+  } catch {}
+  // 系统壁纸可能在外部被更换（设置/Wallpaper Engine 等），定时比对路径，
+  // 一变就用新地址覆盖当前壁纸，避免外壳一直停在旧图上。
+  startSysWatch()
+}
+
+/* 系统壁纸跟随定时器：比对壁纸路径 + 感知动态壁纸进程开关（穿透分支复用） */
+function startSysWatch() {
+  clearInterval(wall.sysTimer)
+  wall.sysTimer = setInterval(async () => {
+    if (wall.mode !== 'system') return
+    try {
+      const engine = !!(await window.desktop.wallEngineRunning())
+      if (engine !== wall.engine) { applyWallpaper(); return } // 动态壁纸开/关 → 重新判定穿透
+      if (engine) return // 动态壁纸运行期间保持穿透，不抢静态图
+      const url = await window.desktop.getWallpaper()
+      if (!url || url === wall.sysUrl) return
+      wall.sysUrl = url
+      setWallImage(url)
+    } catch {}
+  }, 3000)
+}
+
+async function initWallpaper() {
+  try {
+    const s = await window.desktop.wallGetSettings()
+    wall.mode = s.wallMode || 'system'
+    wall.url = s.wallpaper || ''
+    wall.list = Array.isArray(s.wallpaperList) ? s.wallpaperList : []
+    wall.video = s.wallpaperVideo || ''
+  } catch {}
+  await applyWallpaper()
+}
+
+async function setWallMode(mode) {
+  wall.mode = mode
+  try { await window.desktop.wallSetMode(mode) } catch {}
+  await applyWallpaper()
+  const names = {
+    transparent: '透明模式（第三方动态壁纸可见）',
+    system: '跟随系统壁纸',
+    custom: '自定义图片',
+    slideshow: '文件夹轮播',
+    video: '视频壁纸',
+  }
+  toast('已切换到：' + (names[mode] || mode))
+}
+
+/* ── 桌面图标右键菜单 ───────────────────────────────── */
+function showFileMenu(x, y, item) {
+  const menu = $('#cmenu')
+  if (!menu) return
+  menu.innerHTML = ''
+
+  const add = (label, run) => {
+    const node = el('div', 'cmenu-item', label)
+    node.addEventListener('click', async (e) => {
+      e.stopPropagation()
+      hideContextMenu()
+      await run()
+    })
+    menu.appendChild(node)
+  }
+
+  add('打开', () => launch({ name: item.fullName, path: item.path, icon: item.icon }))
+  add('打开所在位置', () => window.desktop.fsShowInFolder(item.path))
+  add('重命名…', async () => {
+    const next = window.prompt('重命名', item.fullName)
+    if (!next || next === item.fullName) return
+    const r = await window.desktop.fsRename(item.path, next)
+    if (r && r.ok) { toast('已重命名'); renderDesktopIcons() }
+    else toast('重命名失败：' + ((r && r.error) || '未知错误'))
+  })
+  add('删除到回收站', async () => {
+    if (!window.confirm(`把「${item.fullName}」移到回收站？`)) return
+    const r = await window.desktop.fsTrash(item.path)
+    if (r && r.ok) { toast('已移到回收站'); renderDesktopIcons() }
+    else toast('删除失败：' + ((r && r.error) || '未知错误'))
+  })
+  add('属性', () => window.desktop.fsProperties(item.path))
+
+  menu.classList.remove('hidden')
+  const rect = menu.getBoundingClientRect()
+  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 12)) + 'px'
+  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 12)) + 'px'
+}
+
+/* ── 桌面右键菜单 ───────────────────────────────────── */
+function hideContextMenu() {
+  $('#cmenu')?.classList.add('hidden')
+}
+
+function showDesktopMenu(x, y) {
+  const menu = $('#cmenu')
+  if (!menu) return
+  menu.innerHTML = ''
+
+  const addItem = (label, active, run) => {
+    const item = el('div', 'cmenu-item' + (active ? ' active' : ''), label)
+    item.addEventListener('click', async (e) => {
+      e.stopPropagation()
+      hideContextMenu()
+      await run()
+    })
+    menu.appendChild(item)
+  }
+  const addSep = () => menu.appendChild(el('div', 'cmenu-sep'))
+  const addLabel = (text) => menu.appendChild(el('div', 'cmenu-label', text))
+
+  addLabel('桌面壁纸')
+  addItem('跟随系统壁纸', wall.mode === 'system', () => setWallMode('system'))
+  addItem('选择图片…', wall.mode === 'custom', async () => {
+    const r = await window.desktop.wallPickImage()
+    if (r && r.ok) { wall.mode = 'custom'; wall.url = r.url; await window.desktop.wallSetMode('custom'); await applyWallpaper() }
+  })
+  addItem(`选择文件夹轮播…（${wall.list.length || 0} 张）`, wall.mode === 'slideshow', async () => {
+    const r = await window.desktop.wallPickFolder()
+    if (r && r.ok) { wall.mode = 'slideshow'; wall.list = r.list; await applyWallpaper() }
+  })
+  addItem('选择视频壁纸…（mp4/webm）', wall.mode === 'video', async () => {
+    const r = await window.desktop.wallPickVideo()
+    if (r && r.ok) { wall.mode = 'video'; wall.video = r.url; await applyWallpaper() }
+  })
+  addSep()
+  addLabel('动态壁纸')
+  addItem('透明模式（Wallpaper Engine 可见）', wall.mode === 'transparent', () => setWallMode('transparent'))
+  addSep()
+  addLabel('桌面接管（准 Shell）')
+  addItem('接管桌面（隐藏原生图标 + 任务栏）', false, async () => {
+    const r = await window.desktop.takeover(true)
+    if (r && r.ok) {
+      toast('已接管桌面：原生图标与系统任务栏已隐藏')
+      try { await applyTaskbar(true) } catch {}
+    } else {
+      toast('接管失败：' + ((r && r.error) || '未知错误'))
+    }
+  })
+  addItem('还原原生桌面', false, async () => {
+    const r = await window.desktop.takeover(false)
+    if (r && r.ok) {
+      toast('已还原原生桌面：图标与系统任务栏已恢复')
+      try { await applyTaskbar(false) } catch {}
+    } else {
+      toast('还原失败：' + ((r && r.error) || '未知错误'))
+    }
+  })
+  addSep()
+  addItem('刷新桌面图标', false, () => renderDesktopIcons())
+  addSep()
+  // 退出走 shell:quit → app.quit，before-quit 会还回系统任务栏与原生图标
+  addItem('退出桌面外壳', false, () => window.desktop.quit())
+
+  menu.classList.remove('hidden')
+  const rect = menu.getBoundingClientRect()
+  const left = Math.min(x, window.innerWidth - rect.width - 12)
+  const top = Math.min(y, window.innerHeight - rect.height - 12)
+  menu.style.left = Math.max(8, left) + 'px'
+  menu.style.top = Math.max(8, top) + 'px'
+}
+
+/* ── 使用频率学习：常启动的应用在分类里排前面 ─────────── */
+async function applyUsageLearning() {
+  try {
+    const recent = await window.desktop.getRecentApps()
+    if (!recent || !recent.length) return
+    const rank = new Map(recent.map((r, i) => [r.path, i]))
+    for (const list of state.byCat.values()) {
+      list.sort((a, b) => {
+        const ra = rank.has(a.path) ? rank.get(a.path) : 999
+        const rb = rank.has(b.path) ? rank.get(b.path) : 999
+        return ra - rb
+      })
+    }
+  } catch {}
+}
+
+/* ── 启动 ────────────────────────────────────────────── */
+async function boot() {
+  const data = await window.desktop.getApps()
+  state.apps = data.apps || []
+  state.categories = data.categories || []
+
+  // UWP / 商店应用（异步补入，不阻塞首屏）
+  window.desktop.getUwp().then((uwp) => {
+    if (!uwp || !uwp.length) return
+    state.categories.push({ id: 'uwp', name: '商店应用', color: '#7c8cf8', icon: '⊞' })
+    for (const u of uwp.slice(0, 60)) {
+      const app = { id: 'uwp:' + u.appId, name: u.name, path: '', icon: '', category: 'uwp', uwp: u.appId, py: '' }
+      state.apps.push(app)
+      if (!state.byCat.has('uwp')) state.byCat.set('uwp', [])
+      state.byCat.get('uwp').push(app)
+    }
+    renderFolders()
+    buildNiagara()
+    console.log('UWP_ADDED ' + uwp.length)
+  }).catch(() => {})
+
+  for (const app of state.apps) {
+    if (!state.byCat.has(app.category)) state.byCat.set(app.category, [])
+    state.byCat.get(app.category).push(app)
+  }
+
+  await applyUsageLearning()
+
+  renderDock()
+  renderFolders()
+  renderDesktopIcons()
+  buildNiagara()
+  bindNiagaraInput()
+  renderQuick()
+  renderCalendar()
+
+  // 流体云 + 卡片栏
+  widgetLoad()
+  document.body.dataset.widgetTheme = (state.settings && state.settings.widgetTheme) || 'glass'
+  renderWidgets()
+  bindWidgetPicker()
+  cloudIdle()
+  pollMedia()
+  setInterval(pollMedia, 4000)
+  setInterval(cloudProgressTick, 1000) // 音乐进度 1s 插值（平滑进度条 + 时间文本）
+  setInterval(() => {
+    // 系统 / 进程卡片定时刷新（其他卡片不重绘，避免闪烁）
+    document.querySelectorAll('.widget').forEach((card) => {
+      const id = card.dataset.id
+      const w = widgets.list.find((x) => x.id === id)
+      if (!w) return
+      const body = card.querySelector('.wg-body')
+      if (!body) return
+      if (w.kind === 'system') renderSystemWidget(body)
+      else if (w.kind === 'process') renderProcessWidget(body)
+    })
+  }, 5000)
+  // 天气每 10 分钟刷新一次
+  setInterval(() => {
+    const card = document.querySelector('.widget')
+    const list = document.querySelectorAll('.widget')
+    list.forEach((c) => {
+      const w = widgets.list.find((x) => x.id === c.dataset.id)
+      if (w && w.kind === 'weather') {
+        const body = c.querySelector('.wg-body')
+        if (body) renderWeatherWidget(body)
+      }
+    })
+  }, 10 * 60 * 1000)
+  // 载入完成 → 流体云任务提示
+  setTimeout(() => cloudTask(`已载入 ${state.apps.length} 个应用`, '桌面外壳就绪', 100), 900)
+  // 流体云：单击展开/收起，双击打开对应应用
+  const fc = $('#fluid-cloud')
+  if (fc) {
+    fc.addEventListener('click', (e) => { e.stopPropagation(); cloudToggleExpand() })
+    fc.addEventListener('dblclick', (e) => { e.stopPropagation(); cloudOpenSource() })
+    fc.addEventListener('mouseenter', () => { clearTimeout(cloud.expandTimer); cloudFit() })
+    fc.addEventListener('mouseleave', () => cloudFit())
+    // 分辨率、缩放或显示器切换后，展开态固定宽度也要随视口重算
+    window.addEventListener('resize', cloudFit)
+    // morph 结束后移除 fc-swap，避免覆盖 notify/media 的常驻动画
+    fc.addEventListener('animationend', (e) => { if (e.animationName === 'fcMorph') fc.classList.remove('fc-swap') })
+    // 暂存架数量胶囊：点击直达 shelf 视图
+    const badge = $('#fc-badge')
+    if (badge) badge.addEventListener('click', (e) => { e.stopPropagation(); cloudToggleExpand('shelf') })
+    // 文件拖到岛上暂存（参考 fly-island / 岛仔；只记路径不复制文件）
+    fc.addEventListener('dragover', (e) => {
+      let types = []
+      try { types = Array.from(e.dataTransfer.types || []) } catch {}
+      if (!types.includes('Files')) return
+      e.preventDefault()
+      e.stopPropagation()
+      e.dataTransfer.dropEffect = 'copy'
+      if (cloud.state !== 'drop') {
+        cloud.dropPrev = cloud.last
+        cloudSet('drop', '松开暂存文件', '只记住位置，不复制文件')
+      }
+    })
+    fc.addEventListener('dragleave', (e) => {
+      if (cloud.state !== 'drop') return
+      if (e.relatedTarget && fc.contains(e.relatedTarget)) return
+      const prev = cloud.dropPrev || { state: 'idle', title: '桌面外壳', sub: '' }
+      cloudSet(prev.state, prev.title, prev.sub, prev.opts || {})
+    })
+    fc.addEventListener('drop', (e) => {
+      const files = Array.from((e.dataTransfer && e.dataTransfer.files) || [])
+      if (!files.length) return
+      e.preventDefault()
+      e.stopPropagation()
+      let added = 0
+      for (const f of files) {
+        const p = f.path || ''
+        if (!p || cloud.shelf.some((x) => x.path === p)) continue
+        cloud.shelf.push({ path: p, name: f.name || p.split('\\').pop(), size: f.size || 0, fresh: true })
+        added++
+      }
+      cloudShelfSave()
+      setTimeout(() => { for (const x of cloud.shelf) x.fresh = false }, 1200)
+      cloud.view = 'shelf'
+      fc.dataset.expanded = 'true'
+      cloudSet('shelf', '文件暂存架', cloud.shelf.length + ' 个文件 · 拖出复用，移除不删原文件')
+      toast(added ? '已暂存 ' + added + ' 个文件' : '已在暂存架中')
+      clearTimeout(cloud.expandTimer)
+      cloud.expandTimer = setTimeout(() => {
+        if (fc.dataset.expanded === 'true') { fc.dataset.expanded = 'false'; cloud.view = ''; cloudRenderExtra(); cloudFit() }
+      }, 8000)
+    })
+  }
+  // 歌词走字：1s 心跳（无媒体时为空操作）
+  cloud.lyricTimer = setInterval(() => cloudLyricTick(false), 1000)
+  initSystem()
+  initWallpaper()
+  refreshStats()
+  refreshRecent()
+  refreshNotifications()
+  setInterval(refreshStats, 5000)
+  setInterval(() => {
+    if (panel.current === 'shade') { refreshRecent(); refreshNotifications() }
+  }, 30000)
+
+  // 恢复沉浸式底栏状态（系统任务栏若可见，说明上次隐藏失败，直接回退）
+  try {
+    const st = await window.desktop.taskbarGet()
+    const wantOn = !!(st && st.hidden)
+    if (wantOn) {
+      let sys = null
+      try { sys = await window.desktop.taskbarState() } catch {}
+      if (sys && sys.systemVisible) {
+        await applyTaskbar(false)
+        try { await window.desktop.taskbarSet(false) } catch {}
+      } else {
+        await applyTaskbar(true)
+      }
+    } else {
+      await applyTaskbar(false)
+    }
+  } catch {}
+
+  panel.init()
+  bindSearch()
+  bindPalette()
+
+  // 读取设置（拖拽排序 / 手动归组）
+  try {
+    const s = await window.desktop.settingsGet()
+    state.settings = s || {}
+    if (Object.keys(state.settings).length) renderDesktopIcons()
+  } catch {}
+  cloudShelfLoad() // 暂存架跨重启保留（参考 fly-island / 岛仔）
+  cloudRefreshBadge()
+
+  // 点击边缘标签
+  $('#edge-bottom').addEventListener('click', () => panel.open('drawer'))
+  $('#edge-right').addEventListener('click', () => panel.open('niagara'))
+  $('#edge-top').addEventListener('click', () => panel.open('shade'))
+  $('#drawer-close').addEventListener('click', () => panel.close())
+  $('#scrim').addEventListener('click', () => panel.close())
+  $('#dd-back').addEventListener('click', closeFolderDetail)
+  $('#noti-clear').addEventListener('click', clearAllNotifications)
+  // 恢复按钮：仅有隐藏通知时显示，点击恢复全部（补上 restoreNotifications 的接线）
+  const notiRestore = el('button', 'noti-btn hidden', '恢复')
+  notiRestore.id = 'noti-restore'
+  notiRestore.title = '恢复被隐藏的通知'
+  notiRestore.addEventListener('click', restoreNotifications)
+  $('#noti-clear').parentNode.insertBefore(notiRestore, $('#noti-clear'))
+  $('#cal-prev').addEventListener('click', () => {
+    const y = cal.month === 1 ? cal.year - 1 : cal.year
+    const m = cal.month === 1 ? 12 : cal.month - 1
+    renderCalendar(y, m)
+  })
+  $('#cal-next').addEventListener('click', () => {
+    const y = cal.month === 12 ? cal.year + 1 : cal.year
+    const m = cal.month === 12 ? 1 : cal.month + 1
+    renderCalendar(y, m)
+  })
+  $('#cal-back').addEventListener('click', closeCalDetail)
+
+  // 沉浸式底栏按钮
+  $('#tb-start').addEventListener('click', () => panel.open('drawer'))
+  $('#tb-search').addEventListener('click', () => {
+    panel.open('drawer')
+    setTimeout(() => { const s = $('#drawer-search'); if (s) s.focus() }, 420)
+  })
+  $('#tb-noti').addEventListener('click', () => panel.open('shade'))
+  $('#tb-vol').addEventListener('click', () => window.desktop.openUri('ms-settings:sound'))
+  $('#tb-batt').addEventListener('click', () => window.desktop.openUri('ms-settings:batterysaver'))
+  $('#fm-close').addEventListener('click', () => $('#file-modal').classList.add('hidden'))
+  $('#file-modal').addEventListener('click', (e) => {
+    if (e.target.id === 'file-modal') $('#file-modal').classList.add('hidden')
+  })
+
+  // 鼠标滚轮在边缘区直接开抽屉（笔记本无触屏时的主力交互）
+  document.addEventListener('wheel', (e) => {
+    if (panel.current) return
+    if (inScrollable(e.target)) return // 滚动豁免：卡片滚动不触发边缘手势
+    const zone = gestureZone(e.clientX, e.clientY)
+    if (!zone) return
+    if (zone === 'drawer' && e.deltaY < 0) { e.preventDefault(); panel.open('drawer') }
+    else if (zone === 'shade' && e.deltaY > 0) { e.preventDefault(); panel.open('shade') }
+    else if (zone === 'niagara') {
+      // 右缘只认水平意图：垂直滚动不再误开列表
+      if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return
+      const now = performance.now()
+      const dir = Math.sign(e.deltaX)
+      if (now - edgeTp.last > 400 || edgeTp.dir !== dir) { edgeTp.n = 0; edgeTp.dir = dir }
+      edgeTp.last = now
+      edgeTp.n += 1
+      if (edgeTp.n < 2) return
+      e.preventDefault(); panel.open('niagara')
+    }
+  }, { passive: false })
+
+  // ── 触控板双指手势：上滑→应用抽屉 / 下滑→控制中心 / 左滑→应用列表 ──────
+  // Windows 不把"几根手指"交给应用，只能拿到 wheel 的方向/步长/频率；
+  // 双指在触控板上只产生滚动，不会触发系统的三指/四指手势，因此不会误触。
+  // 鼠标滚轮每次 delta 很大（±100/±120），用「单事件上限 + 事件数」把它排除。
+  // 指数推断算法（Electron 内可观测信号）：
+  //   1 指 = pointer 拖动/点击 → 边缘拉拽手势；
+  //   2 指 = 小步长连续 wheel → 方向仲裁（垂直=抽屉/控制中心，水平=列表）；
+  //   3/4 指 = 被 Windows shell 截走（任务视图等），不到应用，系统保留；
+  //   鼠标滚轮 = 大步长量化 delta → 排除出双指手势。
+  // 仲裁顺序：滚动豁免 → 输入源分类 → 方向意图累积 → 阈值 + 600ms 冷却。
+  document.addEventListener('wheel', (e) => {
+    if (panel.current) return
+    if (e.ctrlKey) return // 捏合缩放交给页面
+    if (inScrollable(e.target)) return // 滚动豁免：卡片上双指只滚动，不出手势
+    if (Math.abs(e.deltaY) >= 80 || Math.abs(e.deltaX) >= 80) { tp.fired = true; tp.src = 'mouse'; return } // 鼠标滚轮
+    const now = performance.now()
+    if (now - tp.last > 320) { tp.x = 0; tp.y = 0; tp.n = 0; tp.start = now; tp.fired = false }
+    tp.last = now
+    tp.src = 'touchpad' // 小步长连续 = 触控板双指
+    tp.x += e.deltaX
+    tp.y += e.deltaY
+    tp.n += 1
+    if (tp.fired) return
+    if (now < tp.cool) return // 触发后 600ms 冷却，防连发误触
+    if (tp.n < 4 || now - tp.start > 500) return
+
+    const ax = Math.abs(tp.x)
+    const ay = Math.abs(tp.y)
+    const TH = 140
+    if (ay >= TH && ay > ax * 1.5) {
+      tp.fired = true
+      tp.cool = now + 600
+      // 自然滚动：手指上滑 → deltaY 为正
+      if (tp.y > 0) { e.preventDefault(); panel.open('drawer') }   // 双指上滑：应用/文件夹
+      else { e.preventDefault(); panel.open('shade') }              // 双指下滑：控制中心
+    } else if (ax >= TH && ax > ay * 1.5) {
+      tp.fired = true
+      tp.cool = now + 600
+      if (tp.x < 0) { e.preventDefault(); panel.open('niagara') }   // 双指左滑：找应用
+      else { e.preventDefault(); if (panel.current) panel.close() }
+    }
+  }, { passive: false })
+
+  // 桌面右键菜单：换壁纸 / 透明模式 / 刷新图标
+  document.addEventListener('contextmenu', (e) => {
+    e.preventDefault()
+    if (panel.current) return
+    showDesktopMenu(e.clientX, e.clientY)
+  })
+
+  // 全局拖放兜底：Electron 里如果不全局 preventDefault，内部拖拽会被当成「拖到窗口外」
+  // 表现为：拖起来有影子，但松手不生效
+  const hasJsonPayload = (dt) => {
+    try { return !!dt && Array.from(dt.types || []).includes('application/json') } catch { return false }
+  }
+  // 兜底 dropEffect：不覆盖具体目标已设的值；仍为 none 时按 effectAllowed 选合法操作。
+  // 旧版无条件设 move，应用拖出 effectAllowed=copy 会被判「禁止放置」（有影子但松手不生效）
+  const fallbackDropEffect = (dt) => {
+    if (dt.dropEffect !== 'none') return
+    const a = dt.effectAllowed || 'all'
+    dt.dropEffect = (a === 'copy' || a === 'copyLink') ? 'copy' : (a === 'link' ? 'link' : 'move')
+  }
+  document.addEventListener('dragover', (e) => {
+    if (!hasJsonPayload(e.dataTransfer)) return
+    e.preventDefault()
+    fallbackDropEffect(e.dataTransfer)
+  }, false)
+  document.addEventListener('dragenter', (e) => {
+    if (!hasJsonPayload(e.dataTransfer)) return
+    e.preventDefault()
+    fallbackDropEffect(e.dataTransfer)
+  }, false)
+  document.addEventListener('drop', (e) => {
+    if (!hasJsonPayload(e.dataTransfer)) return
+    e.preventDefault()
+  }, false)
+
+  document.addEventListener('pointerdown', (e) => {
+    if (!e.target.closest || !e.target.closest('#cmenu')) hideContextMenu()
+  })
+  window.addEventListener('blur', hideContextMenu)
+
+  // 拖拽手势（鼠标也可以拖）
+  document.body.addEventListener('pointerdown', onPointerDown)
+  document.body.addEventListener('pointermove', onPointerMove)
+  document.body.addEventListener('pointerup', onPointerUp)
+  document.body.addEventListener('pointercancel', onPointerUp)
+
+  window.addEventListener('keydown', (e) => {
+    if (pal.open) {
+      if (e.key === 'Escape') { e.preventDefault(); palClose() }
+      return
+    }
+    if (e.target && e.target.tagName === 'INPUT') {
+      if (e.key === 'Escape') { e.target.blur(); panel.close() }
+      return
+    }
+    if (e.altKey && e.key === '1') { e.preventDefault(); panel.open('drawer') }
+    if (e.altKey && e.key === '2') { e.preventDefault(); panel.open('shade') }
+    if (e.altKey && e.key === '3') { e.preventDefault(); panel.open('niagara') }
+    if (e.key === 'Escape') {
+      if (panel.current) panel.close()
+      else window.desktop.hide()
+    }
+    if (e.key === 'ArrowUp' && panel.current === 'niagara') { niagara.target -= 1; clampNiagara() }
+    if (e.key === 'ArrowDown' && panel.current === 'niagara') { niagara.target += 1; clampNiagara() }
+  })
+
+  console.log('PANEL_KEY=' + PANEL_KEY + ' search=' + location.search)
+  if (PANEL_KEY === 'menu') setTimeout(() => showDesktopMenu(320, 300), 600)
+  else if (PANEL_KEY === 'taskbar') setTimeout(() => toggleTaskbar(), 700)
+  else if (PANEL_KEY === 'palette') setTimeout(() => {
+    palOpen()
+    const i = $('#pal-input')
+    if (i) { i.value = '设置'; i.dispatchEvent(new Event('input')) }
+  }, 700)
+  else if (PANEL_KEY) setTimeout(() => panel.open(PANEL_KEY), 400)
+
+  setTimeout(() => toast(`已载入 ${state.apps.length} 个应用 · 滚轮放边缘可开抽屉`), 900)
+}
+
+boot()

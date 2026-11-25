@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>桌面外壳 v3</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="wallpaper">
+    <img id="wallpaper-img" alt="" draggable="false" />
+    <video id="wallpaper-video" muted loop autoplay playsinline></video>
+  </div>
+  <div id="wallpaper-scrim"></div>
+
+  <header id="statusbar">
+    <div class="brand"><span class="brand-dot"></span><span class="brand-name">Desktop</span></div>
+    <div class="sb-right">
+      <span id="sb-clock">--:--</span>
+      <span id="sb-date">--</span>
+    </div>
+  </header>
+
+  <!-- 流体云（灵动岛）：顶部中央胶囊，随事件形变 -->
+  <div id="fluid-cloud" class="fluid-cloud" data-state="idle">
+    <div class="fc-inner">
+      <div class="fc-dot"></div>
+      <div class="fc-main">
+        <div class="fc-title" id="fc-title">桌面外壳</div>
+        <div class="fc-sub" id="fc-sub"></div>
+      </div>
+      <div class="fc-cover" id="fc-cover"></div>
+      <div class="fc-wave" id="fc-wave"><i></i><i></i><i></i></div>
+      <div class="fc-badge hidden" id="fc-badge" title="文件暂存架"></div>
+      <div class="fc-actions" id="fc-actions"></div>
+      <div class="fc-progress" id="fc-progress"></div>
+      <div class="fc-time hidden" id="fc-time"></div>
+      <div class="fc-lyrics hidden" id="fc-lyrics"></div>
+      <div class="fc-shelf hidden" id="fc-shelf"></div>
+    </div>
+  </div>
+
+  <main id="home">
+    <div id="desktop-icons" class="desktop-icons"></div>
+    <div class="home-widget">
+      <div id="home-time" class="hc-time">--:--</div>
+      <div id="home-date" class="hc-date">--</div>
+      <div class="home-tip">双击打开 · 双指滑动 · Alt+Space 搜索</div>
+    </div>
+    <!-- 卡片栏（右列）：日历 / 播放器 / 系统 / 进程 / 便签 -->
+    <aside id="widgets" class="widgets"></aside>
+    <button id="widget-add" class="widget-add" title="添加卡片">＋</button>
+  </main>
+
+  <!-- 桌面文件分类面板 -->
+  <section id="file-modal" class="hidden">
+    <div class="fm-panel">
+      <div class="fm-head">
+        <span id="fm-title">文件</span>
+        <button id="fm-close">关闭</button>
+      </div>
+      <div id="fm-grid" class="fm-grid"></div>
+    </div>
+  </section>
+
+  <nav id="dock" aria-label="程序坞"></nav>
+
+  <!-- 边缘把手：鼠标可点击，滚轮可触发 -->
+  <button id="edge-top" class="edge edge-top"><span>通知</span></button>
+  <button id="edge-bottom" class="edge edge-bottom"><span>应用</span></button>
+  <button id="edge-right" class="edge edge-right"><span>列表</span></button>
+
+  <div id="scrim" class="scrim"></div>
+
+  <!-- 抽屉一：应用（上滑 / Alt+1） -->
+  <section id="drawer" class="sheet sheet-bottom">
+    <div class="sheet-head">
+      <div class="sheet-title"><span class="grab"></span><span>应用</span></div>
+      <input id="drawer-search" type="text" placeholder="搜索应用…" autocomplete="off" spellcheck="false" />
+      <button class="sheet-close" id="drawer-close">关闭</button>
+    </div>
+
+    <div id="drawer-folders" class="drawer-folders"></div>
+
+    <div id="drawer-detail" class="drawer-detail hidden">
+      <div class="dd-head">
+        <button id="dd-back">‹ 返回</button>
+        <span id="dd-title">文件夹</span>
+      </div>
+      <div id="dd-grid" class="dd-grid"></div>
+    </div>
+  </section>
+
+  <!-- 抽屉二：Niagara 列表（右缘左滑 / Alt+3） -->
+  <aside id="niagara" class="sheet sheet-right">
+    <div class="ni-head">全部应用</div>
+  </aside>
+  <div id="ni-label" class="ni-label hidden"></div>
+
+  <!-- 抽屉三：通知中心（下滑 / Alt+2）· 左控制 / 右通知 -->
+  <section id="shade" class="sheet sheet-top">
+    <div class="shade-body">
+
+      <!-- 左：控制中心 -->
+      <div class="cc-left">
+        <div class="shade-clock">
+          <div id="shade-time">--:--</div>
+          <div id="shade-date">--</div>
+        </div>
+
+        <div class="sliders">
+          <div class="slider-row" id="sl-brightness">
+            <span class="sl-icon">☀</span>
+            <div class="sl-track"><div class="sl-fill"></div><div class="sl-thumb"></div></div>
+            <span class="sl-val">--</span>
+          </div>
+          <div class="slider-row" id="sl-volume">
+            <span class="sl-icon">🔊</span>
+            <div class="sl-track"><div class="sl-fill"></div><div class="sl-thumb"></div></div>
+            <span class="sl-val">--</span>
+          </div>
+        </div>
+
+        <div class="quick-grid" id="quick-grid"></div>
+
+        <div class="stats-card stats-compact">
+          <div class="stat-item">
+            <div class="stat-label">电量</div>
+            <div class="stat-value" id="st-battery">--</div>
+            <div class="stat-bar"><i id="st-battery-bar" style="width:0"></i></div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-label">内存</div>
+            <div class="stat-value" id="st-mem">--</div>
+            <div class="stat-bar"><i id="st-mem-bar" style="width:0"></i></div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-label">CPU</div>
+            <div class="stat-value" id="st-cpu">--</div>
+            <div class="stat-bar"><i id="st-cpu-bar" style="width:0"></i></div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-label">已运行</div>
+            <div class="stat-value" id="st-uptime">--</div>
+            <div class="stat-bar"><i style="width:0"></i></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右：通知 + 日历 + 最近使用 -->
+      <div class="cc-right">
+        <div class="noti-card">
+          <div class="recent-head">
+            <span>通知 <span class="noti-count" id="noti-count"></span></span>
+            <span class="noti-actions">
+              <span class="recent-tip" id="noti-status">读取中…</span>
+              <button class="noti-btn" id="noti-clear">清除全部</button>
+            </span>
+          </div>
+          <div class="noti-list" id="noti-list"></div>
+        </div>
+
+        <div class="cc-right-bottom">
+          <div class="cal-card cal-compact">
+            <div class="cal-head">
+              <button class="cal-nav" id="cal-prev">‹</button>
+              <span id="cal-month">--</span>
+              <button class="cal-nav" id="cal-next">›</button>
+            </div>
+            <div id="cal-main">
+              <div class="cal-weekdays" id="cal-weekdays"></div>
+              <div class="cal-grid" id="cal-grid"></div>
+            </div>
+            <div id="cal-detail" class="cal-detail hidden">
+              <div class="cd-head">
+                <button id="cal-back">‹ 返回</button>
+                <span id="cd-title"></span>
+              </div>
+              <div class="cd-body">
+                <div class="cd-row"><span class="cd-label">农历</span><span id="cd-lunar"></span></div>
+                <div class="cd-row"><span class="cd-label">干支</span><span id="cd-ganzhi"></span></div>
+                <div class="cd-row"><span class="cd-label">值神</span><span id="cd-zhixing"></span></div>
+                <div class="cd-row"><span class="cd-label">宜</span><span id="cd-yi" class="cd-yi"></span></div>
+                <div class="cd-row"><span class="cd-label">忌</span><span id="cd-ji" class="cd-ji"></span></div>
+                <div class="cd-row" id="cd-jq-row" style="display:none"><span class="cd-label">节气</span><span id="cd-jieqi"></span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="recent-card">
+            <div class="recent-head">
+              <span>最近使用</span>
+              <span class="recent-tip">点击直接打开</span>
+            </div>
+            <div class="recent-apps" id="recent-apps"></div>
+            <div class="recent-files" id="recent-files"></div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <div id="toast" class="hidden"></div>
+
+  <!-- 全局搜索浮层（Alt+Space） -->
+  <div id="palette" class="palette hidden">
+    <div class="pal-inner">
+      <div class="pal-head">
+        <span class="pal-icon">⌘</span>
+        <input id="pal-input" class="pal-input" placeholder="搜索应用、文件，或输入算式（如 12*3.5）…" autocomplete="off" spellcheck="false">
+        <span class="pal-esc">Esc</span>
+      </div>
+      <div id="pal-list" class="pal-list"></div>
+      <div class="pal-foot">
+        <span>↑↓ 选择</span><span>Enter 打开</span><span>Esc 关闭</span><span>Alt+Space 呼出</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 沉浸式底栏（隐藏系统任务栏时出现） -->
+  <footer id="taskbar" class="taskbar hidden">
+    <button class="tb-btn" id="tb-start" title="开始 · 应用抽屉（Alt+1）">⊞</button>
+    <button class="tb-btn" id="tb-search" title="搜索应用">🔍</button>
+    <div id="tb-windows" class="tb-windows"></div>
+    <div class="tb-tray">
+      <button class="tb-icon" id="tb-tray" title="显示隐藏的图标 · 后台应用">⌃</button>
+      <button class="tb-icon" id="tb-noti" title="通知中心（Alt+2）">🔔<span class="tb-badge hidden" id="tb-badge">0</span></button>
+      <button class="tb-icon" id="tb-vol" title="音量设置">🔊</button>
+      <button class="tb-icon" id="tb-batt" title="电源设置">🔋</button>
+      <span class="tb-clock" id="tb-clock">--:--</span>
+    </div>
+  </footer>
+
+  <!-- 托盘向上展开浮层（沉浸栏 ^ / Dock 右端入口） -->
+  <div id="traypop" class="traypop" role="dialog" aria-label="托盘与后台应用"></div>
+
+  <!-- 桌面右键菜单 -->
+  <div id="cmenu" class="cmenu hidden"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

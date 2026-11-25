@@ -1,0 +1,944 @@
+// DesktopShell 常驻图标服务（P0 骨架）
+// 职责：通过命名管道接收指令，串行地隐藏/还原原生桌面图标，并落盘状态供崩溃恢复。
+// 设计要点：
+//   1) 状态以「桌面真实视图」为准，注册表 HideIcons 只作为副产品同步；
+//   2) 0x7402 是切换命令，只在状态不符时发送一次，并轮询校验；
+//   3) 单线程处理命令，天然串行，替代 Electron 侧的 iconOpChain 竞态处理；
+//   4) 父进程消失 / 收到 shutdown 时，只还原「自己隐藏过」的图标。
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32;
+using System.Web.Script.Serialization;
+
+namespace DesktopShell
+{
+    internal static class Program
+    {
+        private const string MutexName = "Local\\DesktopShell.Helper.v1";
+        private const string DefaultPipeName = "DesktopShell.Helper.v1";
+        private const int ProtocolVersion = 1;
+
+        private static string _pipeName = DefaultPipeName;
+        private static string _stateDir = "";
+        private static int _parentPid;
+        // --once <cmd>：单次执行模式（供宿主同步调用，避免 PowerShell 冷启动）
+        private static string _onceCmd = "";
+        private static string _outFile = "";
+        private static volatile bool _shutdownRequested;
+        private static readonly object _logLock = new object();
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+
+        private static int Main(string[] args)
+        {
+            try
+            {
+                return Run(args);
+            }
+            catch (Exception e)
+            {
+                Log("FATAL " + e);
+                return 1;
+            }
+        }
+
+        private static int Run(string[] args)
+        {
+            ParseArgs(args);
+            if (_stateDir.Length == 0)
+            {
+                _stateDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "DesktopShell", "data");
+            }
+            try { Directory.CreateDirectory(_stateDir); } catch { }
+
+            // 单次模式：不起服务、不占 Mutex，执行一条命令后立即返回（同步调用场景）
+            if (_onceCmd.Length > 0) return RunOnce();
+
+            bool createdNew;
+            Mutex mutex = new Mutex(true, MutexName, out createdNew);
+            if (!createdNew)
+            {
+                Log("already running, exit");
+                return 2;
+            }
+
+            Log(string.Format("start pid={0} pipe={1} state={2}",
+                Process.GetCurrentProcess().Id, _pipeName, _stateDir));
+
+            // 启动对账：上次异常退出且图标是本服务隐藏的，先还原为可见（宁可见不可丢）
+            StateStore.StartSession(_stateDir);
+
+            if (_parentPid > 0) StartParentWatch();
+            // 事件订阅走独立线程与独立管道，保证命令服务始终可响应
+            Thread eventThread = new Thread(RunEventServer) { IsBackground = true, Name = "helper-events" };
+            eventThread.Start();
+            RunServer();
+            StateStore.RestoreIfOwned(_stateDir);
+            Log("exit clean");
+            GC.KeepAlive(mutex);
+            return 0;
+        }
+
+        private static void ParseArgs(string[] args)
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                switch (args[i])
+                {
+                    case "--pipe":
+                        if (i + 1 < args.Length) _pipeName = args[++i];
+                        break;
+                    case "--state-dir":
+                        if (i + 1 < args.Length) _stateDir = args[++i];
+                        break;
+                    case "--parent-pid":
+                        if (i + 1 < args.Length)
+                        {
+                            int pid;
+                            if (int.TryParse(args[++i], out pid)) _parentPid = pid;
+                        }
+                        break;
+                    case "--once":
+                        if (i + 1 < args.Length) _onceCmd = args[++i];
+                        break;
+                    case "--out":
+                        if (i + 1 < args.Length) _outFile = args[++i];
+                        break;
+                }
+            }
+        }
+
+        // ── 单次执行（同步调用）：只做一件事，输出 JSON 到 stdout / --out ──
+        private static int RunOnce()
+        {
+            string result;
+            switch (_onceCmd)
+            {
+                case "icons.hide":
+                    Icons.SetVisible(false);
+                    Thread.Sleep(60);
+                    StateStore.SetOwned(_stateDir, true, true);
+                    result = Json.Serialize(Icons.Snapshot());
+                    break;
+                case "icons.show":
+                    Icons.SetVisible(true);
+                    Thread.Sleep(60);
+                    StateStore.SetOwned(_stateDir, false, false);
+                    result = Json.Serialize(Icons.Snapshot());
+                    break;
+                case "taskbar.hide":
+                    Taskbar.SetVisible(false);
+                    StateStore.SetTaskbarOwned(_stateDir, true);
+                    result = Json.Serialize(Taskbar.Snapshot());
+                    break;
+                case "taskbar.show":
+                    Taskbar.SetVisible(true);
+                    StateStore.SetTaskbarOwned(_stateDir, false);
+                    result = Json.Serialize(Taskbar.Snapshot());
+                    break;
+                case "taskbar.state":
+                    result = Json.Serialize(Taskbar.Snapshot());
+                    break;
+                case "audio.get":
+                    result = Json.Serialize(Audio.Snapshot());
+                    break;
+                case "audio.mute":
+                    result = Json.Serialize(Audio.ToggleMute());
+                    break;
+                default:
+                    // 单次模式供独立回归与诊断使用；正式调用走下方命名管道。
+                    if (_onceCmd.StartsWith("audio.set:", StringComparison.Ordinal))
+                    {
+                        result = Json.Serialize(Audio.SetVolume(Convert.ToInt32(_onceCmd.Substring(10))));
+                    }
+                    else
+                    {
+                        result = Json.Serialize(BuildStateResult());
+                    }
+                    break;
+            }
+            if (_outFile.Length > 0)
+            {
+                try { File.WriteAllText(_outFile, result, new UTF8Encoding(false)); } catch { }
+            }
+            // GUI 子系统进程没有控制台，但标准输出句柄由宿主传入，仍可写
+            try { Console.Out.WriteLine(result); Console.Out.Flush(); } catch { }
+            return 0;
+        }
+
+        /// <summary>状态快照：图标视图为主，附带任务栏可见性（不改变 hidden 的既有语义）</summary>
+        private static Dictionary<string, object> BuildStateResult()
+        {
+            Dictionary<string, object> result = Icons.Snapshot();
+            result["taskbarVisible"] = Taskbar.IsVisible();
+            return result;
+        }
+
+        // ── 命名管道服务 ────────────────────────────────────────────
+        private static void RunServer()
+        {
+            bool loggedListen = false;
+            while (!_shutdownRequested)
+            {
+                NamedPipeServerStream pipe;
+                try
+                {
+                    pipe = CreatePipe(_pipeName);
+                }
+                catch (Exception e)
+                {
+                    Log("create pipe failed: " + e);
+                    Thread.Sleep(500);
+                    continue;
+                }
+                if (!loggedListen)
+                {
+                    Log("pipe listening: " + _pipeName);
+                    loggedListen = true;
+                }
+                try
+                {
+                    pipe.WaitForConnection();
+                    Log("client connected");
+                }
+                catch (Exception e)
+                {
+                    Log("wait failed: " + e.Message);
+                    try { pipe.Dispose(); } catch { }
+                    Thread.Sleep(200);
+                    continue;
+                }
+
+                try
+                {
+                    using (pipe)
+                    using (StreamReader reader = new StreamReader(pipe, new UTF8Encoding(false)))
+                    using (StreamWriter writer = new StreamWriter(pipe, new UTF8Encoding(false)))
+                    {
+                        writer.AutoFlush = true;
+                        string line;
+                        while (!_shutdownRequested && (line = reader.ReadLine()) != null)
+                        {
+                            if (line.Length == 0) continue;
+                            writer.WriteLine(HandleLine(line));
+                        }
+                    }
+                }
+                catch (IOException)
+                {
+                    // 客户端读完即断开时 Flush/Dispose 会抛「管道已中断」，属正常现象，不记为错误
+                }
+                catch (Exception e)
+                {
+                    Log("session error: " + e.Message);
+                }
+                Log("session closed");
+            }
+        }
+
+        private static NamedPipeServerStream CreatePipe(string name)
+        {
+            try
+            {
+                PipeSecurity security = new PipeSecurity();
+                SecurityIdentifier currentUser = WindowsIdentity.GetCurrent().User;
+                security.AddAccessRule(new PipeAccessRule(
+                    currentUser, PipeAccessRights.FullControl, AccessControlType.Allow));
+                return new NamedPipeServerStream(name, PipeDirection.InOut, 1,
+                    PipeTransmissionMode.Byte, PipeOptions.None, 8192, 8192, security);
+            }
+            catch
+            {
+                // 受限环境下退回默认安全描述符，保证服务仍可用
+                return new NamedPipeServerStream(name, PipeDirection.InOut, 1,
+                    PipeTransmissionMode.Byte, PipeOptions.None, 8192, 8192);
+            }
+        }
+
+        /// <summary>
+        /// 事件管道：与命令管道分开，避免长连接订阅独占单线程命令服务。
+        /// 只服务 fgwatch 订阅，客户端断开后重建实例等待下一个订阅者。
+        /// </summary>
+        private static void RunEventServer()
+        {
+            string name = _pipeName + ".events";
+            while (!_shutdownRequested)
+            {
+                NamedPipeServerStream pipe = null;
+                try
+                {
+                    pipe = CreatePipe(name);
+                    pipe.WaitForConnection();
+                    Log("events: subscriber connected");
+                    using (pipe)
+                    using (StreamReader reader = new StreamReader(pipe, new UTF8Encoding(false)))
+                    using (StreamWriter writer = new StreamWriter(pipe, new UTF8Encoding(false)))
+                    {
+                        writer.AutoFlush = true;
+                        string line = reader.ReadLine();
+                        if (line != null && line.Length > 0) StreamForeground(writer, pipe, line);
+                    }
+                    Log("events: subscriber closed");
+                }
+                catch (IOException)
+                {
+                    // 订阅者主动断开属正常
+                    try { if (pipe != null) pipe.Dispose(); } catch { }
+                }
+                catch (Exception e)
+                {
+                    Log("events: session ended (" + e.Message + ")");
+                    try { if (pipe != null) pipe.Dispose(); } catch { }
+                    Thread.Sleep(100);
+                }
+            }
+        }
+
+        private static string HandleLine(string line)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            int id = 0;
+            Dictionary<string, object> req;
+            try
+            {
+                req = Json.Deserialize<Dictionary<string, object>>(line);
+            }
+            catch (Exception e)
+            {
+                return Error(-1, "bad json: " + e.Message);
+            }
+            if (req == null) return Error(-1, "empty request");
+            if (req.ContainsKey("id") && req["id"] != null)
+            {
+                try { id = Convert.ToInt32(req["id"]); } catch { id = 0; }
+            }
+            string cmd = req.ContainsKey("cmd") && req["cmd"] != null ? Convert.ToString(req["cmd"]) : "";
+            Log("cmd=" + cmd);
+
+            try
+            {
+                object result;
+                switch (cmd)
+                {
+                    case "ping":
+                        result = new Dictionary<string, object> { { "pong", true } };
+                        break;
+                    case "hello":
+                        result = new Dictionary<string, object>
+                        {
+                            { "protocolVersion", ProtocolVersion },
+                            { "pid", Process.GetCurrentProcess().Id },
+                            { "pipe", _pipeName }
+                        };
+                        break;
+                    case "state":
+                        result = BuildStateResult();
+                        break;
+                    case "taskbar.hide":
+                        Taskbar.SetVisible(false);
+                        StateStore.SetTaskbarOwned(_stateDir, true);
+                        result = Taskbar.Snapshot();
+                        break;
+                    case "taskbar.show":
+                        Taskbar.SetVisible(true);
+                        StateStore.SetTaskbarOwned(_stateDir, false);
+                        result = Taskbar.Snapshot();
+                        break;
+                    case "taskbar.state":
+                        result = Taskbar.Snapshot();
+                        break;
+                    case "audio.get":
+                        result = Audio.Snapshot();
+                        break;
+                    case "audio.set":
+                        if (!req.ContainsKey("value")) throw new ArgumentException("missing volume");
+                        result = Audio.SetVolume(Convert.ToInt32(req["value"]));
+                        break;
+                    case "audio.mute":
+                        result = Audio.ToggleMute();
+                        break;
+                    case "fg":
+                        result = Foreground.Snapshot();
+                        break;
+                    case "icons.hide":
+                        Icons.SetVisible(false);
+                        // 等视图重新排布后再取快照，避免 itemCount 短暂为 0
+                        Thread.Sleep(60);
+                        StateStore.SetOwned(_stateDir, true, true);
+                        result = Icons.Snapshot();
+                        break;
+                    case "icons.show":
+                        Icons.SetVisible(true);
+                        Thread.Sleep(60);
+                        StateStore.SetOwned(_stateDir, false, false);
+                        result = Icons.Snapshot();
+                        break;
+                    case "shutdown":
+                        StateStore.RestoreIfOwned(_stateDir);
+                        _shutdownRequested = true;
+                        result = new Dictionary<string, object> { { "bye", true } };
+                        break;
+                    default:
+                        return Error(id, "unknown cmd: " + cmd);
+                }
+                Dictionary<string, object> resp = new Dictionary<string, object>
+                {
+                    { "id", id },
+                    { "ok", true },
+                    { "ms", sw.ElapsedMilliseconds },
+                    { "result", result }
+                };
+                return Json.Serialize(resp);
+            }
+            catch (Exception e)
+            {
+                Log("cmd " + cmd + " failed: " + e.Message);
+                return Error(id, e.Message);
+            }
+        }
+
+        private static string Error(int id, string message)
+        {
+            Dictionary<string, object> resp = new Dictionary<string, object>
+            {
+                { "id", id },
+                { "ok", false },
+                { "error", message }
+            };
+            return Json.Serialize(resp);
+        }
+
+        // ── 前台窗口监听（替代 shellctl.ps1 fgwatch，用于识别 Win+D / 显示桌面） ──
+        /// <summary>长连接订阅：先回执，再只在类名变化时推送一行；客户端断开即退出</summary>
+        private static void StreamForeground(StreamWriter writer, NamedPipeServerStream pipe, string line)
+        {
+            int id = 0;
+            try
+            {
+                Dictionary<string, object> req = Json.Deserialize<Dictionary<string, object>>(line);
+                if (req != null && req.ContainsKey("id") && req["id"] != null) id = Convert.ToInt32(req["id"]);
+            }
+            catch { }
+            Log("fgwatch subscribed");
+            try
+            {
+                writer.WriteLine(Json.Serialize(new Dictionary<string, object>
+                {
+                    { "id", id },
+                    { "ok", true },
+                    { "result", new Dictionary<string, object> { { "subscribed", true } } }
+                }));
+            }
+            catch
+            {
+                return;
+            }
+
+            string last = null;
+            while (!_shutdownRequested && pipe.IsConnected)
+            {
+                string cls = Foreground.ClassName();
+                if (cls != last)
+                {
+                    last = cls;
+                    try
+                    {
+                        writer.WriteLine(Json.Serialize(new Dictionary<string, object>
+                        {
+                            { "event", "foreground" },
+                            { "cls", cls }
+                        }));
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                }
+                Thread.Sleep(400);
+            }
+            Log("fgwatch ended");
+        }
+
+        // ── 父进程看护：Electron 死掉时还原图标并退出 ────────────────
+        private static void StartParentWatch()
+        {
+            try
+            {
+                IntPtr handle = Native.OpenProcess(Native.SYNCHRONIZE, false, _parentPid);
+                if (handle == IntPtr.Zero)
+                {
+                    Log("parent open failed pid=" + _parentPid);
+                    return;
+                }
+                Thread thread = new Thread(delegate()
+                {
+                    Native.WaitForSingleObject(handle, Native.INFINITE);
+                    Log("parent exited, restore owned icons");
+                    StateStore.RestoreIfOwned(_stateDir);
+                    Environment.Exit(0);
+                });
+                thread.IsBackground = true;
+                thread.Start();
+            }
+            catch (Exception e)
+            {
+                Log("parent watch failed: " + e.Message);
+            }
+        }
+
+        internal static void Log(string message)
+        {
+            try
+            {
+                lock (_logLock)
+                {
+                    string path = Path.Combine(_stateDir.Length > 0 ? _stateDir : ".", "helper.log");
+                    File.AppendAllText(path,
+                        DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss.fff") + " " + message + "\r\n",
+                        new UTF8Encoding(false));
+                }
+            }
+            catch { }
+        }
+    }
+
+    // ── 桌面图标真实状态控制 ────────────────────────────────────────
+    internal static class Icons
+    {
+        private const string RegKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+        private const string RegValueName = "HideIcons";
+        private const uint WM_COMMAND = 0x0111;
+        private const int CMD_TOGGLE_ICONS = 0x7402;
+        private const uint LVM_GETITEMCOUNT = 0x1004;
+        private const int SHCNE_ASSOCCHANGED = 0x08000000;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindow(string className, string windowName);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string windowName);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("shell32.dll")]
+        private static extern void SHChangeNotify(int eventId, int flags, IntPtr item1, IntPtr item2);
+
+        /// <summary>定位承载桌面图标视图的 SHELLDLL_DefView 与其 SysListView32</summary>
+        internal static bool TryFindDefView(out IntPtr defView, out IntPtr listView)
+        {
+            defView = IntPtr.Zero;
+            listView = IntPtr.Zero;
+
+            IntPtr progman = FindWindow("Progman", null);
+            if (TryMatch(progman, out defView, out listView)) return true;
+
+            IntPtr after = IntPtr.Zero;
+            while (true)
+            {
+                IntPtr worker = FindWindowEx(IntPtr.Zero, after, "WorkerW", null);
+                if (worker == IntPtr.Zero) break;
+                if (TryMatch(worker, out defView, out listView)) return true;
+                after = worker;
+            }
+            defView = IntPtr.Zero;
+            listView = IntPtr.Zero;
+            return false;
+        }
+
+        private static bool TryMatch(IntPtr host, out IntPtr defView, out IntPtr listView)
+        {
+            defView = IntPtr.Zero;
+            listView = IntPtr.Zero;
+            if (host == IntPtr.Zero) return false;
+            IntPtr view = FindWindowEx(host, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (view == IntPtr.Zero) return false;
+            IntPtr list = FindWindowEx(view, IntPtr.Zero, "SysListView32", "FolderView");
+            if (list == IntPtr.Zero) return false;
+            defView = view;
+            listView = list;
+            return true;
+        }
+
+        internal static bool ReadRegistryHidden()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RegKeyPath))
+                {
+                    if (key == null) return false;
+                    object value = key.GetValue(RegValueName);
+                    if (value == null) return false;
+                    return Convert.ToInt32(value) == 1;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void WriteRegistryHidden(bool hidden)
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RegKeyPath))
+                {
+                    if (key != null) key.SetValue(RegValueName, hidden ? 1 : 0, RegistryValueKind.DWord);
+                }
+            }
+            catch (Exception e)
+            {
+                Program.Log("write registry failed: " + e.Message);
+            }
+        }
+
+        /// <summary>按真实视图设置图标可见性；0x7402 只在需要时切换一次</summary>
+        internal static void SetVisible(bool wantVisible)
+        {
+            IntPtr defView, listView;
+            for (int i = 0; i < 4; i++)
+            {
+                if (!TryFindDefView(out defView, out listView)) break;
+                bool visible = IsWindowVisible(listView);
+                if (visible == wantVisible) break;
+                SendMessage(defView, WM_COMMAND, (IntPtr)CMD_TOGGLE_ICONS, IntPtr.Zero);
+                Thread.Sleep(80);
+            }
+
+            // 以视图实际状态回写注册表，消除历史失步
+            bool actualHidden;
+            if (TryFindDefView(out defView, out listView))
+            {
+                actualHidden = !IsWindowVisible(listView);
+            }
+            else
+            {
+                actualHidden = !wantVisible;
+            }
+            WriteRegistryHidden(actualHidden);
+            try { SHChangeNotify(SHCNE_ASSOCCHANGED, 0, IntPtr.Zero, IntPtr.Zero); } catch { }
+        }
+
+        internal static Dictionary<string, object> Snapshot()
+        {
+            IntPtr defView, listView;
+            bool hasView = TryFindDefView(out defView, out listView);
+            bool registryHidden = ReadRegistryHidden();
+            bool viewVisible = hasView && IsWindowVisible(listView);
+            int items = 0;
+            if (hasView)
+            {
+                try { items = (int)SendMessage(listView, LVM_GETITEMCOUNT, IntPtr.Zero, IntPtr.Zero); } catch { }
+            }
+            bool hidden = hasView ? ((!viewVisible) || registryHidden) : registryHidden;
+
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            result["hidden"] = hidden;
+            result["viewVisible"] = hasView ? (object)viewVisible : null;
+            result["registryHidden"] = registryHidden ? 1 : 0;
+            result["items"] = items;
+            return result;
+        }
+    }
+
+    // ── 系统任务栏显隐（与 shellctl.ps1 的 Taskbar 行为保持一致） ──────
+    internal static class Taskbar
+    {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindow(string className, string windowName);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int cmd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        private static readonly string[] Classes = { "Shell_TrayWnd", "Shell_SecondaryTrayWnd" };
+
+        /// <summary>隐藏/显示主任务栏与副屏任务栏（SW_HIDE=0 / SW_SHOW=5）</summary>
+        internal static void SetVisible(bool visible)
+        {
+            foreach (string cls in Classes)
+            {
+                IntPtr h = FindWindow(cls, null);
+                if (h != IntPtr.Zero) ShowWindow(h, visible ? 5 : 0);
+            }
+        }
+
+        internal static bool IsVisible()
+        {
+            IntPtr h = FindWindow("Shell_TrayWnd", null);
+            if (h == IntPtr.Zero) return false;
+            return IsWindowVisible(h);
+        }
+
+        internal static Dictionary<string, object> Snapshot()
+        {
+            bool visible = IsVisible();
+            return new Dictionary<string, object>
+            {
+                { "visible", visible },
+                { "hidden", !visible }
+            };
+        }
+    }
+
+    // ── 前台窗口类名（识别 Progman / WorkerW = 系统显示桌面） ──────────
+    internal static class Foreground
+    {
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        internal static string ClassName()
+        {
+            IntPtr h = GetForegroundWindow();
+            if (h == IntPtr.Zero) return "";
+            StringBuilder sb = new StringBuilder(128);
+            GetClassName(h, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
+        internal static Dictionary<string, object> Snapshot()
+        {
+            return new Dictionary<string, object> { { "cls", ClassName() } };
+        }
+    }
+
+    // ── 所有权状态落盘 ──────────────────────────────────────────────
+    internal sealed class SessionState
+    {
+        public bool unclean { get; set; }
+        public bool owned { get; set; }
+        public bool hidden { get; set; }
+        // 任务栏是否由本服务隐藏（硬杀自愈时一并还原）
+        public bool taskbarOwned { get; set; }
+        public string updated { get; set; }
+    }
+
+    internal static class StateStore
+    {
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+
+        private static string FilePath(string dir)
+        {
+            return Path.Combine(dir, "helper-state.json");
+        }
+
+        internal static SessionState Read(string dir)
+        {
+            try
+            {
+                string path = FilePath(dir);
+                if (!File.Exists(path)) return new SessionState();
+                string raw = File.ReadAllText(path, Encoding.UTF8).Trim();
+                if (raw.Length == 0) return new SessionState();
+                SessionState state = Json.Deserialize<SessionState>(raw);
+                return state ?? new SessionState();
+            }
+            catch
+            {
+                return new SessionState();
+            }
+        }
+
+        private static void Write(string dir, SessionState state)
+        {
+            try
+            {
+                state.updated = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss.fff");
+                File.WriteAllText(FilePath(dir), Json.Serialize(state), new UTF8Encoding(false));
+            }
+            catch (Exception e)
+            {
+                Program.Log("write state failed: " + e.Message);
+            }
+        }
+
+        /// <summary>进程启动：上次未干净退出且是自己隐藏的，先还原再标记本轮未完成</summary>
+        internal static void StartSession(string dir)
+        {
+            SessionState state = Read(dir);
+            if (state.unclean && state.owned && state.hidden)
+            {
+                Program.Log("recover: previous session left icons hidden, restoring");
+                Icons.SetVisible(true);
+                state.owned = false;
+                state.hidden = false;
+            }
+            // 硬杀场景：任务栏同样必须还回去，否则用户没有任务栏
+            if (state.unclean && state.taskbarOwned)
+            {
+                Program.Log("recover: previous session left taskbar hidden, restoring");
+                Taskbar.SetVisible(true);
+                state.taskbarOwned = false;
+            }
+            state.unclean = true;
+            Write(dir, state);
+        }
+
+        internal static void SetTaskbarOwned(string dir, bool owned)
+        {
+            SessionState state = Read(dir);
+            state.taskbarOwned = owned;
+            state.unclean = true;
+            Write(dir, state);
+        }
+
+        internal static void SetOwned(string dir, bool owned, bool hidden)
+        {
+            SessionState state = Read(dir);
+            state.owned = owned;
+            state.hidden = hidden;
+            state.unclean = true;
+            Write(dir, state);
+        }
+
+        /// <summary>只还原本服务隐藏过的图标与任务栏，不碰用户手动隐藏</summary>
+        internal static void RestoreIfOwned(string dir)
+        {
+            SessionState state = Read(dir);
+            if (state.owned)
+            {
+                Program.Log("restore: icons were hidden by helper, showing");
+                Icons.SetVisible(true);
+            }
+            if (state.taskbarOwned)
+            {
+                Program.Log("restore: taskbar was hidden by helper, showing");
+                Taskbar.SetVisible(true);
+            }
+            state.owned = false;
+            state.hidden = false;
+            state.taskbarOwned = false;
+            state.unclean = false;
+            Write(dir, state);
+        }
+    }
+
+    /// <summary>Windows 默认输出设备音量：直接走 Core Audio，不模拟多媒体键。</summary>
+    internal static class Audio
+    {
+        internal static Dictionary<string, object> Snapshot()
+        {
+            return Change(null, false);
+        }
+
+        internal static Dictionary<string, object> SetVolume(int value)
+        {
+            if (value < 0 || value > 100) throw new ArgumentOutOfRangeException("value");
+            return Change(value, false);
+        }
+
+        internal static Dictionary<string, object> ToggleMute()
+        {
+            return Change(null, true);
+        }
+
+        /// <summary>读取真实状态；可选设置绝对音量或切换静音，最后统一从系统读回。</summary>
+        private static Dictionary<string, object> Change(int? level, bool toggleMute)
+        {
+            IMMDeviceEnumerator enumerator = null;
+            IMMDevice device = null;
+            IAudioEndpointVolume endpoint = null;
+            try
+            {
+                enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+                enumerator.GetDefaultAudioEndpoint(0, 0, out device);
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                object activated;
+                device.Activate(iid, 23, IntPtr.Zero, out activated);
+                endpoint = (IAudioEndpointVolume)activated;
+                Guid eventContext = Guid.Empty;
+                if (level.HasValue)
+                {
+                    endpoint.SetMasterVolumeLevelScalar(level.Value / 100.0f, ref eventContext);
+                }
+                if (toggleMute)
+                {
+                    bool oldMute;
+                    endpoint.GetMute(out oldMute);
+                    endpoint.SetMute(!oldMute, ref eventContext);
+                }
+                float scalar;
+                bool muted;
+                endpoint.GetMasterVolumeLevelScalar(out scalar);
+                endpoint.GetMute(out muted);
+                return new Dictionary<string, object>
+                {
+                    { "volume", (int)Math.Round(scalar * 100.0, MidpointRounding.AwayFromZero) },
+                    { "muted", muted }
+                };
+            }
+            finally
+            {
+                if (endpoint != null) Marshal.FinalReleaseComObject(endpoint);
+                if (device != null) Marshal.FinalReleaseComObject(device);
+                if (enumerator != null) Marshal.FinalReleaseComObject(enumerator);
+            }
+        }
+
+        [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+        private class MMDeviceEnumerator { }
+
+        [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceEnumerator
+        {
+            void EnumAudioEndpoints(int dataFlow, uint stateMask, out IntPtr devices);
+            void GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+        }
+
+        [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDevice
+        {
+            void Activate([MarshalAs(UnmanagedType.LPStruct)] Guid iid, uint classContext,
+                IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object instance);
+        }
+
+        [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioEndpointVolume
+        {
+            void RegisterControlChangeNotify(IntPtr notify);
+            void UnregisterControlChangeNotify(IntPtr notify);
+            void GetChannelCount(out uint channelCount);
+            void SetMasterVolumeLevel(float levelDb, [MarshalAs(UnmanagedType.LPStruct)] ref Guid eventContext);
+            void SetMasterVolumeLevelScalar(float level, [MarshalAs(UnmanagedType.LPStruct)] ref Guid eventContext);
+            void GetMasterVolumeLevel(out float levelDb);
+            void GetMasterVolumeLevelScalar(out float level);
+            void SetChannelVolumeLevel(uint channel, float levelDb, [MarshalAs(UnmanagedType.LPStruct)] ref Guid eventContext);
+            void SetChannelVolumeLevelScalar(uint channel, float level, [MarshalAs(UnmanagedType.LPStruct)] ref Guid eventContext);
+            void GetChannelVolumeLevel(uint channel, out float levelDb);
+            void GetChannelVolumeLevelScalar(uint channel, out float level);
+            void SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, [MarshalAs(UnmanagedType.LPStruct)] ref Guid eventContext);
+            void GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+        }
+    }
+
+    internal static class Native
+    {
+        internal const int SYNCHRONIZE = 0x00100000;
+        internal const uint INFINITE = 0xFFFFFFFF;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern IntPtr OpenProcess(int access, bool inheritHandle, int processId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    }
+}
