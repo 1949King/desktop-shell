@@ -502,8 +502,14 @@ let shellWasMinimized = false
 // 系统手势只是最小化窗口并把前台交给 Progman，用户要的仍是壳的桌面，
 // 不能顺势切回原生桌面（只有用户主动隐藏壳时才展示原生桌面）。
 // 「最小化→还原」同时用于重建被系统停掉的透明合成面，否则壳会一直隐身。
+// 2026-11-25 实测更正：Win+D / 三指下滑时壳既没被最小化，也没停止绘制，而是系统把桌面窗口
+// (WorkerW) 抬到壳上面把它盖住（探针：WorkerW 在第 27/28 位，壳在第 160 位，可见、未最小化）。
+// 所以把壳抬回桌面窗口之上即可（见 raiseShellOverDesktop），不需要「最小化→还原」；那条路只在壳
+// 真被最小化或助手不可用时保留为兜底。
 let desktopPeekActive = false
 let shellRepairing = false
+// 本轮「显示桌面」期间是否做过「最小化→还原」重建；结束时据此决定要不要再重建一次
+let peekShellRepaired = false
 // 用户主动隐藏了壳（Ctrl+Alt+D / 托盘 / shell:hide）。
 // 系统「显示桌面」手势也会让壳不可见，两者必须区分：前者要原生桌面，后者要壳自己的桌面。
 let shellHiddenByUser = false
@@ -550,13 +556,24 @@ function rehideNativeIconsWhenShellBack() {
   if (iconsHiddenByUs || loadSettings().takeover) queueIconOp('hide')
 }
 
+/** 前台窗口是否就是壳自己（repairShellSurface 的 restore() 会激活壳）。
+ *  优先用助手随事件推来的前台句柄精确比对；没有句柄（PowerShell 回退监听）才退回 win.isFocused()。 */
+function isShellForeground(hwnd) {
+  if (!win || win.isDestroyed()) return false
+  if (typeof hwnd === 'number' && hwnd > 0) {
+    try { return hwnd === Number(win.getNativeWindowHandle().readBigInt64LE(0)) } catch {}
+  }
+  return win.isFocused()
+}
+
 /** 前台窗口类名变化：识别系统「显示桌面」的开始与结束 */
-function handleForegroundClass(cls) {
+function handleForegroundClass(cls, hwnd) {
   if (quitting) return
   // 前台是壳自己（repairShellSurface 的 restore() 会激活壳）→ 属自激变化，不参与 peek 判定。
   // 否则「minimize→restore」与 fgwatch 构成反馈环：restore 把前台交给壳→被误判 peek end→
   // 再修复→sink 把壳压到桌面层下→前台又回 Progman→再 enter，壳在桌面层上下振荡→空白桌面闪烁。
-  if (win && !win.isDestroyed() && win.isFocused()) return
+  // 自激事件只可能是壳自己的窗口，用前台句柄精确识别最可靠；win.isFocused() 只在拿不到句柄时兜底。
+  if (isShellForeground(hwnd)) return
   lastForegroundClass = cls
   if (DESKTOP_PEEK_CLASSES.includes(cls)) {
     enterDesktopPeek('foreground')
@@ -564,7 +581,16 @@ function handleForegroundClass(cls) {
   }
   if (!desktopPeekActive) return
   desktopPeekActive = false
-  bootLog('desktop peek end: repair shell surface (fg=' + cls + ')')
+  // 本轮 peek 没做过「最小化→还原」且壳可见：只是桌面窗口(WorkerW)曾压在壳上面，系统已把它沉回去。
+  // 不必再重建合成面（重建会把壳抬到应用上面闪一下、还抢走焦点），只校正层级、重分配合成面即可。
+  const layerOnly = !peekShellRepaired && !!win && !win.isDestroyed() && win.isVisible() && !win.isMinimized()
+  bootLog('desktop peek end: ' + (layerOnly ? 'layer only' : 'repair shell surface') + ' (fg=' + cls + ')')
+  if (layerOnly) {
+    nudgeComposite()
+    sinkBelowApps()
+    rehideNativeIconsWhenShellBack()
+    return
+  }
   // 先重建壳的透明合成面，壳重新画出来后再把原生图标藏回去，避免中间露出重复图标
   repairShellSurface(() => rehideNativeIconsWhenShellBack())
 }
@@ -577,6 +603,7 @@ function enterDesktopPeek(source) {
   if (quitting) return
   if (desktopPeekActive) return
   desktopPeekActive = true
+  peekShellRepaired = false
   if (!win || win.isDestroyed()) {
     showNativeIconsWhileShellHidden()
     return
@@ -587,8 +614,30 @@ function enterDesktopPeek(source) {
     return
   }
   bootLog('desktop peek (' + source + '): bring shell back over native desktop')
+  // 三指下滑这类手势只最小化当前窗口：系统把桌面窗口(WorkerW)抬到壳上面盖住它，壳自己没被最小化。
+  // 此时只抬层级即可：无还原动画、不抢焦点，也没有「最小化→还原」那几百毫秒延迟。
+  if (win.isVisible() && !win.isMinimized()) {
+    raiseShellOverDesktop()
+    return
+  }
   // 系统会连带最小化壳并停掉透明合成面，「最小化→还原」一次即可重建
   repairShellSurface()
+}
+
+/** 壳没被最小化、只是被系统抬起的桌面窗口(WorkerW / Progman)盖住时：把壳插到最上面的桌面窗口之上。
+ *  不激活、不改尺寸，没有还原动画，也不抢焦点。助手不可用时回退到「最小化→还原」重建。 */
+async function raiseShellOverDesktop() {
+  if (!win || win.isDestroyed()) return
+  try {
+    if (!desktopService.isEnabled()) throw new Error('helper disabled')
+    const hwnd = Number(win.getNativeWindowHandle().readBigInt64LE(0))
+    const res = await desktopService.callAction('raise', hwnd)
+    if (!res || res.ok !== true || res.raised !== true) throw new Error('raise rejected')
+    return
+  } catch (e) {
+    bootLog('desktop peek: raise via helper failed, fallback to repair (' + ((e && e.message) || e) + ')')
+  }
+  if (desktopPeekActive) repairShellSurface()
 }
 
 /** 重启壳窗口的透明合成面（实测：最小化→还原一次即可恢复绘制） */
@@ -596,6 +645,7 @@ function repairShellSurface(done) {
   if (!win || win.isDestroyed()) { if (done) done(); return }
   if (shellRepairing) { if (done) setTimeout(done, 600); return }
   shellRepairing = true
+  peekShellRepaired = true
   try { win.minimize() } catch {}
   setTimeout(() => {
     shellRepairing = false
@@ -616,7 +666,12 @@ function startForegroundWatcher() {
   if (fgWatcher || fgWatcherStopped) return
   if (desktopService.isEnabled()) {
     let gotClass = false
-    desktopService.subscribeForeground((cls) => { gotClass = true; handleForegroundClass(cls) })
+    desktopService.subscribeForeground((cls, hwnd) => {
+      // 首个事件留痕：排查「进桌面壳没反应」时，用它区分「事件没送到」与「主进程判定没过」
+      if (!gotClass) bootLog('fgwatch: first event cls=' + cls + ' hwnd=' + hwnd)
+      gotClass = true
+      handleForegroundClass(cls, hwnd)
+    })
     bootLog('fgwatch: subscribed via helper')
     // helper 订阅迟迟没有首帧时回退 PowerShell，保证「显示桌面」识别不失效
     setTimeout(() => {

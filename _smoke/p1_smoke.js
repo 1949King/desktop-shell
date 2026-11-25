@@ -21,7 +21,7 @@ function check(name, ok, detail) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-function connectOnce(cmd, timeout) {
+function connectOnce(cmd, timeout, value) {
   // 服务端每条命令后重建管道实例，存在极短空窗，需要重试
   const attempt = (left) => new Promise((resolve, reject) => {
     const socket = net.connect(PIPE)
@@ -36,7 +36,7 @@ function connectOnce(cmd, timeout) {
     }
     const timer = setTimeout(() => finish(new Error('timeout')), timeout || 1500)
     socket.setEncoding('utf8')
-    socket.on('connect', () => socket.write(JSON.stringify({ id: Date.now(), cmd }) + '\n'))
+    socket.on('connect', () => socket.write(JSON.stringify({ id: Date.now(), cmd, value }) + '\n'))
     socket.on('data', (c) => {
       buf += c
       const i = buf.indexOf('\n')
@@ -102,6 +102,12 @@ async function main() {
   const fg = await connectOnce('fg')
   check('P1-6 fg 返回前台窗口类名', !!(fg && fg.result && typeof fg.result.cls === 'string'), JSON.stringify(fg && fg.result))
 
+  // shell.raise：把壳抬到最上面的桌面窗口之上（进桌面不出现的主修复路径）。
+  // 这里用无效句柄只验证命令存在且能定位到桌面窗口，不动任何真实窗口的层级。
+  const raise = await connectOnce('shell.raise', 1500, 0).catch((e) => ({ error: e.message }))
+  check('P1-6b shell.raise 可用并定位到桌面窗口', !!(raise && raise.ok === true && raise.result && raise.result.raised === false && raise.result.desk > 0),
+    JSON.stringify(raise && raise.result))
+
   // fgwatch 长连接：回执 + 至少一帧前台类名（连接同样要容忍管道重建空窗）
   const frames = await new Promise((resolve) => {
     const got = []
@@ -133,6 +139,11 @@ async function main() {
   })
   check('P1-7 fgwatch 订阅回执 + 首帧推送', frames.some((m) => m.ok === true) && frames.some((m) => m.event === 'foreground' && typeof m.cls === 'string'),
     JSON.stringify(frames.slice(0, 3)))
+  // 前台事件必须带窗口句柄：主进程靠它区分「前台是壳自己」还是「同类(Chrome_WidgetWin_1)的应用」，
+  // 缺了就只剩 win.isFocused() 可用，进桌面后壳会不出现
+  const firstFrame = frames.find((m) => m.event === 'foreground')
+  check('P1-7b fgwatch 首帧带前台窗口句柄', !!firstFrame && Number.isFinite(firstFrame.hwnd) && firstFrame.hwnd > 0,
+    JSON.stringify(firstFrame))
 
   // 隐藏后 shutdown：必须由 helper 自动还原
   await connectOnce('taskbar.hide')

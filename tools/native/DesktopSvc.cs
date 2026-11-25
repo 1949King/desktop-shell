@@ -375,6 +375,10 @@ namespace DesktopShell
                     case "fg":
                         result = Foreground.Snapshot();
                         break;
+                    case "shell.raise":
+                        if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
+                        result = ShellLayer.Raise(Convert.ToInt64(req["value"]));
+                        break;
                     case "icons.hide":
                         Icons.SetVisible(false);
                         // 等视图重新排布后再取快照，避免 itemCount 短暂为 0
@@ -449,19 +453,25 @@ namespace DesktopShell
                 return;
             }
 
+            // 前台句柄与类名一起比较：壳和 Electron / Chrome 类应用同为 Chrome_WidgetWin_1，
+            // 只比类名会漏掉「壳自己 → 同类应用」的切换，「显示桌面」的结束就识别不到。
             string last = null;
+            long lastHwnd = 0;
             while (!_shutdownRequested && pipe.IsConnected)
             {
-                string cls = Foreground.ClassName();
-                if (cls != last)
+                IntPtr fgHwnd = Foreground.Hwnd();
+                string cls = Foreground.ClassNameOf(fgHwnd);
+                if (cls != last || fgHwnd.ToInt64() != lastHwnd)
                 {
                     last = cls;
+                    lastHwnd = fgHwnd.ToInt64();
                     try
                     {
                         writer.WriteLine(Json.Serialize(new Dictionary<string, object>
                         {
                             { "event", "foreground" },
-                            { "cls", cls }
+                            { "cls", cls },
+                            { "hwnd", lastHwnd }
                         }));
                     }
                     catch
@@ -469,7 +479,8 @@ namespace DesktopShell
                         break;
                     }
                 }
-                Thread.Sleep(400);
+                // 120ms 轮询：400ms 会让「进入桌面」的识别本身先慢半拍，壳露出来就有肉眼可见的延迟
+                Thread.Sleep(120);
             }
             Log("fgwatch ended");
         }
@@ -711,6 +722,21 @@ namespace DesktopShell
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
+        /// <summary>当前前台窗口句柄，随前台事件一起推送</summary>
+        internal static IntPtr Hwnd()
+        {
+            return GetForegroundWindow();
+        }
+
+        /// <summary>指定窗口的类名（与 Hwnd() 配对使用，保证类名和句柄取自同一个前台窗口）</summary>
+        internal static string ClassNameOf(IntPtr h)
+        {
+            if (h == IntPtr.Zero) return "";
+            StringBuilder sb = new StringBuilder(128);
+            GetClassName(h, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
         internal static string ClassName()
         {
             IntPtr h = GetForegroundWindow();
@@ -723,6 +749,53 @@ namespace DesktopShell
         internal static Dictionary<string, object> Snapshot()
         {
             return new Dictionary<string, object> { { "cls", ClassName() } };
+        }
+    }
+
+    // ── 把壳窗口抬到桌面窗口之上 ────────────────────────────────────
+    // 「显示桌面」手势会把 Progman / WorkerW 抬到普通窗口的最前面盖住壳；
+    // 这里把壳插到「Z 序最靠上的可见桌面窗口」的上方，不激活、不改尺寸。
+    // 注意 SetWindowPos(h, after) 是把 h 放在 after 的下方，所以要以前一个窗口为锚点。
+    internal static class ShellLayer
+    {
+        private delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr h);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        internal static Dictionary<string, object> Raise(long shellHwnd)
+        {
+            IntPtr shell = new IntPtr(shellHwnd);
+            IntPtr desk = IntPtr.Zero;
+            IntPtr anchor = IntPtr.Zero; // 紧邻目标桌面窗口之上的非桌面窗口；为 0 表示 HWND_TOP
+            IntPtr prev = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                StringBuilder sb = new StringBuilder(64);
+                GetClassName(h, sb, 64);
+                bool isDesk = sb.ToString() == "Progman" || sb.ToString() == "WorkerW";
+                if (isDesk && IsWindowVisible(h))
+                {
+                    desk = h; // EnumWindows 自上而下，第一个命中的可见桌面窗口 = 最靠上的
+                    anchor = prev;
+                    return false;
+                }
+                if (!isDesk && h != shell) prev = h; // 锚点不能是壳自己
+                return true;
+            }, IntPtr.Zero);
+            if (desk == IntPtr.Zero) return new Dictionary<string, object> { { "raised", false }, { "desk", 0 } };
+            // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            bool ok = SetWindowPos(shell, anchor, 0, 0, 0, 0, 0x0013);
+            return new Dictionary<string, object> { { "raised", ok }, { "desk", desk.ToInt64() } };
         }
     }
 

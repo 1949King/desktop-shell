@@ -1,6 +1,6 @@
 # 实机「显示桌面」(Win+D / 三指下滑) 复现探针：采样前台类/pid、壳窗口可见/最小化/Z序、可见应用数、原生图标隐藏态。
 # 用法: powershell -NoProfile -ExecutionPolicy Bypass -File gesture_repro.ps1
-param([int]$HoldMs = 8000, [int]$RestMs = 5000, [int]$PeriodMs = 500)
+param([int]$HoldMs = 8000, [int]$RestMs = 5000, [int]$PeriodMs = 500, [switch]$Passive)
 
 Add-Type -TypeDefinition @'
 using System;
@@ -55,12 +55,13 @@ function Tick([string]$tag) {
 }
 
 for ($i=0;$i -lt 3;$i++){ Tick 'base'; Start-Sleep -Milliseconds $PeriodMs }
-Write-Output '--- send Win+D (show desktop) ---'
-[Repro]::WinD()
+# -Passive：探针不发 Win+D，只被动采样，由用户手动做真实手势（三指下滑 / 上滑）
+if (-not $Passive) { Write-Output '--- send Win+D (show desktop) ---' }
+if (-not $Passive) { [Repro]::WinD() }
 $hold = [math]::Max(1,[int]($HoldMs/$PeriodMs))
 for ($i=0;$i -lt $hold;$i++){ Tick 'hold'; Start-Sleep -Milliseconds $PeriodMs }
-Write-Output '--- send Win+D (restore) ---'
-[Repro]::WinD()
+if (-not $Passive) { Write-Output '--- send Win+D (restore) ---' }
+if (-not $Passive) { [Repro]::WinD() }
 $rest = [math]::Max(1,[int]($RestMs/$PeriodMs))
 for ($i=0;$i -lt $rest;$i++){ Tick 'rest'; Start-Sleep -Milliseconds $PeriodMs }
 Write-Output '--- done ---'

@@ -26,6 +26,7 @@ const ACTION_TO_CMD = {
   'volume-get': 'audio.get',
   'volume-set': 'audio.set',
   'volume-mute': 'audio.mute',
+  'raise': 'shell.raise',
 }
 
 let exePath = ''
@@ -311,7 +312,8 @@ function subscribeForeground(onChange) {
           if (!msg) continue
           if (!ready && msg.ok === true) { ready = true; continue }
           if (msg.event === 'foreground' && typeof msg.cls === 'string' && fgListener) {
-            try { fgListener(msg.cls) } catch {}
+            // hwnd 由助手随事件推送（旧版助手没有 → 0，主进程退回 win.isFocused() 判定）
+            try { fgListener(msg.cls, Number.isFinite(msg.hwnd) ? msg.hwnd : 0) } catch {}
           }
         }
       })
