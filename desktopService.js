@@ -28,6 +28,9 @@ const ACTION_TO_CMD = {
   'volume-mute': 'audio.mute',
   'raise': 'shell.raise',
   'lower': 'desk.lower',
+  // 方案 B：把壳窗口挂进 / 摘出系统桌面层
+  embed: 'shell.embed',
+  unembed: 'shell.unembed',
 }
 
 let exePath = ''

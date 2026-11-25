@@ -383,6 +383,14 @@ namespace DesktopShell
                         if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
                         result = ShellLayer.LowerDesktop(Convert.ToInt64(req["value"]));
                         break;
+                    case "shell.embed":
+                        if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
+                        result = ShellLayer.Embed(Convert.ToInt64(req["value"]));
+                        break;
+                    case "shell.unembed":
+                        if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
+                        result = ShellLayer.Unembed(Convert.ToInt64(req["value"]));
+                        break;
                     case "icons.hide":
                         Icons.SetVisible(false);
                         // 等视图重新排布后再取快照，避免 itemCount 短暂为 0
@@ -837,6 +845,130 @@ namespace DesktopShell
                 }
             }
             return new Dictionary<string, object> { { "covered", covered }, { "lowered", lowered } };
+        }
+
+        // ── 方案 B：把壳窗口挂进系统桌面层 ─────────────────────────────
+        // 壳改挂为「桌面图标宿主」的子窗口后，层级固定在 壁纸之上、所有应用之下；
+        // 系统「显示桌面」只动顶层窗口，碰不到这个子窗口，壳不会再被桌面窗口盖住。
+        private const long WS_CHILD = 0x40000000L;
+        private const long WS_POPUP = 0x80000000L;
+        private const int GWL_STYLE = -16;
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        private static readonly IntPtr DpiPerMonitorV2 = new IntPtr(-4);
+        // 挂载前的窗口样式（同一助手进程内卸载时原样还原）
+        private static long _styleBeforeEmbed = long.MinValue;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X; public int Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int L; public int T; public int R; public int B; }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetParent(IntPtr child, IntPtr parent);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetParent(IntPtr h);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+        private static extern IntPtr GetWindowLongPtr(IntPtr h, int index);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+        private static extern IntPtr SetWindowLongPtr(IntPtr h, int index, IntPtr value);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
+
+        [DllImport("user32.dll")]
+        private static extern bool ScreenToClient(IntPtr h, ref POINT pt);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr h, out RECT r);
+
+        /// <summary>桌面图标宿主 = SHELLDLL_DefView 的父窗口（WorkerW 或 Progman），找不到返回 0</summary>
+        private static IntPtr FindIconsHost()
+        {
+            IntPtr defView, listView;
+            if (!Icons.TryFindDefView(out defView, out listView)) return IntPtr.Zero;
+            return GetParent(defView);
+        }
+
+        /// <summary>把壳窗口挂到桌面图标宿主下面：改 WS_CHILD 样式，并把屏幕坐标换算成父窗口客户区坐标</summary>
+        internal static Dictionary<string, object> Embed(long shellHwnd)
+        {
+            IntPtr shell = new IntPtr(shellHwnd);
+            if (!IsWindow(shell)) throw new ArgumentException("invalid hwnd");
+            long style = GetWindowLongPtr(shell, GWL_STYLE).ToInt64();
+            if ((style & WS_CHILD) != 0)
+            {
+                IntPtr cur = GetParent(shell);
+                return new Dictionary<string, object> { { "embedded", true }, { "already", true }, { "parent", cur.ToInt64() } };
+            }
+            IntPtr host = FindIconsHost();
+            if (host == IntPtr.Zero)
+                return new Dictionary<string, object> { { "embedded", false }, { "parent", 0 } };
+            // 跨进程 SetParent：两窗 DPI 感知模式不同会被系统拒绝(ERROR_INVALID_STATE)，
+            // 线程级切到「逐显示器 v2」再挂，Electron 窗口就是这个模式
+            IntPtr oldCtx = SetThreadDpiAwarenessContext(DpiPerMonitorV2);
+            try
+            {
+                // 返回值是「原父窗口」，成败不能只看它；真实结果在改完样式后用 GetParent 校验
+                SetParent(shell, host);
+            }
+            finally
+            {
+                SetThreadDpiAwarenessContext(oldCtx);
+            }
+            _styleBeforeEmbed = style;
+            SetWindowLongPtr(shell, GWL_STYLE, new IntPtr((style & ~WS_POPUP) | WS_CHILD));
+            RECT r;
+            GetWindowRect(shell, out r);
+            POINT pt = new POINT();
+            pt.X = r.L;
+            pt.Y = r.T;
+            ScreenToClient(host, ref pt);
+            // SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED：只换坐标系并应用新样式
+            SetWindowPos(shell, IntPtr.Zero, pt.X, pt.Y, r.R - r.L, r.B - r.T, 0x0034);
+            // 实测坑：GetParent 只对带 WS_CHILD 样式的窗口返回父窗口（否则返回 owner=0），
+            // 必须先改样式再校验；否则 SetParent 明明成功了也会被误判成失败
+            if (GetParent(shell) != host)
+            {
+                // 挂载实际没生效：把样式原样改回去，壳保持普通顶层窗口
+                SetWindowLongPtr(shell, GWL_STYLE, new IntPtr(style));
+                SetWindowPos(shell, IntPtr.Zero, r.L, r.T, r.R - r.L, r.B - r.T, 0x0034);
+                _styleBeforeEmbed = long.MinValue;
+                return new Dictionary<string, object> { { "embedded", false }, { "parent", 0 } };
+            }
+            return new Dictionary<string, object> { { "embedded", true }, { "parent", host.ToInt64() } };
+        }
+
+        /// <summary>把壳窗口从桌面层摘回顶层窗口：还原窗口样式，坐标数值不变（桌面宿主原点在主屏 0,0）</summary>
+        internal static Dictionary<string, object> Unembed(long shellHwnd)
+        {
+            IntPtr shell = new IntPtr(shellHwnd);
+            if (!IsWindow(shell))
+                return new Dictionary<string, object> { { "embedded", false }, { "gone", true } };
+            long style = GetWindowLongPtr(shell, GWL_STYLE).ToInt64();
+            if ((style & WS_CHILD) == 0)
+                return new Dictionary<string, object> { { "embedded", false }, { "already", true } };
+            IntPtr oldCtx = SetThreadDpiAwarenessContext(DpiPerMonitorV2);
+            try
+            {
+                SetParent(shell, IntPtr.Zero);
+            }
+            finally
+            {
+                SetThreadDpiAwarenessContext(oldCtx);
+            }
+            // 优先还原挂载前记录的样式；助手中途重启过记录则只去掉 WS_CHILD
+            long restore = _styleBeforeEmbed != long.MinValue ? _styleBeforeEmbed : (style & ~WS_CHILD);
+            SetWindowLongPtr(shell, GWL_STYLE, new IntPtr(restore));
+            RECT r;
+            GetWindowRect(shell, out r);
+            // SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+            SetWindowPos(shell, IntPtr.Zero, r.L, r.T, r.R - r.L, r.B - r.T, 0x0034);
+            _styleBeforeEmbed = long.MinValue;
+            return new Dictionary<string, object> { { "embedded", true }, { "parent", 0 } };
         }
     }
 

@@ -514,6 +514,11 @@ let peekShellRepaired = false
 // 用户主动隐藏了壳（Ctrl+Alt+D / 托盘 / shell:hide）。
 // 系统「显示桌面」手势也会让壳不可见，两者必须区分：前者要原生桌面，后者要壳自己的桌面。
 let shellHiddenByUser = false
+// 方案 B（默认关）：壳窗口已挂进系统桌面层（桌面图标宿主 WorkerW 的子窗口）。
+// 挂载后层级固定在「壁纸之上、应用之下」，系统「显示桌面」只动顶层窗口，壳不会再被桌面窗口盖住，
+// 进桌面时也就没有「壳消失再出现」的闪动。详见 embedShellWindow。
+let shellEmbedded = false
+let lastEmbedRelaunchAt = 0
 let fgWatcher = null
 let fgWatcherBuf = ''
 let fgWatcherStopped = false
@@ -593,6 +598,8 @@ function handleForegroundClass(cls, hwnd) {
       rehideNativeIconsWhenShellBack()
       return
     }
+    // 桌面层挂载态：层级和合成面都没被系统动过，不去抖动尺寸、不沉层，只把临时露出的原生图标藏回去
+    if (shellEmbedded) { rehideNativeIconsWhenShellBack(); return }
     nudgeComposite()
     sinkBelowApps()
     rehideNativeIconsWhenShellBack()
@@ -622,6 +629,8 @@ function enterDesktopPeek(source) {
     return
   }
   bootLog('desktop peek (' + source + '): bring shell back over native desktop')
+  // 桌面层挂载态：壳是桌面层的子窗口，系统手势盖不住它，不需要抬升、也不需要重建合成面
+  if (shellEmbedded) return
   // 三指下滑这类手势只最小化当前窗口：系统把桌面窗口(WorkerW)抬到壳上面盖住它，壳自己没被最小化。
   // 此时让壳重新露出即可：无还原动画、不抢焦点，也没有「最小化→还原」那几百毫秒延迟。
   if (win.isVisible() && !win.isMinimized()) {
@@ -1457,6 +1466,8 @@ function createWindow() {
 
   win.loadFile(path.join(ROOT, 'renderer', 'index.html'), SHOT_PANEL ? { query: { panel: SHOT_PANEL } } : {})
   win.show()
+  // 方案 B（默认关）：开启时尽早挂进桌面层，壳让到应用下方比等 1.4s 沉层更早
+  if (loadSettings().desktopEmbed) embedShellWindow()
   // 铺满整屏（含任务栏区域），防沉浸态底部黑缝
   setTimeout(fitFullScreen, 300)
   // 新窗口默认处于最上层：透明壳会把已打开的应用内容透出来（看起来像壳桌面跑进应用里），
@@ -1491,7 +1502,16 @@ function createWindow() {
     setTimeout(() => { try { win && win.reload() } catch {} }, 600)
   })
 
-  win.on('closed', () => { win = null })
+  win.on('closed', () => {
+    win = null
+    // 桌面层挂载态：父窗口（资源管理器的桌面宿主）被销毁会连带销毁壳窗口，如重启资源管理器。
+    // 自动拉起新实例重新挂载；60s 内只拉起一次，避免异常时无限重启
+    if (shellEmbedded && !quitting && Date.now() - lastEmbedRelaunchAt > 60000) {
+      lastEmbedRelaunchAt = Date.now()
+      bootLog('desktop embed: shell window destroyed while running, relaunch')
+      app.relaunch()
+    }
+  })
 }
 
 // 面板打开时临时置顶，关闭后回到普通层级
@@ -1529,10 +1549,60 @@ function dropFromPanel() {
   sinkBelowApps()
 }
 
+/** 方案 B（默认关）：把壳窗口挂进系统桌面层，从根上消除「显示桌面」时壳的闪动。
+ *  壳成为桌面图标宿主（WorkerW / Progman）的子窗口：壁纸之上、所有应用之下，系统手势碰不到它。
+ *  失败或助手不可用时壳仍是普通顶层窗口，走原有 peek 逻辑，不影响使用。
+ *  settings.desktopEmbed 为 true 才启用；托盘菜单可随时切换，关掉即回到原行为。
+ *  已知限制（实测，所以默认关）：挂载后点桌面空白处，键盘焦点留在桌面宿主上而不是壳里，
+ *  主桌面页的键盘快捷键（Alt+1/2/3、Esc）可能不响应；不要用 win.focus() 去抢——
+ *  跨进程子窗口这样做会把系统前台状态搞成空（GetForegroundWindow 返回 0），合并输入队列也救不回来。 */
+async function embedShellWindow() {
+  if (!win || win.isDestroyed()) return false
+  try {
+    const hwnd = Number(win.getNativeWindowHandle().readBigInt64LE(0))
+    const res = await desktopService.callAction('embed', hwnd)
+    if (res && res.embedded === true) {
+      shellEmbedded = true
+      bootLog('desktop embed: ok (parent=' + res.parent + ')')
+      return true
+    }
+    bootLog('desktop embed: rejected by helper (' + JSON.stringify(res) + ')')
+  } catch (e) {
+    bootLog('desktop embed: failed, stay as top-level (' + ((e && e.message) || e) + ')')
+  }
+  shellEmbedded = false
+  return false
+}
+
+/** 把壳从桌面层摘回顶层窗口，并沉回应用之下（原行为） */
+async function unembedShellWindow() {
+  if (!shellEmbedded || !win || win.isDestroyed()) { shellEmbedded = false; return false }
+  shellEmbedded = false
+  try {
+    const hwnd = Number(win.getNativeWindowHandle().readBigInt64LE(0))
+    await desktopService.callAction('unembed', hwnd)
+    bootLog('desktop unembed: ok')
+    if (!quitting) sinkBelowApps()
+    return true
+  } catch (e) {
+    bootLog('desktop unembed: failed (' + ((e && e.message) || e) + ')')
+    return false
+  }
+}
+
+/** 托盘开关：切换「桌面层挂载」并持久化，立即生效 */
+async function setDesktopEmbed(enabled) {
+  saveSettings({ desktopEmbed: !!enabled })
+  if (enabled) await embedShellWindow()
+  else await unembedShellWindow()
+}
+
 // 面板关闭后把外壳沉到所有应用窗口之下（仍高于桌面/壁纸）。
 // 只取消置顶不够：外壳仍停在应用上方，透明卡片会被应用内容透出成白色残影。
 function sinkBelowApps() {
   if (!win || win.isDestroyed()) return
+  // 桌面层挂载态：壳是桌面层的子窗口，层级本来就固定，沉层没有意义（子窗口只跟兄弟窗口排 Z 序）
+  if (shellEmbedded) return
   try {
     const hwnd = Number(win.getNativeWindowHandle().readBigInt64LE(0))
     runPsFile(toolFile('shellctl.ps1'), ['-Action', 'sink', '-Hwnd', String(hwnd), '-ShellPid', String(process.pid)])
@@ -1564,6 +1634,13 @@ function createTray() {
     { label: '显示/隐藏桌面', accelerator: 'Ctrl+Alt+D', click: toggleDesktop },
     { label: '回到桌面（最小化所有窗口）', click: () => showDesktop() },
     { type: 'separator' },
+    // 方案 B 开关（实验，已知限制见 embedShellWindow）：勾选=壳挂进系统桌面层（显示桌面不闪），取消=原行为
+    {
+      label: '桌面层挂载（进桌面不闪，实验）',
+      type: 'checkbox',
+      checked: !!loadSettings().desktopEmbed,
+      click: (item) => { setDesktopEmbed(item.checked).catch(() => {}) },
+    },
     { label: '退出', click: () => gracefulQuit() },
   ]))
   tray.on('click', toggleDesktop)
@@ -2525,6 +2602,8 @@ let quitting = false
 async function gracefulQuit() {
   if (quitting) return
   quitting = true
+  // 先把壳从桌面层摘回顶层窗口再收尾，避免带着跨进程父子关系退出
+  try { await unembedShellWindow() } catch {}
   try { await restoreDesktopAsync() } catch {}
   // helper 存活时 Electron 会卡在退出阶段，必须先让它退出再 app.quit（实测 25 项用例卡在 E20）
   try { await desktopService.shutdownAndWait(1500) } catch {}
