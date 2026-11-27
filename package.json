@@ -43,6 +43,11 @@
       "!_udd/**"
     ],
     "electronDist": "node_modules/electron/dist",
+    "electronLanguages": [
+      "zh-CN",
+      "zh-TW",
+      "en-US"
+    ],
     "win": {
       "target": [
         {
