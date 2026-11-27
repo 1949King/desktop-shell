@@ -390,6 +390,9 @@ namespace DesktopShell
                         if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
                         result = ShellLayer.Sink(req["value"]);
                         break;
+                    case "wall.probe":
+                        result = ShellLayer.WallProbe();
+                        break;
                     case "shell.embed":
                         if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
                         result = ShellLayer.Embed(Convert.ToInt64(req["value"]));
@@ -815,6 +818,32 @@ namespace DesktopShell
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowTextLength(IntPtr h);
+
+        /// <summary>壁纸探测：系统壁纸路径（只读注册表，文件是否存在由主进程判断，避免网络路径卡住单线程服务）
+        /// + 是否有第三方动态壁纸进程（Wallpaper Engine / Lively）。取代主进程每轮起 reg + tasklist 两个子进程。</summary>
+        internal static Dictionary<string, object> WallProbe()
+        {
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            string path = "";
+            try
+            {
+                string p = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "Wallpaper", null) as string;
+                if (!string.IsNullOrEmpty(p)) path = p;
+            }
+            catch { }
+            bool engine = false;
+            try
+            {
+                foreach (string name in new string[] { "wallpaper32", "wallpaper64", "lively" })
+                {
+                    if (Process.GetProcessesByName(name).Length > 0) { engine = true; break; }
+                }
+            }
+            catch { }
+            res["path"] = path;
+            res["engine"] = engine;
+            return res;
+        }
 
         /// <summary>面板关闭后把壳沉到「最下面的应用窗口」之下（仍高于桌面/壁纸）。
         /// 逐行移植 shellctl.ps1 的 ShellCtl.Sink，判定条件保持一致，避免两套沉层逻辑漂移；

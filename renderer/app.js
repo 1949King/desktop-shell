@@ -2027,13 +2027,16 @@ function cloudProgressTick() {
 let mediaPollTimer = 0
 let mediaPollBusy = false
 let mediaSessionSeen = false
+let mediaPlaying = false
 function scheduleMediaPoll(delay) {
   clearTimeout(mediaPollTimer)
   mediaPollTimer = setTimeout(async () => {
     if (mediaPollBusy) { scheduleMediaPoll(1000); return }
     mediaPollBusy = true
     try { await pollMedia() } catch {} finally { mediaPollBusy = false }
-    scheduleMediaPoll(mediaSessionSeen ? 4000 : 8000)
+    // 播放中 4s（进度要跟得上）；暂停 6s；没有会话 8s。
+    // 实测只要挂着一个暂停的会话，4s 轮询就是空闲时最大的开销（每次约 230ms CPU 的 PowerShell）
+    scheduleMediaPoll(mediaPlaying ? 4000 : mediaSessionSeen ? 6000 : 8000)
   }, delay)
 }
 
@@ -2042,7 +2045,7 @@ async function pollMedia() {
   let m = null
   try { m = await window.desktop.mediaGet() } catch {}
   // 调用失败（超时等）时保留上次的「有无会话」判断，避免播放中偶发一次失败就降到慢轮询
-  if (m) mediaSessionSeen = !!m.hasMedia
+  if (m) { mediaSessionSeen = !!m.hasMedia; mediaPlaying = !!(m.hasMedia && m.status === 'Playing') }
   cloud.media = m || null
 
   // 进度校准：播放器上报真实 position 时以它为准；网易云恒为 0，

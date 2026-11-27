@@ -33,6 +33,8 @@ const ACTION_TO_CMD = {
   unembed: 'shell.unembed',
   // 面板关闭后沉到应用之下（旧版助手不认识该命令 → 由 main.js 回退 PowerShell）
   sink: 'shell.sink',
+  // 壁纸探测：系统壁纸路径 + 是否有动态壁纸进程（旧版助手不认识 → main.js 回退 reg + tasklist）
+  wallProbe: 'wall.probe',
 }
 
 let exePath = ''
@@ -51,6 +53,8 @@ let disabledUntil = 0
 // 连续失败次数 → 熔断时长：首次 5s，之后 15s、60s 封顶；成功一次清零
 const FAIL_BREAK_MS = [5000, 15000, 60000]
 let failStreak = 0
+// 退出流程已启动：之后的调用失败不再计入熔断
+let closing = false
 let seq = 0
 let starting = null
 let fgSocket = null
@@ -64,6 +68,7 @@ function init(opts) {
   exePath = path.join(appRoot, 'tools', 'DesktopSvc.exe')
   stateDir = opts.dataDir || ''
   log = typeof opts.log === 'function' ? opts.log : () => {}
+  closing = false
   onDegraded = typeof opts.onDegraded === 'function' ? opts.onDegraded : null
   enabled = process.env.DESKTOP_HELPER !== '0' && fs.existsSync(exePath)
   if (!enabled) log('helper: DesktopSvc.exe 不可用，使用 PowerShell 回退')
@@ -184,7 +189,7 @@ function spawnDetachedViaScheduler(argLine) {
 }
 
 /** 单次管道调用：写一行请求，读一行响应；服务端重建实例的微小空窗会自动重试 */
-function callRaw(cmd, timeout, value) {
+function callRawUnqueued(cmd, timeout, value) {
   const ms = timeout || 1500
   const connectOnce = () => new Promise((resolve, reject) => {
     const socket = net.connect(PIPE_PATH)
@@ -213,15 +218,27 @@ function callRaw(cmd, timeout, value) {
     socket.on('error', (e) => finish(e))
   })
   const attempt = (left) => connectOnce().catch((e) => {
-    const transient = e && (e.code === 'ENOENT' || e.code === 'ECONNREFUSED')
-    // 服务端每结束一个会话才重建管道实例，空窗偶发超过 80ms（实测冷启动 / 忙时出现过），
-    // 这里最多等约 320ms；只有瞬时错误才重试，超时与协议错误照旧立刻失败。
+    const code = e && e.code
+    // 瞬时错误：管道实例还没建好（ENOENT）、上一个会话刚结束（ECONNREFUSED）、
+    // 唯一实例正被别的调用占用（EBUSY / EADDRINUSE）。超时与协议错误照旧立刻失败。
+    const transient = code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'EBUSY' || code === 'EADDRINUSE'
     if (left > 0 && transient) {
       return new Promise((r) => setTimeout(r, 40)).then(() => attempt(left - 1))
     }
     throw e
   })
   return attempt(7)
+}
+
+// 调用排队：助手单线程、一次只服务一个会话。启动时音量 / 状态 / 沉层等多个调用并发，
+// 前一条还在执行时管道实例不存在，后面的调用就连不上（报 ENOENT）——这才是
+// 「启动初期偶发熔断」的根因。串行后同类调用不再互相挤占；每条调用的超时从它真正发出时才算。
+let callChain = Promise.resolve()
+function callRaw(cmd, timeout, value) {
+  const run = () => callRawUnqueued(cmd, timeout, value)
+  const job = callChain.then(run, run)
+  callChain = job.then(() => undefined, () => undefined)
+  return job
 }
 
 /** 惰性启动 + 等待管道就绪（冷启动通常 <200ms；WMI 拉起会慢一些） */
@@ -271,6 +288,8 @@ async function callAction(action, value) {
     failStreak = 0
     return Object.assign({ ok: true, via: 'helper', ms: res.ms }, res.result)
   } catch (e) {
+    // 退出过程中助手已按流程关闭，此时残留的轮询（音量等）连不上是正常的：不记熔断、不刷日志
+    if (closing) throw e
     // 按连续失败次数递增熔断：原先是「一次失败就停用 60s」，
     // 助手瞬时抖动会让音量 / 沉层等操作整整一分钟都走慢路径（PowerShell 冷启动）。
     failStreak = Math.min(failStreak + 1, FAIL_BREAK_MS.length)
@@ -361,6 +380,7 @@ function unsubscribeForeground() {
 
 /** 干净退出：让 helper 还原自己隐藏过的图标后退出 */
 function shutdown() {
+  closing = true
   if (!isRunning() && !helperStarted) return
   callRaw('shutdown', 500).catch(() => {})
   helperStarted = false
@@ -373,6 +393,7 @@ function shutdown() {
  * WMI 拉起时没有子进程句柄，只能靠 shutdown 命令 + 端口探测确认。
  */
 function shutdownAndWait(timeout) {
+  closing = true
   if (!child && !helperStarted) return Promise.resolve()
   const target = child
   const ms = timeout || 1500

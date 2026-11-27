@@ -951,16 +951,27 @@ function fitFullScreen() {
 // 检测第三方动态壁纸进程（Wallpaper Engine / Lively）是否在运行
 // 改为异步 + 2s 缓存：tasklist 实测 200ms+，原先用 execFileSync 每次都卡住主进程，
 // 期间 IPC、托盘、窗口事件全部停摆（壁纸跟随每 3s 调一次）。
-let wallEngineCache = { at: 0, value: false, pending: null }
+let wallEngineCache = { at: 0, value: false, path: null, pending: null }
 function isWallEngineRunning() {
   if (Date.now() - wallEngineCache.at < 2000) return Promise.resolve(wallEngineCache.value)
   if (wallEngineCache.pending) return wallEngineCache.pending
   wallEngineCache.pending = new Promise((resolve) => {
-    execFile('tasklist', ['/NH', '/FO', 'CSV'], { windowsHide: true, timeout: 5000, encoding: 'utf8' }, (err, stdout) => {
-      const value = !err && /wallpaper32|wallpaper64|lively/i.test(String(stdout || ''))
-      wallEngineCache = { at: Date.now(), value, pending: null }
+    const settle = (value, path) => {
+      wallEngineCache = { at: Date.now(), value, path, pending: null }
       resolve(value)
-    })
+    }
+    const viaTasklist = () => execFile('tasklist', ['/NH', '/FO', 'CSV'], { windowsHide: true, timeout: 5000, encoding: 'utf8' },
+      (err, stdout) => settle(!err && /wallpaper32|wallpaper64|lively/i.test(String(stdout || '')), wallEngineCache.path))
+    // 助手失败（没起来 / 旧版不认识该命令）：保留上一次的壁纸结果，避免桌面瞬间变空白，
+    // 并在本次运行内改走 tasklist，不让一个探测任务反复触发熔断
+    const onHelperFail = () => { wallProbeHelperDead = true; viaTasklist() }
+    if (desktopService.isEnabled() && !wallProbeHelperDead) {
+      desktopService.callAction('wallProbe').then((r) => {
+        if (r && typeof r.path === 'string') { wallProbeViaHelper = true; settle(!!r.engine, r.path) } else onHelperFail()
+      }, onHelperFail)
+      return
+    }
+    viaTasklist()
   })
   return wallEngineCache.pending
 }
@@ -1518,14 +1529,26 @@ async function collectApps() {
 }
 
 // ── 系统壁纸 ────────────────────────────────────────────────────────────
-function readWallpaper() {
+// 注册表里的壁纸路径 → 页面可用的 file:// 地址（文件不存在返回空串）
+function wallpaperUrlOf(p) {
+  return p && fs.existsSync(p) ? 'file:///' + p.replace(/\\/g, '/') : ''
+}
+
+// 壁纸探测走助手的标志：首次成功才置 true，失败则本次运行内一直用 reg + tasklist 的旧路径
+let wallProbeViaHelper = false
+let wallProbeHelperDead = false
+
+async function readWallpaper() {
+  // 助手可用时顺带取最新探测结果（2s 内复用缓存），省掉一次 reg 子进程
+  if (wallProbeViaHelper) {
+    await isWallEngineRunning().catch(() => false)
+    return wallpaperUrlOf(wallEngineCache.path)
+  }
   return new Promise((resolve) => {
     execFile('reg', ['query', 'HKCU\\Control Panel\\Desktop', '/v', 'Wallpaper'], { windowsHide: true }, (err, stdout) => {
       if (err || !stdout) return resolve('')
       const m = stdout.match(/Wallpaper\s+REG_SZ\s+(.+)/i)
-      const p = m && m[1].trim()
-      if (p && fs.existsSync(p)) resolve('file:///' + p.replace(/\\/g, '/'))
-      else resolve('')
+      resolve(wallpaperUrlOf(m && m[1].trim()))
     })
   })
 }
@@ -2843,7 +2866,10 @@ app.whenReady().then(async () => {
       '$m = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue; ' +
       'if (-not $m) { Write-Output \'{"ok":false,"error":"no-interface"}\'; exit 0 }; ' +
       'Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{Timeout=1;Brightness=' + v + '} | Out-Null; ' +
+      // 亮度是异步生效的：写完立即读回偶发仍是旧值（实测目标 38 读回 23）。最多轮询 8 次（约 1.5s）直到读回跟上
+      '$n = $null; for ($i = 0; $i -lt 8; $i++) { ' +
       '$n = (Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBrightness; ' +
+      'if ($null -ne $n -and [math]::Abs([int]$n - ' + v + ') -le 1) { break }; Start-Sleep -Milliseconds 100 }; ' +
       'if ($null -eq $n) { Write-Output \'{"ok":false,"error":"readback-failed"}\'; exit 0 }; ' +
       'Write-Output (\'{"ok":true,"value":\' + [int]$n + \'}\')',
     )
