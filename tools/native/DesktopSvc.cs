@@ -35,6 +35,8 @@ namespace DesktopShell
         private static string _outFile = "";
         private static volatile bool _shutdownRequested;
         private static readonly object _logLock = new object();
+        // 上次检查 helper.log 大小的时刻（Environment.TickCount），用于日志轮转限频
+        private static int _logSizeCheckTick;
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
 
         private static int Main(string[] args)
@@ -383,6 +385,11 @@ namespace DesktopShell
                         if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
                         result = ShellLayer.LowerDesktop(Convert.ToInt64(req["value"]));
                         break;
+                    case "shell.sink":
+                        // value = { hwnd, pid }：壳窗口句柄 + 壳主进程 pid（枚举时跳过自己的窗口）
+                        if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
+                        result = ShellLayer.Sink(req["value"]);
+                        break;
                     case "shell.embed":
                         if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
                         result = ShellLayer.Embed(Convert.ToInt64(req["value"]));
@@ -531,6 +538,19 @@ namespace DesktopShell
                 lock (_logLock)
                 {
                     string path = Path.Combine(_stateDir.Length > 0 ? _stateDir : ".", "helper.log");
+                    // 轮转：超过 2MB 改名为 helper.log.1，只留一份旧日志（原实现无上限，长期运行会把 data\ 撑大）。
+                    // 最多每分钟查一次大小，热路径上不多一次磁盘访问。
+                    if (unchecked((uint)(Environment.TickCount - _logSizeCheckTick)) > 60000)
+                    {
+                        _logSizeCheckTick = Environment.TickCount;
+                        FileInfo info = new FileInfo(path);
+                        if (info.Exists && info.Length > 2 * 1024 * 1024)
+                        {
+                            string previous = path + ".1";
+                            if (File.Exists(previous)) File.Delete(previous);
+                            info.MoveTo(previous);
+                        }
+                    }
                     File.AppendAllText(path,
                         DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss.fff") + " " + message + "\r\n",
                         new UTF8Encoding(false));
@@ -786,6 +806,54 @@ namespace DesktopShell
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr h);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowTextLength(IntPtr h);
+
+        /// <summary>面板关闭后把壳沉到「最下面的应用窗口」之下（仍高于桌面/壁纸）。
+        /// 逐行移植 shellctl.ps1 的 ShellCtl.Sink，判定条件保持一致，避免两套沉层逻辑漂移；
+        /// 放进助手后由 PowerShell + Add-Type 冷启动（实测约 300ms）降到毫秒级。
+        /// 返回 ref = 参考窗口句柄；0 表示没有可用参考窗，壳保持原位。</summary>
+        internal static Dictionary<string, object> Sink(object value)
+        {
+            Dictionary<string, object> v = value as Dictionary<string, object>;
+            if (v == null || !v.ContainsKey("hwnd")) throw new ArgumentException("missing hwnd");
+            IntPtr shell = new IntPtr(Convert.ToInt64(v["hwnd"]));
+            // 句柄无效时枚举里遇不到壳，壳的隐藏窗口会被当参考窗，必须先拦住
+            if (!IsWindow(shell)) throw new ArgumentException("invalid hwnd");
+            long shellPid = v.ContainsKey("pid") ? Convert.ToInt64(v["pid"]) : 0;
+            uint selfPid = (uint)Process.GetCurrentProcess().Id;
+            IntPtr bottom = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                if (h == shell) return true;
+                if (!IsWindowVisible(h)) return true;
+                // 最小化窗口仍带 WS_VISIBLE 但不在屏幕上，「显示桌面」后它们会沉到桌面层之下；
+                // 拿它们当参考窗会把壳压到壁纸下面（空白桌面 + 前台监听反复修复的振荡）。
+                if (IsIconic(h)) return true;
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if ((long)pid == shellPid || pid == selfPid) return true;
+                StringBuilder sb = new StringBuilder(64);
+                GetClassName(h, sb, 64);
+                string cls = sb.ToString();
+                // 桌面层 / 任务栏不是参考窗
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return true;
+                if (GetWindowTextLength(h) == 0) return true;
+                bottom = h; // EnumWindows 自上而下，最后一个 = 最下面的应用窗口
+                return true;
+            }, IntPtr.Zero);
+            if (bottom == IntPtr.Zero) return new Dictionary<string, object> { { "sunk", false }, { "ref", 0 } };
+            // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER：只调 Z 序
+            bool ok = SetWindowPos(shell, bottom, 0, 0, 0, 0, 0x0213);
+            return new Dictionary<string, object> { { "sunk", ok }, { "ref", bottom.ToInt64() } };
+        }
 
         internal static Dictionary<string, object> Raise(long shellHwnd)
         {

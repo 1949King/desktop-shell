@@ -6,6 +6,8 @@
   [long]$Msg = 0,
   [string]$Out = '',
   [int]$ProcId = 0,
+  # appactivate：进程名候选，逗号分隔（通知跳转到应用窗口用）
+  [string]$Name = '',
   [switch]$Force = $false
 )
 
@@ -111,6 +113,42 @@ public class ShellCtl {
         ShowWindow(p, 9);
         BringWindowToTop(p);
         SetForegroundWindow(p);
+    }
+
+    // 通知「跳到应用窗口」：按进程名候选（逗号分隔）找到最靠上的可见 / 最小化主窗口并激活。
+    // 输出纯 ASCII JSON：{ "found": true/false, "h": <hwnd> }
+    public static Dictionary<string, object> ActivateApp(string namesCsv) {
+        Dictionary<string, object> res = new Dictionary<string, object>();
+        res["found"] = false;
+        res["h"] = 0;
+        HashSet<string> names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrEmpty(namesCsv)) {
+            foreach (string raw in namesCsv.Split(',')) {
+                string n = raw.Trim();
+                if (n.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) n = n.Substring(0, n.Length - 4);
+                int cut = n.LastIndexOfAny(new char[] { '\\', '/' });
+                if (cut >= 0) n = n.Substring(cut + 1);
+                if (n.Length > 0) names.Add(n);
+            }
+        }
+        if (names.Count == 0) return res;
+        IntPtr best = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            string exe = ExeOf(pid);
+            if (exe.Length == 0 || !names.Contains(System.IO.Path.GetFileNameWithoutExtension(exe))) return true;
+            // 缩到托盘的隐藏窗口不算（不可见且未最小化），否则会把一个看不见的窗口拉到前台
+            if (!IsWindowVisible(h) && !IsIconic(h)) return true;
+            if (GetWindowTextLength(h) == 0) return true;
+            best = h;
+            return false; // EnumWindows 自上而下，第一个命中的就是最靠上的窗口
+        }, IntPtr.Zero);
+        if (best == IntPtr.Zero) return res;
+        Activate(best.ToInt64());
+        res["found"] = true;
+        res["h"] = best.ToInt64();
+        return res;
     }
 
     // Sink shell below the bottom-most app window but above desktop/wallpaper.
@@ -332,6 +370,11 @@ switch ($Action) {
   'taskbar-show' { [ShellCtl]::Taskbar($false); Write-Output 'OK' }
   'taskbar-state' { Write-Output ([string][ShellCtl]::TaskbarVisible()).ToLower() }
   'activate' { if ($Hwnd -ne 0) { [ShellCtl]::Activate($Hwnd) }; Write-Output 'OK' }
+  # 通知「跳到应用窗口」：按进程名候选找到主窗口并激活；输出 ASCII JSON {"found":...,"h":...}
+  'appactivate' {
+    $json = ConvertTo-Json -InputObject ([ShellCtl]::ActivateApp($Name)) -Compress
+    Write-Output $json
+  }
   'sink' { if ($Hwnd -ne 0) { Write-Output ("SUNK " + [ShellCtl]::Sink($Hwnd, $ShellPid)) } else { Write-Output 'SUNK 0' } }
   'fg' {
     $json = ConvertTo-Json -InputObject ([ShellCtl]::ForegroundInfo()) -Compress

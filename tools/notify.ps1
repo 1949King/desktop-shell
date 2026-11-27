@@ -46,7 +46,8 @@ try {
 
   if ($status -eq 'Allowed' -and $ClearOne -and $Id -gt 0) {
     try {
-      $listener.ClearNotification([uint32]$Id)
+      # WinRT 的方法名是 RemoveNotification（原写法 ClearNotification 不存在，调用必然失败）
+      $listener.RemoveNotification([uint32]$Id)
       $payload.cleared = $true
     } catch {
       $payload.error = $_.Exception.Message
@@ -75,15 +76,21 @@ try {
       if ($binding) { $texts = @($binding.GetTextElements() | ForEach-Object { $_.Text }) }
       $appName = ''
       try { $appName = $n.AppInfo.DisplayInfo.DisplayName } catch { $appName = '未知应用' }
+      # aumid: source app id (same field as notifywatch.ps1), used by "open source app"
+      $aumid = ''
+      try { $aumid = $n.AppInfo.AppUserModelId } catch {}
       $items += [pscustomobject]@{
         id    = [int]$n.Id
         app   = $appName
+        aumid = $aumid
         title = [string]($texts | Select-Object -First 1)
         body  = [string](($texts | Select-Object -Skip 1) -join ' ')
         time  = $n.CreationTime.ToUnixTimeMilliseconds()
       }
     }
     $payload.items = $items
+    # 删除单条后回读核对：实测系统不允许移除别的应用的通知，调用不报错但通知还在，不能直接报成功
+    if ($ClearOne -and $Id -gt 0) { $payload.cleared = (@($notifs | Where-Object { $_.Id -eq $Id }).Count -eq 0) }
   }
 
   Write-Result ($payload | ConvertTo-Json -Compress -Depth 4)

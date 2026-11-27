@@ -197,7 +197,8 @@ function cpuPercent() {
 
 let batteryCache = { value: -1, at: 0 }
 async function batteryLevel() {
-  if (Date.now() - batteryCache.at < 30000) return batteryCache.value
+  // 没有电池的台式机（结果为 -1）：5 分钟内不再查询，原先仍每 30s 起一次 PowerShell；有电池时保持 30s
+  if (Date.now() - batteryCache.at < (batteryCache.value < 0 ? 300000 : 30000)) return batteryCache.value
   const out = await runPs('(Get-CimInstance Win32_Battery).EstimatedChargeRemaining')
   const n = parseInt(out, 10)
   batteryCache = { value: Number.isFinite(n) ? n : -1, at: Date.now() }
@@ -948,13 +949,20 @@ function fitFullScreen() {
 }
 
 // 检测第三方动态壁纸进程（Wallpaper Engine / Lively）是否在运行
+// 改为异步 + 2s 缓存：tasklist 实测 200ms+，原先用 execFileSync 每次都卡住主进程，
+// 期间 IPC、托盘、窗口事件全部停摆（壁纸跟随每 3s 调一次）。
+let wallEngineCache = { at: 0, value: false, pending: null }
 function isWallEngineRunning() {
-  try {
-    const out = execFileSync('tasklist', ['/NH', '/FO', 'CSV'], { windowsHide: true, timeout: 5000 })
-    return /wallpaper32|wallpaper64|lively/i.test(String(out))
-  } catch {
-    return false
-  }
+  if (Date.now() - wallEngineCache.at < 2000) return Promise.resolve(wallEngineCache.value)
+  if (wallEngineCache.pending) return wallEngineCache.pending
+  wallEngineCache.pending = new Promise((resolve) => {
+    execFile('tasklist', ['/NH', '/FO', 'CSV'], { windowsHide: true, timeout: 5000, encoding: 'utf8' }, (err, stdout) => {
+      const value = !err && /wallpaper32|wallpaper64|lively/i.test(String(stdout || ''))
+      wallEngineCache = { at: Date.now(), value, pending: null }
+      resolve(value)
+    })
+  })
+  return wallEngineCache.pending
 }
 
 // 进程名（小写，带扩展名）；pid 不存在或查询失败返回空串
@@ -1129,6 +1137,11 @@ function parseNotifyOutput(outFile) {
 }
 
 async function readNotifications(request = false) {
+  // 实时监听在跑时直接用最近一份快照（与推送同源，带来源应用标识），省掉一次 PowerShell 冷启动；
+  // 快照超过 10s 没更新（监听没起来 / 已放弃）才回退按需读取
+  if (!request && notifySnapshot && notifySnapshot.status === 'Allowed' && Date.now() - notifySnapshotAt < 10000) {
+    return Object.assign({}, notifySnapshot, { items: notifySnapshot.items.slice() })
+  }
   const script = toolFile('notify.ps1')
   if (!fs.existsSync(script)) return { status: 'error', items: [], cleared: false, error: 'tools/notify.ps1 缺失' }
 
@@ -1149,6 +1162,134 @@ async function clearNotifications() {
   try { fs.rmSync(outFile, { force: true }) } catch {}
   await runPsFile(script, ['-ClearAll', '-Out', outFile])
   return parseNotifyOutput(outFile)
+}
+
+// ── 通知实时监听 ─────────────────────────────────────────────────
+// 常驻一个 PowerShell（tools/notifywatch.ps1）每 2s 读一次通知列表，有变化才推一行 JSON；
+// 原先只有打开通知中心时才读一次，灵动岛上的新通知提示实际从不触发。
+// 短命重启按 2s→4s…→60s 退避；连续 5 次起不来就放弃（回到按需读取），不无限拉起。
+let notifyWatcher = null
+let notifyWatcherStartAt = 0
+let notifyWatcherRestarts = 0
+let notifyWatcherStopped = false
+// 最近一份通知快照（授权状态变化时留痕用）
+let notifySnapshot = null
+let notifySnapshotAt = 0
+let notifyStatusLogged = ''
+
+function startNotifyWatcher() {
+  if (notifyWatcher || notifyWatcherStopped) return
+  const script = toolFile('notifywatch.ps1')
+  if (!fs.existsSync(script)) return
+  let child
+  try {
+    child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+  } catch (e) {
+    bootLog('notifywatch: spawn failed ' + ((e && e.message) || e))
+    return
+  }
+  notifyWatcher = child
+  notifyWatcherStartAt = Date.now()
+  let buffer = ''
+  const drop = (reason) => {
+    if (notifyWatcher !== child) return
+    notifyWatcher = null
+    // 活过 60s 不算失败，重新计数
+    if (Date.now() - notifyWatcherStartAt > 60000) notifyWatcherRestarts = 0
+    notifyWatcherRestarts += 1
+    if (notifyWatcherRestarts > 5) {
+      notifyWatcherStopped = true
+      bootLog('notifywatch: gave up after ' + notifyWatcherRestarts + ' short-lived runs (' + reason + ')')
+      return
+    }
+    const delay = Math.min(60000, 2000 * Math.pow(2, notifyWatcherRestarts - 1))
+    bootLog('notifywatch: ' + reason + ', restart in ' + delay + 'ms (run ' + notifyWatcherRestarts + ')')
+    setTimeout(startNotifyWatcher, delay)
+  }
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk
+    let i
+    while ((i = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, i).trim()
+      buffer = buffer.slice(i + 1)
+      if (line) handleNotifySnapshot(line)
+    }
+    // 防御：没有换行的异常输出不无限堆积
+    if (buffer.length > 262144) buffer = ''
+  })
+  child.on('error', (e) => drop('error ' + ((e && e.message) || e)))
+  child.on('exit', (code) => drop('exited code=' + code))
+}
+
+/** 一行快照 JSON：校验后整包推给渲染层，由渲染层与已知通知比对、决定是否弹出 */
+function handleNotifySnapshot(line) {
+  let payload = null
+  try { payload = JSON.parse(line) } catch { return }
+  if (!payload || typeof payload.status !== 'string' || !Array.isArray(payload.items)) return
+  notifySnapshot = payload
+  notifySnapshotAt = Date.now()
+  // 授权状态变化留痕：区分「没权限」与「进程没起来」
+  if (payload.status !== notifyStatusLogged) {
+    notifyStatusLogged = payload.status
+    bootLog('notifywatch: status=' + payload.status + ' items=' + payload.items.length + (payload.error ? ' error=' + payload.error : ''))
+  }
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return
+  try { win.webContents.send('notify:changed', payload) } catch {}
+}
+
+// ── 通知「跳到应用窗口」──────────────────────────────────────────
+// 点灵动岛上的通知卡片 → 把来源应用的主窗口拉到前台（最小化则还原）；没在运行则启动它。
+// 微信 4.x 这类自绘界面没有自动化接口，无法在壳内直接回复，所以走「跳过去、在应用里回复」。
+async function openNotifySource(target) {
+  const appName = String((target && target.app) || '').slice(0, 80)
+  const aumid = String((target && target.aumid) || '').slice(0, 200)
+  const appPath = typeof (target && target.path) === 'string' ? target.path : ''
+  const safeAumid = /^[\w.\-!]{1,200}$/.test(aumid) ? aumid : ''
+  const packaged = safeAumid.includes('!')
+  // 进程名候选：AUMID 最后一段（Tencent.Weixin → Weixin）+ 开始菜单快捷方式指向的文件名
+  const names = []
+  if (!packaged && safeAumid) names.push(safeAumid.split('.').pop())
+  if (/^[^"'`\r\n\0]{1,64}$/.test(appPath) && appPath) names.push(appPath)
+  // 先放弃置顶，否则目标窗口会被我们的全屏桌面层压在下面
+  if (win && !win.isDestroyed()) {
+    try { win.setAlwaysOnTop(false) } catch {}
+    try { win.blur() } catch {}
+  }
+  let activated = false
+  if (names.length) {
+    const out = await runPsFile(toolFile('shellctl.ps1'), ['-Action', 'appactivate', '-Name', names.join(',')])
+    activated = /"found":true/i.test(String(out || ''))
+  }
+  if (!activated) {
+    // 没在运行（或缩到托盘、没有可见窗口）：启动它。商店应用走 AppsFolder，会激活已有实例
+    const err = await launchByAumidOrPath(safeAumid, appPath)
+    if (err) return { ok: false, error: err }
+  }
+  // 目标窗口上来之后把壳沉回应用之下
+  setTimeout(() => { if (!quitting) sinkBelowApps() }, 150)
+  bootLog('notify open: ' + appName + ' (' + safeAumid + ') ' + (activated ? 'activated' : 'launched'))
+  return { ok: true, activated }
+}
+
+/** 按 AUMID（商店应用 / 已注册的桌面应用）或文件路径启动，失败返回错误文案 */
+async function launchByAumidOrPath(aumid, appPath) {
+  try {
+    if (appPath && fs.existsSync(appPath)) {
+      const err = await shell.openPath(appPath)
+      if (!err) return ''
+    }
+  } catch {}
+  if (aumid) {
+    try {
+      await runPs('Start-Process "shell:AppsFolder\\' + aumid + '"')
+      return ''
+    } catch (e) {
+      return String((e && e.message) || e)
+    }
+  }
+  return '没有找到这个应用，也没有可用的启动入口'
 }
 
 // ── 拼音首字母（GB2312 一级汉字按拼音排序，用编码区间反推）────────────
@@ -1502,10 +1643,23 @@ function createWindow() {
   // 最小化统一由 handleShellMinimized 处理（先识别系统「显示桌面」，避免抢时序导致透明面失效）。
 
   // ── 崩溃自恢复：渲染进程挂掉就自动重载 ────────────────────
+  // 退避：连续崩溃时间隔 1s→2s→4s…（上限 30s），稳定运行 60s 后清零。
+  // 原先无间隔立即重载，持续性故障（显卡驱动 / 坏页面）会变成满负荷死循环。
+  let renderGoneAt = 0
+  let renderGoneStreak = 0
   win.webContents.on('render-process-gone', (_e, details) => {
-    console.error('RENDER_GONE ' + (details && details.reason))
-    if (details && details.reason === 'clean-exit') return
-    try { win.reload() } catch {}
+    const reason = details && details.reason
+    console.error('RENDER_GONE ' + reason)
+    if (reason === 'clean-exit') return
+    const now = Date.now()
+    renderGoneStreak = now - renderGoneAt > 60000 ? 1 : Math.min(renderGoneStreak + 1, 5)
+    renderGoneAt = now
+    const delay = Math.min(30000, 1000 * Math.pow(2, renderGoneStreak - 1))
+    bootLog('render gone: ' + reason + ', reload in ' + delay + 'ms (streak ' + renderGoneStreak + ')')
+    setTimeout(() => {
+      if (quitting || !win || win.isDestroyed()) return
+      try { win.reload() } catch {}
+    }, delay)
   })
   // 截图/调试模式下把渲染层 console 转发到主进程，便于定位前端错误
   if (SHOT_MODE) {
@@ -1543,13 +1697,29 @@ function sendToBottom() {
 
 // 透明窗口在焦点/层级切换后 DWM 合成面可能陈旧（回桌面图标迟几秒才显、
 // 应用窗口顶部出现白色残影）。1px 尺寸抖动强制重分配合成面，60ms 后还原，视觉无感。
+// 抖动期间的原始矩形：重入时还原到它，而不是「当前读到的 +1 宽度」
+let nudgeBase = null
+let nudgeTimer = 0
 function nudgeComposite() {
   if (!win || win.isDestroyed()) return
-  const b = win.getBounds()
-  try {
-    win.setBounds({ x: b.x, y: b.y, width: b.width + 1, height: b.height })
-    setTimeout(() => { if (win && !win.isDestroyed()) win.setBounds(b) }, 60)
-  } catch {}
+  // 重入保护：60ms 还原没完成时又被调用（回桌面时 peek 结束与 repairShellSurface 会连着触发），
+  // 原先第二次读到的是放大后的宽度，还原后窗口净增 1px，多次之后越界。
+  if (!nudgeBase) {
+    nudgeBase = win.getBounds()
+    try {
+      win.setBounds({ x: nudgeBase.x, y: nudgeBase.y, width: nudgeBase.width + 1, height: nudgeBase.height })
+    } catch {}
+  }
+  clearTimeout(nudgeTimer)
+  nudgeTimer = setTimeout(() => {
+    const base = nudgeBase
+    nudgeBase = null
+    if (!base || !win || win.isDestroyed()) return
+    // 抖动期间窗口被别处改过尺寸 / 位置（铺满、分辨率变化）就不拿旧矩形覆盖
+    const cur = win.getBounds()
+    if (cur.x !== base.x || cur.y !== base.y || cur.height !== base.height || cur.width !== base.width + 1) return
+    try { win.setBounds(base) } catch {}
+  }, 60)
 }
 
 function raiseForPanel() {
@@ -1616,16 +1786,35 @@ async function setDesktopEmbed(enabled) {
 
 // 面板关闭后把外壳沉到所有应用窗口之下（仍高于桌面/壁纸）。
 // 只取消置顶不够：外壳仍停在应用上方，透明卡片会被应用内容透出成白色残影。
+// 合并：关面板 / 回桌面时常连续触发 2~3 次，在途期间的新请求合并成结束后补一次。
+let sinkInFlight = false
+let sinkPending = false
 function sinkBelowApps() {
   if (!win || win.isDestroyed()) return
   // 桌面层挂载态：壳是桌面层的子窗口，层级本来就固定，沉层没有意义（子窗口只跟兄弟窗口排 Z 序）
   if (shellEmbedded) return
-  try {
-    const hwnd = Number(win.getNativeWindowHandle().readBigInt64LE(0))
-    runPsFile(toolFile('shellctl.ps1'), ['-Action', 'sink', '-Hwnd', String(hwnd), '-ShellPid', String(process.pid)])
-  } catch (e) {
-    console.error('SINK_FAIL', e && e.message)
+  if (sinkInFlight) { sinkPending = true; return }
+  sinkInFlight = true
+  const hwnd = Number(win.getNativeWindowHandle().readBigInt64LE(0))
+  const finish = () => {
+    sinkInFlight = false
+    if (sinkPending) { sinkPending = false; sinkBelowApps() }
   }
+  const viaPowerShell = () => new Promise((resolve) => {
+    runPsFile(toolFile('shellctl.ps1'), ['-Action', 'sink', '-Hwnd', String(hwnd), '-ShellPid', String(process.pid)])
+      .then(resolve, (e) => { console.error('SINK_FAIL', e && e.message); resolve() })
+  })
+  // 首选助手（毫秒级，判定逻辑与 shellctl.ps1 的 Sink 逐行一致）；
+  // 助手不可用 / 旧版不认识该命令时回退 PowerShell，保持原行为。
+  const job = desktopService.isEnabled()
+    ? desktopService.callAction('sink', { hwnd, pid: process.pid }).then((res) => {
+      if (!res) return viaPowerShell() // 没有参考窗时 sunk=false、壳保持原位，与 PowerShell 版一致，不用回退
+    }, (e) => {
+      bootLog('sink via helper failed, fallback to powershell (' + ((e && e.message) || e) + ')')
+      return viaPowerShell()
+    })
+    : viaPowerShell()
+  job.then(finish, finish)
 }
 
 function toggleDesktop() {
@@ -1995,6 +2184,9 @@ app.whenReady().then(async () => {
   // 靠常驻前台窗口监听识别 peek 的开始/结束（见 handleForegroundClass）。
   startForegroundWatcher()
   win.on('minimize', handleShellMinimized)
+  // 通知实时推送：常驻监听进程，列表变化即推给渲染层
+  startNotifyWatcher()
+  startNotifyWatcher()
   // 系统把壳还原（再按一次 Win+D）→ 结束 peek 并重新隐藏原生图标
   win.on('restore', () => {
     shellWasMinimized = false
@@ -2297,6 +2489,12 @@ app.whenReady().then(async () => {
   ipcMain.handle('notify:get', () => readNotifications(false))
   ipcMain.handle('notify:request', () => readNotifications(true))
   ipcMain.handle('notify:clear', () => clearNotifications())
+  // 渲染层未捕获异常留痕：原先约 50 处空 catch 加上没有全局兜底，出问题后无从查起
+  ipcMain.on('app:reportError', (_e, source, message) => {
+    bootLog('renderer ' + String(source || 'error') + ': ' + String(message || '').slice(0, 300))
+  })
+  // 点通知卡片跳到来源应用窗口（灵动岛 / 通知中心）
+  ipcMain.handle('notify:open', (_e, target) => openNotifySource(target))
   ipcMain.handle('notify:clearOne', async (_e, id) => {
     const script = toolFile('notify.ps1')
     const outFile = path.join(DATA_DIR, 'notify.json')
@@ -2912,5 +3110,10 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   try { process.on(sig, () => { restoreDesktopNow(); process.exit(0) }) } catch {}
 }
 
-app.on('will-quit', () => { bootLog('quit: will-quit'); globalShortcut.unregisterAll() })
+app.on('will-quit', () => {
+  bootLog('quit: will-quit')
+  globalShortcut.unregisterAll()
+  // 常驻通知监听随主进程退出（它处于 Chromium Job 内，硬杀时也会一并结束）
+  if (notifyWatcher) { try { notifyWatcher.kill() } catch {} notifyWatcher = null }
+})
 app.on('quit', () => bootLog('quit: quit event'))

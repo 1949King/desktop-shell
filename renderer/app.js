@@ -778,17 +778,22 @@ function showPinnedMenu(x, y, item) {
 /* ── 系统通知（WinRT）────────────────────────────────── */
 let notiTimer = 0
 
-async function refreshNotifications(requestAccess = false) {
+// preset：主进程实时推送的快照（tools/notifywatch.ps1），有则不再走 IPC 重新读
+async function refreshNotifications(requestAccess = false, preset = null) {
   const list = $('#noti-list')
   const statusEl = $('#noti-status')
   const countEl = $('#noti-count')
   if (!list) return
 
   let res
-  try {
-    res = requestAccess ? await window.desktop.notifyRequest() : await window.desktop.notifyGet()
-  } catch {
-    res = { status: 'error', items: [], error: '调用失败' }
+  if (preset) {
+    res = preset
+  } else {
+    try {
+      res = requestAccess ? await window.desktop.notifyRequest() : await window.desktop.notifyGet()
+    } catch {
+      res = { status: 'error', items: [], error: '调用失败' }
+    }
   }
 
   list.innerHTML = ''
@@ -797,7 +802,9 @@ async function refreshNotifications(requestAccess = false) {
     const hiddenSet = new Set((state.settings && state.settings.hiddenNotiIds) || [])
     const restoreBtn = $('#noti-restore')
     if (restoreBtn) restoreBtn.classList.toggle('hidden', !hiddenSet.size)
-    const items = (res.items || []).filter((n) => !hiddenSet.has(n.id)).slice(0, 30)
+    // 系统返回的列表是旧在前（实测按 id 升序）：按时间倒序后再截断，否则条目超过 30 条时最新的会被切掉
+    const items = (res.items || []).filter((n) => !hiddenSet.has(n.id))
+      .sort((a, b) => (b.time || 0) - (a.time || 0)).slice(0, 30)
     notiCache = items
     if (statusEl) statusEl.textContent = items.length ? `${items.length} 条` : '暂无'
     if (countEl) countEl.textContent = items.length ? String(items.length) : ''
@@ -808,22 +815,30 @@ async function refreshNotifications(requestAccess = false) {
       badge.classList.toggle('hidden', !items.length)
     }
     if (!items.length) {
+      rememberNotiIds(items)
       list.appendChild(el('div', 'noti-empty', '当前没有系统通知'))
       return
     }
 
-    // 新通知 → 流体云提示（首次加载不弹，避免一启动就刷屏）
+    // 新通知 → 流体云提示。按「没见过的通知 id」判定新增，首次加载（还没建立基线）不弹，
+    // 避免一启动就刷屏；原先只比较第一条的时间+标题，清掉 / 隐藏一条后旧通知顶上来会被当成新通知再弹。
     try {
-      const first = items[0]
-      const key = String(first.time || '') + '|' + (first.title || '')
-      if (cloud.lastNotifyId && cloud.lastNotifyId !== key) {
-        cloudNotify(first.app, first.title, first.body, first.id)
+      const fresh = pickNewNotifications(items)
+      if (fresh.length) {
+        const newest = fresh.reduce((a, b) => ((b.time || 0) > (a.time || 0) ? b : a))
+        cloudNotify(newest.app, newest.title, newest.body, newest.id, newest.aumid)
       }
-      cloud.lastNotifyId = key
     } catch {}
+    rememberNotiIds(items)
     for (const n of items) {
       const item = el('div', 'noti-item')
       item.appendChild(el('span', 'noti-dot'))
+      // 点整条 → 跳到来源应用窗口（与灵动岛通知卡片同一入口）
+      if (n.aumid || n.app) {
+        item.classList.add('noti-jump')
+        item.title = '点击打开 ' + (n.app || '来源应用')
+        item.addEventListener('click', () => openNotifySource({ app: n.app, aumid: n.aumid }))
+      }
       const body = el('div', 'noti-body')
       const top = el('div', 'noti-top')
       top.appendChild(el('span', 'noti-app', n.app || '应用'))
@@ -871,6 +886,47 @@ async function refreshNotifications(requestAccess = false) {
 
 /* 一键清除全部通知 */
 let notiCache = []
+
+/* 已知通知 id 集合：第一次建立基线时返回空（不弹），之后只把没见过的 id 当新通知 */
+function pickNewNotifications(items) {
+  if (!cloud.seenNotiIds) return []
+  return items.filter((n) => n.id && !cloud.seenNotiIds.has(n.id))
+}
+
+function rememberNotiIds(items) {
+  if (!cloud.seenNotiIds) cloud.seenNotiIds = new Set()
+  for (const n of items) if (n.id) cloud.seenNotiIds.add(n.id)
+  // 基线只保留当前列表里的 id：通知被系统清掉后再出现同号通知，仍能被当成新通知
+  const live = new Set(items.map((n) => n.id))
+  for (const id of cloud.seenNotiIds) if (!live.has(id)) cloud.seenNotiIds.delete(id)
+}
+
+/* 主进程实时推送（tools/notifywatch.ps1）：列表有变化就重画通知中心并刷新角标 */
+function onNotifyChanged(res) {
+  // 推送期间用户可能刚隐藏了某条：沿用现有渲染逻辑，由 hiddenNotiIds 过滤
+  refreshNotifications(false, res)
+}
+
+/* 跳到通知来源应用的窗口（灵动岛通知卡片 / 通知中心条目共用） */
+let notifyJumpBusy = false
+async function openNotifySource(target) {
+  if (notifyJumpBusy) return
+  notifyJumpBusy = true
+  try {
+    let r = null
+    try { r = await window.desktop.notifyOpen(target) } catch (e) { r = { ok: false, error: String(e) } }
+    if (r && r.ok) {
+      toast(r.activated ? `已切换到 ${target.app || '应用'}` : `正在打开 ${target.app || '应用'}`)
+      closePanelsForLaunch()
+      cloudIdle()
+      pollMedia()
+    } else {
+      toast(`无法打开 ${target.app || '应用'}：${(r && r.error) || '未知错误'}`)
+    }
+  } finally {
+    notifyJumpBusy = false
+  }
+}
 
 async function clearAllNotifications() {
   const btn = $('#noti-clear')
@@ -1004,7 +1060,12 @@ function buildNiagara() {
   host.appendChild(letter)
   niagara.scroll = 0
   niagara.target = 0
-  niagaraLoop()
+  niagaraWake()
+}
+
+/** 确保布局循环在跑（已停稳时循环会自己停下，见 niagaraLoop） */
+function niagaraWake() {
+  if (!niagara.raf) niagara.raf = requestAnimationFrame(niagaraLoop)
 }
 
 function currentNode() {
@@ -1047,6 +1108,9 @@ function niagaraLoop() {
   const letterEl = $('#ni-letter')
   if (letterEl && cur) letterEl.textContent = cur.letter
 
+  // 已停稳且没在拖拽：不再排下一帧。这个循环原先 60fps 常驻，面板没开也在逐项写样式；
+  // 目标位置变化 / 窗口尺寸变化时由 niagaraWake() 重新唤起。
+  if (niagara.scroll === niagara.target && !niagara.dragging) { niagara.raf = 0; return }
   niagara.raf = requestAnimationFrame(niagaraLoop)
 }
 
@@ -1061,8 +1125,9 @@ function bindNiagaraInput() {
     e.preventDefault()
     niagara.target += e.deltaY * 0.0075
     clampNiagara()
+    niagaraWake()
     clearTimeout(niagara.idle)
-    niagara.idle = setTimeout(() => { niagara.target = Math.round(niagara.target) }, 110)
+    niagara.idle = setTimeout(() => { niagara.target = Math.round(niagara.target); niagaraWake() }, 110)
   }, { passive: false })
 
   host.addEventListener('pointerdown', (e) => {
@@ -1080,12 +1145,14 @@ function bindNiagaraInput() {
     if (Math.abs(dy) > 2) niagara.moved = true
     niagara.target -= dy * 0.022
     clampNiagara()
+    niagaraWake()
   })
   const stop = () => {
     if (!niagara.dragging) return
     niagara.dragging = false
     niagara.target = Math.round(niagara.target)
     clampNiagara()
+    niagaraWake()
     setTimeout(() => { niagara.moved = false }, 60)
   }
   host.addEventListener('pointerup', stop)
@@ -1240,6 +1307,8 @@ async function initSystem() {
 
 /* ── 沉浸式底栏 ─────────────────────────────────────── */
 const taskbar = { on: false, timer: 0 }
+// 沉浸任务栏轮询的在途标记：慢响应时不叠加下一轮
+let taskbarPollBusy = false
 
 function updateTaskbarClock() {
   const c = $('#tb-clock')
@@ -1277,8 +1346,12 @@ async function applyTaskbar(on) {
     updateTaskbarClock()
     refreshWindowList()
     taskbar.timer = setInterval(async () => {
+      // 上一轮的窗口列表 / 状态查询没回来就不叠加（PowerShell 冷启动可到秒级）
+      if (taskbarPollBusy) return
+      taskbarPollBusy = true
+      try {
       updateTaskbarClock()
-      refreshWindowList()
+      try { await refreshWindowList() } catch {}
       // 系统任务栏又出现（被系统恢复/隐藏失败）→ 我们让位，绝不出现两条任务栏
       try {
         const st = await window.desktop.taskbarState()
@@ -1293,6 +1366,9 @@ async function applyTaskbar(on) {
           try { await window.desktop.taskbarSet(false) } catch {}
         }
       } catch {}
+      } finally {
+        taskbarPollBusy = false
+      }
     }, 2500)
   }
   const t = $('#q-taskbar')
@@ -1945,10 +2021,28 @@ function cloudProgressTick() {
   if (tm) tm.textContent = cloudFmtSec(pos) + ' / ' + cloudFmtSec(m.duration)
 }
 
+/* 媒体轮询调度：自适应间隔。有会话（播放 / 暂停）4s，岛上的进度与状态要跟得上；
+   没有会话时 8s——每次轮询都要起一个 PowerShell（实测约 300ms），空闲时没必要那么勤。
+   上一轮没回来（PowerShell 慢时）不叠加下一次。 */
+let mediaPollTimer = 0
+let mediaPollBusy = false
+let mediaSessionSeen = false
+function scheduleMediaPoll(delay) {
+  clearTimeout(mediaPollTimer)
+  mediaPollTimer = setTimeout(async () => {
+    if (mediaPollBusy) { scheduleMediaPoll(1000); return }
+    mediaPollBusy = true
+    try { await pollMedia() } catch {} finally { mediaPollBusy = false }
+    scheduleMediaPoll(mediaSessionSeen ? 4000 : 8000)
+  }, delay)
+}
+
 /* 媒体轮询：驱动流体云与播放器卡片 */
 async function pollMedia() {
   let m = null
   try { m = await window.desktop.mediaGet() } catch {}
+  // 调用失败（超时等）时保留上次的「有无会话」判断，避免播放中偶发一次失败就降到慢轮询
+  if (m) mediaSessionSeen = !!m.hasMedia
   cloud.media = m || null
 
   // 进度校准：播放器上报真实 position 时以它为准；网易云恒为 0，
@@ -2085,11 +2179,13 @@ async function cloudOpenSource() {
 }
 
 /* 通知弹出：短暂占用流体云（参考岛仔：收起亮图标、点击切源应用） */
-function cloudNotify(app, title, body, id) {
+function cloudNotify(app, title, body, id, aumid) {
   if (cloud.state === 'media' && cloud.media && cloud.media.status === 'Playing') return // 播放时不抢
   // 匹配桌面应用：通知态显示其图标 + 一键打开源应用
   const hit = (state.apps || []).find((a) => a.name && app && (a.name === app || a.name.includes(app) || app.includes(a.name)))
-  const actions = [{ icon: '↗', title: '查看通知中心', run: () => panel.open('shade') }]
+  // 来源应用信息：点击卡片时据此把它的窗口拉到前台
+  cloud.notifySource = { app, aumid: aumid || '', path: (hit && hit.path) || '' }
+  const actions = [{ icon: '↗', title: '跳到 ' + (app || '来源应用') + '（点卡片也可）', run: () => openNotifySource(cloud.notifySource) }]
   if (hit) actions.push({ icon: '⧉', title: '打开 ' + hit.name, run: () => launch(hit) })
   if (id) actions.push({
     icon: '×', title: '隐藏这条通知', run: async () => {
@@ -3246,6 +3342,18 @@ function bindPalette() {
       if (name && ['drawer', 'shade', 'niagara'].includes(name)) panel.open(name)
     })
   }
+  // 通知实时推送：灵动岛即时弹出，不用等打开通知中心
+  if (window.desktop.onNotifyChanged) window.desktop.onNotifyChanged(onNotifyChanged)
+  // 未捕获异常回报主进程（写 boot log）：静默失败时至少留下线索
+  if (window.desktop.reportError) {
+    window.addEventListener('error', (e) => {
+      try { window.desktop.reportError(e.filename || 'window', (e.message || '') + ' @' + (e.lineno || 0)) } catch {}
+    })
+    window.addEventListener('unhandledrejection', (e) => {
+      const r = e && e.reason
+      try { window.desktop.reportError('promise', r && r.message ? r.message : String(r)) } catch {}
+    })
+  }
 }
 
 
@@ -3375,7 +3483,7 @@ function startSysWatch() {
       wall.sysUrl = url
       setWallImage(url)
     } catch {}
-  }, 3000)
+  }, 6000) // 原为 3000：每轮要起 tasklist + reg 两个进程，壁纸 / 动态壁纸开关 6s 内跟上即可
 }
 
 async function initWallpaper() {
@@ -3753,7 +3861,9 @@ async function boot() {
   bindWidgetPicker()
   cloudIdle()
   pollMedia()
-  setInterval(pollMedia, 4000)
+  scheduleMediaPoll(4000)
+  // 自适应间隔见 scheduleMediaPoll；原先是固定 4s（每次都起一个 PowerShell，实测约 300ms）
+  clearInterval(cloud.pollTimer)
   setInterval(cloudProgressTick, 1000) // 音乐进度 1s 插值（平滑进度条 + 时间文本）
   setInterval(() => {
     // 系统 / 进程卡片定时刷新（其他卡片不重绘，避免闪烁）
@@ -3784,12 +3894,19 @@ async function boot() {
   // 流体云：单击展开/收起，双击打开对应应用
   const fc = $('#fluid-cloud')
   if (fc) {
-    fc.addEventListener('click', (e) => { e.stopPropagation(); cloudToggleExpand() })
+    fc.addEventListener('click', (e) => {
+      e.stopPropagation()
+      // 通知态：点卡片直接跳到来源应用窗口（微信 / 华为的做法：点开 → 回到应用里回复）
+      if (cloud.state === 'notify' && cloud.notifySource) { openNotifySource(cloud.notifySource); return }
+      cloudToggleExpand()
+    })
     fc.addEventListener('dblclick', (e) => { e.stopPropagation(); cloudOpenSource() })
     fc.addEventListener('mouseenter', () => { clearTimeout(cloud.expandTimer); cloudFit() })
     fc.addEventListener('mouseleave', () => cloudFit())
     // 分辨率、缩放或显示器切换后，展开态固定宽度也要随视口重算
     window.addEventListener('resize', cloudFit)
+    // 窗口尺寸变化后瀑布流布局要重算（循环停稳后会自己停，需要唤醒）
+    window.addEventListener('resize', niagaraWake)
     // morph 结束后移除 fc-swap，避免覆盖 notify/media 的常驻动画
     fc.addEventListener('animationend', (e) => { if (e.animationName === 'fcMorph') fc.classList.remove('fc-swap') })
     // 暂存架数量胶囊：点击直达 shelf 视图
@@ -4053,8 +4170,8 @@ async function boot() {
       if (panel.current) panel.close()
       else window.desktop.hide()
     }
-    if (e.key === 'ArrowUp' && panel.current === 'niagara') { niagara.target -= 1; clampNiagara() }
-    if (e.key === 'ArrowDown' && panel.current === 'niagara') { niagara.target += 1; clampNiagara() }
+    if (e.key === 'ArrowUp' && panel.current === 'niagara') { niagara.target -= 1; clampNiagara(); niagaraWake() }
+    if (e.key === 'ArrowDown' && panel.current === 'niagara') { niagara.target += 1; clampNiagara(); niagaraWake() }
   })
 
   console.log('PANEL_KEY=' + PANEL_KEY + ' search=' + location.search)

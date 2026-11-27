@@ -41,6 +41,11 @@ contextBridge.exposeInMainWorld('desktop', {
   notifyRequest: () => ipcRenderer.invoke('notify:request'),
   notifyClear: () => ipcRenderer.invoke('notify:clear'),
   notifyClearOne: (id) => ipcRenderer.invoke('notify:clearOne', id),
+  // 通知实时推送 + 点通知跳到来源应用窗口
+  onNotifyChanged: (cb) => ipcRenderer.on('notify:changed', (_e, payload) => cb(payload)),
+  notifyOpen: (t) => ipcRenderer.invoke('notify:open', t),
+  // 渲染层未捕获异常回报主进程（写入 boot log，便于定位「没反应」类问题）
+  reportError: (source, message) => ipcRenderer.send('app:reportError', String(source), String(message)),
   lunarMonth: (y, m) => ipcRenderer.invoke('lunar:month', y, m),
   lunarDay: (y, m, d) => ipcRenderer.invoke('lunar:day', y, m, d),
   taskbarGet: () => ipcRenderer.invoke('taskbar:get'),

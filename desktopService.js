@@ -3,7 +3,7 @@
 // 优先走 tools/DesktopSvc.exe（毫秒级）；exe 缺失或连接失败时由 main.js 回退 PowerShell。
 // 设计约束：
 //   1) 每次调用独立连接，避免长时间持有句柄；
-//   2) 失败后 60 秒内直接走回退路径，避免每条命令都等超时；
+//   2) 连续失败后按 5s / 15s / 60s 递增熔断，期间直接走回退路径，避免每条命令都等超时；
 //   3) 状态以 helper 返回的真实视图为准，不做本地猜测；
 //   4) P1：helper 通过 WMI 拉起到系统桌面会话外，Electron 被硬杀时仍能还原图标与任务栏。
 const { spawn, execFileSync } = require('node:child_process')
@@ -31,6 +31,8 @@ const ACTION_TO_CMD = {
   // 方案 B：把壳窗口挂进 / 摘出系统桌面层
   embed: 'shell.embed',
   unembed: 'shell.unembed',
+  // 面板关闭后沉到应用之下（旧版助手不认识该命令 → 由 main.js 回退 PowerShell）
+  sink: 'shell.sink',
 }
 
 let exePath = ''
@@ -46,6 +48,9 @@ let child = null
 let helperStarted = false
 let enabled = false
 let disabledUntil = 0
+// 连续失败次数 → 熔断时长：首次 5s，之后 15s、60s 封顶；成功一次清零
+const FAIL_BREAK_MS = [5000, 15000, 60000]
+let failStreak = 0
 let seq = 0
 let starting = null
 let fgSocket = null
@@ -209,12 +214,14 @@ function callRaw(cmd, timeout, value) {
   })
   const attempt = (left) => connectOnce().catch((e) => {
     const transient = e && (e.code === 'ENOENT' || e.code === 'ECONNREFUSED')
+    // 服务端每结束一个会话才重建管道实例，空窗偶发超过 80ms（实测冷启动 / 忙时出现过），
+    // 这里最多等约 320ms；只有瞬时错误才重试，超时与协议错误照旧立刻失败。
     if (left > 0 && transient) {
       return new Promise((r) => setTimeout(r, 40)).then(() => attempt(left - 1))
     }
     throw e
   })
-  return attempt(2)
+  return attempt(7)
 }
 
 /** 惰性启动 + 等待管道就绪（冷启动通常 <200ms；WMI 拉起会慢一些） */
@@ -261,12 +268,15 @@ async function callAction(action, value) {
     if (!res || res.ok !== true || !res.result) {
       throw new Error((res && res.error) || 'bad response')
     }
+    failStreak = 0
     return Object.assign({ ok: true, via: 'helper', ms: res.ms }, res.result)
   } catch (e) {
-    // 短时间熔断，避免每次操作都等满超时
-    disabledUntil = Date.now() + 60000
+    // 按连续失败次数递增熔断：原先是「一次失败就停用 60s」，
+    // 助手瞬时抖动会让音量 / 沉层等操作整整一分钟都走慢路径（PowerShell 冷启动）。
+    failStreak = Math.min(failStreak + 1, FAIL_BREAK_MS.length)
+    disabledUntil = Date.now() + FAIL_BREAK_MS[failStreak - 1]
     helperStarted = false
-    log('helper: ' + cmd + ' failed, fallback 60s: ' + e.message)
+    log('helper: ' + cmd + ' failed, fallback ' + Math.round(FAIL_BREAK_MS[failStreak - 1] / 1000) + 's (streak ' + failStreak + '): ' + e.message)
     throw e
   }
 }
