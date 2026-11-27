@@ -957,6 +957,18 @@ function isWallEngineRunning() {
   }
 }
 
+// 进程名（小写，带扩展名）；pid 不存在或查询失败返回空串
+function processNameOf(pid) {
+  try {
+    const out = execFileSync('tasklist', ['/NH', '/FO', 'CSV', '/FI', 'PID eq ' + pid],
+      { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] })
+    const m = /^\s*"([^"]+)"/.exec(String(out || ''))
+    return m ? m[1].toLowerCase() : ''
+  } catch {
+    return ''
+  }
+}
+
 async function setTaskbarHidden(hide) {
   syncTaskbarHidden(hide)
   saveSettings({ taskbarHidden: hide })
@@ -1630,10 +1642,44 @@ function toggleDesktop() {
   }
 }
 
+// ── 托盘图标：优先项目自带应用图标 ────────────────────────────────────
+// 候选：build/icon.ico（开发态在源码目录；安装版打包后落在 resources\app\build，与 ROOT 同位）。
+// ICO 内 PNG 压缩的图像直接取出交给 nativeImage 解码；取不到返回 null，由调用方回退内联圆点。
+function loadTrayIcon() {
+  try {
+    const ico = path.join(ROOT, 'build', 'icon.ico')
+    if (!fs.existsSync(ico)) return null
+    const buf = fs.readFileSync(ico)
+    // ICONDIR：偏移 4 为图像数；ICONDIRENTRY 每项 16 字节，dwBytesInRes / dwImageOffset 在第 8 / 12 字节
+    const count = buf.readUInt16LE(4)
+    let png = null
+    for (let i = 0; i < count; i++) {
+      const entry = 6 + i * 16
+      const size = buf.readUInt32LE(entry + 8)
+      const offset = buf.readUInt32LE(entry + 12)
+      if (offset + size > buf.length || size < 8) continue
+      // PNG 签名 89 50 4E 47；多张时取字节数最大的那张
+      if (buf[offset] !== 0x89 || buf[offset + 1] !== 0x50 || buf[offset + 2] !== 0x4e || buf[offset + 3] !== 0x47) continue
+      if (!png || size > png.length) png = buf.subarray(offset, offset + size)
+    }
+    if (!png) return null
+    const img = nativeImage.createFromBuffer(png)
+    if (img.isEmpty()) return null
+    // 通知区图标约 16×16 逻辑像素：按主显示器缩放比先缩到实际尺寸，高分屏不发虚
+    let side = 16
+    try { side = Math.max(16, Math.round(16 * screen.getPrimaryDisplay().scaleFactor)) } catch {}
+    return img.resize({ width: side, height: side })
+  } catch (e) {
+    bootLog('tray: load app icon failed: ' + (e && e.message))
+    return null
+  }
+}
+
 function createTray() {
   // 16×16 圆点图标（内联 PNG，免额外资源）
   const png = 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAYklEQVR42mNgGAWjYBSMglEwCkbBKBgFo2AUjIJRMApGwSgYBaNgFIyCUTAKRsEoGAWjYBSMglEwCkbBKBgFo2AUjIJRMApGwSgYBaNgFIyCUTAKRsEoGAWjYBSMglEwCkbBKBgFgwEAcOoAAT4Ck5wAAAAASUVORK5CYII='
-  tray = new Tray(nativeImage.createFromBuffer(Buffer.from(png, 'base64')))
+  // 优先项目应用图标（见 loadTrayIcon），找不到图标文件时回退内联圆点
+  tray = new Tray(loadTrayIcon() || nativeImage.createFromBuffer(Buffer.from(png, 'base64')))
   tray.setToolTip('Windows 桌面外壳')
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '显示/隐藏桌面', accelerator: 'Ctrl+Alt+D', click: toggleDesktop },
@@ -1649,6 +1695,89 @@ function createTray() {
     { label: '退出', click: () => gracefulQuit() },
   ]))
   tray.on('click', toggleDesktop)
+  // 图标注册后 explorer 才建托盘偏好子键：异步把它固定到通知区可见区，失败只写日志不影响启动
+  try { promoteTrayIcon(1) } catch (e) { bootLog('tray: promote failed: ' + (e && e.message)) }
+}
+
+// ── 托盘图标固定显示（不收进 ^ 隐藏区）─────────────────────────────────
+// Windows 按应用记录托盘偏好：HKCU\Control Panel\NotifyIconSettings\<id>\IconVisibility
+// （0=隐藏图标和通知，1=显示图标和通知，2=仅显示通知）。子键由 explorer 在图标注册后才建档，
+// 所以带重试；只改 ExecutablePath 等于自身 exe 的子键，绝不碰其它应用的条目。
+const NOTIFY_ICON_SETTINGS_KEY = 'HKCU\\Control Panel\\NotifyIconSettings'
+const TRAY_PROMOTE_MAX_TRIES = 10
+const TRAY_PROMOTE_INTERVAL_MS = 3000
+
+/** 查托盘偏好子键，返回 ExecutablePath 等于自身 exe（大小写不敏感）的项；键不存在 / 查询失败返回空数组 */
+function queryTrayIconSubkeys() {
+  return new Promise((resolve) => {
+    const opts = { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }
+    execFile('reg', ['query', NOTIFY_ICON_SETTINGS_KEY, '/s'], opts, (err, stdout) => {
+      if (err) return resolve([])
+      try {
+        const selfExe = (process.execPath || '').toLowerCase()
+        const list = []
+        let cur = null
+        for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+          const line = rawLine.trim()
+          if (/^HKEY_/i.test(line)) {
+            cur = { id: line.slice(line.lastIndexOf('\\') + 1), exe: '', visibility: '' }
+            list.push(cur)
+            continue
+          }
+          const m = /^(ExecutablePath|IconVisibility)\s+REG_\w+\s+(.*)$/i.exec(line)
+          if (m && cur) {
+            if (m[1].toLowerCase() === 'executablepath') cur.exe = m[2].trim()
+            else cur.visibility = m[2].trim()
+          }
+        }
+        resolve(list.filter((k) => k.exe.toLowerCase() === selfExe))
+      } catch {
+        resolve([])
+      }
+    })
+  })
+}
+
+/** 把子键的 IconVisibility 置 1（显示图标和通知），成功返回 true */
+function setTrayIconVisibility(id) {
+  return new Promise((resolve) => {
+    const opts = { windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }
+    execFile('reg', ['add', NOTIFY_ICON_SETTINGS_KEY + '\\' + id, '/v', 'IconVisibility', '/t', 'REG_DWORD', '/d', '1', '/f'],
+      opts, (err) => resolve(!err))
+  })
+}
+
+/** 查一轮托盘子键并置为可见；查到自己 exe 的子键返回 true（无论是否需要改） */
+async function promoteTrayIconOnce() {
+  const keys = await queryTrayIconSubkeys()
+  for (const k of keys) {
+    // 子键名只允许纯数字，杜绝把任意路径拼进 reg 命令
+    if (!/^\d+$/.test(k.id)) continue
+    if (k.visibility.toLowerCase() === '0x1') continue
+    const done = await setTrayIconVisibility(k.id)
+    bootLog(`tray: IconVisibility ${k.id} ${k.visibility || '(unset)'} -> 1 ${done ? 'ok' : 'failed'}`)
+  }
+  return keys.length > 0
+}
+
+/** 带重试把托盘图标固定到可见区：每 3 秒查一次，最多约 30 秒，查到就停；任何失败只写日志 */
+async function promoteTrayIcon(tries) {
+  let found = false
+  try {
+    found = await promoteTrayIconOnce()
+  } catch (e) {
+    bootLog('tray: promote failed: ' + (e && e.message))
+  }
+  if (found) return
+  if (tries >= TRAY_PROMOTE_MAX_TRIES) {
+    bootLog(`tray: NotifyIconSettings has no subkey for own exe after ${tries} tries`)
+    return
+  }
+  try {
+    setTimeout(() => { promoteTrayIcon(tries + 1).catch(() => {}) }, TRAY_PROMOTE_INTERVAL_MS).unref()
+  } catch (e) {
+    bootLog('tray: schedule failed: ' + (e && e.message))
+  }
 }
 
 // 类似 Win+D：最小化所有窗口，让我们的桌面露出来
@@ -2041,6 +2170,26 @@ app.whenReady().then(async () => {
     }
   })
 
+  // 桌面新建文件夹（右键菜单）：用户桌面目录与 readDesktopItems 取同一个；名称同资源管理器
+  // 「新建文件夹」「新建文件夹 (2)」…依次避让，不覆盖已有同名项
+  ipcMain.handle('desktop:newFolder', () => {
+    try {
+      if (!process.env.USERPROFILE) return { ok: false, error: '找不到用户目录' }
+      const dir = path.join(process.env.USERPROFILE, 'Desktop')
+      if (!fs.existsSync(dir)) return { ok: false, error: '桌面目录不存在' }
+      for (let i = 1; i < 10000; i++) {
+        const target = path.join(dir, i === 1 ? '新建文件夹' : `新建文件夹 (${i})`)
+        if (fs.existsSync(target)) continue
+        // 不用 recursive：并发下被抢先创建会抛 EEXIST，按失败处理而不是复用别人的目录
+        fs.mkdirSync(target)
+        return { ok: true, path: target }
+      }
+      return { ok: false, error: '无法生成不重名的文件夹名' }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) }
+    }
+  })
+
   // ── UWP / 商店应用 ───────────────────────────────────────────
   ipcMain.handle('shell:getUwp', async () => {
     const outFile = path.join(DATA_DIR, 'uwp.json')
@@ -2319,6 +2468,58 @@ app.whenReady().then(async () => {
   })
 
 
+  // ── 应用右键菜单：某个进程的顶层窗口 / 结束进程 ──────────────────
+  // 进程操作共用：只接受正整数 pid（数字或纯数字字符串），布尔 / 对象 / 小数 / 非正数视为无效并返回 0
+  function validProcessId(pid) {
+    const n = (typeof pid === 'number' || (typeof pid === 'string' && /^\d+$/.test(pid))) ? Number(pid) : 0
+    return Number.isInteger(n) && n > 0 ? n : 0
+  }
+
+  ipcMain.handle('app:processWindows', async (_e, pid) => {
+    // 壳自身的窗口都是隐形辅助窗：沿用 listWindows 的剔除规则（空标题 / 黑名单 / 自身）
+    const targetPid = validProcessId(pid)
+    if (!targetPid || targetPid === process.pid) return []
+    const outFile = path.join(DATA_DIR, 'procwins.json')
+    try { fs.rmSync(outFile, { force: true }) } catch {}
+    await runShellCtl(['-Action', 'procwins', '-ProcId', String(targetPid), '-Out', outFile])
+    try {
+      const raw = fs.readFileSync(outFile, 'utf8').replace(/^\uFEFF/, '').trim()
+      const arr = JSON.parse(raw)
+      const list = Array.isArray(arr) ? arr : [arr]
+      return list
+        .filter((w) => w && w.pid === targetPid && w.title && !WINDOW_BLACKLIST.test(w.title))
+        .slice(0, 16)
+        .map((w) => ({ h: String(w.h), title: w.title, min: !!w.min }))
+    } catch {
+      return []
+    }
+  })
+
+  ipcMain.handle('app:closeProcess', async (_e, pid, force) => {
+    try {
+      const targetPid = validProcessId(pid)
+      if (!targetPid) return { ok: false, error: '进程 ID 无效' }
+      // 壳自身与资源管理器一律拒绝结束，防止把壳 / 桌面杀掉
+      if (targetPid === process.pid) return { ok: false, error: '不能结束桌面壳自身' }
+      if (processNameOf(targetPid) === 'explorer.exe') return { ok: false, error: '不能结束资源管理器进程' }
+      // 先礼貌关闭（WM_CLOSE），没关掉且 force 才强杀；PS 只输出 ASCII 错误码，中文在这里映射
+      const args = ['-Action', 'closepid', '-ProcId', String(targetPid)]
+      if (force) args.push('-Force')
+      const out = await runShellCtl(args)
+      if (out && out.status === 'error') return { ok: false, error: '结束进程失败：' + String(out.error) }
+      let r = null
+      try { r = JSON.parse(String(out).replace(/^\uFEFF/, '').trim()) } catch {}
+      if (r && r.ok) return { ok: true }
+      const reason = (r && r.error) || ''
+      if (reason === 'still-running') return { ok: false, error: '程序没有响应，可强制结束' }
+      if (reason === 'refused') return { ok: false, error: '不能结束该进程' }
+      if (reason === 'kill-failed') return { ok: false, error: '强制结束失败（可能需要管理员权限）' }
+      return { ok: false, error: '结束进程失败' }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) }
+    }
+  })
+
   // ── 全局搜索浮层 ──────────────────────────────────────────────
   ipcMain.handle('palette:query', (_e, q) => {
     const text = String(q || '').trim()
@@ -2355,6 +2556,48 @@ app.whenReady().then(async () => {
       )
       setTimeout(() => app.quit(), 900)
       return { ok: true }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) }
+    }
+  })
+
+  // 带自定义超时的 PowerShell 桥：UAC 弹窗要等用户响应，runPs 的 8 秒不够
+  function runPsWait(script, timeout) {
+    return new Promise((resolve) => {
+      execFile('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+        { windowsHide: true, timeout }, (err, stdout) => resolve(err ? '' : String(stdout || '').trim()))
+    })
+  }
+
+  // 以管理员身份运行程序 / 快捷方式（应用右键菜单）；用户在 UAC 点「否」返回 ok:false 而不抛错
+  ipcMain.handle('app:runAsAdmin', async (_e, filePath) => {
+    try {
+      // 只接受存在的绝对路径；单引号转义后才拼进命令行，杜绝注入
+      if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || /[\r\n\0]/.test(filePath)) {
+        return { ok: false, error: '路径无效' }
+      }
+      if (!fs.existsSync(filePath)) return { ok: false, error: '文件不存在' }
+      // 与 shell:launch 相同：放弃置顶并失焦，否则新程序会被全屏桌面层压在下面
+      const yieldForeground = () => {
+        if (!win || win.isDestroyed()) return
+        try { win.setAlwaysOnTop(false) } catch {}
+        try { win.blur() } catch {}
+      }
+      yieldForeground()
+      // 提权方式同 app:relaunchAdmin（Start-Process -Verb RunAs）；PS 只输出 ASCII 标记，中文在这里映射
+      const out = await runPsWait(
+        "try { Start-Process -FilePath '" + filePath.replace(/'/g, "''") + "' -Verb RunAs -ErrorAction Stop; Write-Output 'ok' } " +
+        "catch { $cancel = $false; $e = $_.Exception; " +
+        "while ($e) { if (($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) -or ($e.Message -match 'cancel|取消')) { $cancel = $true }; $e = $e.InnerException }; " +
+        "if ($_.ErrorDetails -and ($_.ErrorDetails.Message -match 'cancel|取消')) { $cancel = $true }; " +
+        "if ($cancel) { Write-Output 'cancel' } else { Write-Output 'fail' } }", 180000)
+      if (out === 'ok') {
+        // 启动后主动让出前台，否则新程序可能被全屏窗口盖住
+        setTimeout(yieldForeground, 120)
+        return { ok: true }
+      }
+      if (out === 'cancel') return { ok: false, error: '已取消管理员授权' }
+      return { ok: false, error: out ? '以管理员身份启动失败' : '以管理员身份启动无响应或超时' }
     } catch (e) {
       return { ok: false, error: String(e && e.message) }
     }

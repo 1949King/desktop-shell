@@ -1387,3 +1387,17 @@ body.taskbar-on.panel-open .sheet-bottom.open { bottom: 0; }
   to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
 }
 .fluid-cloud { animation: cloudIn .5s var(--ease) both; }
+
+/* ── 右键菜单补充（按位置区分后新增的条目状态）─────────── */
+/* 菜单过长 / 过宽时不出屏：超出部分菜单内部滚动，定位由 app.js 夹进视口 */
+.cmenu { max-height: calc(100vh - 16px); max-width: min(420px, calc(100vw - 16px)); overflow: hidden auto; }
+/* 「强制结束」：红色警示；armed = 已点一次、等待二次确认 */
+.cmenu-item.danger { color: #ff9b9b; }
+.cmenu-item.danger:hover { background: rgba(255, 90, 90, .18); color: #ffb3b3; }
+.cmenu-item.armed { background: rgba(255, 90, 90, .16); color: #ffb3b3; font-weight: 600; }
+
+/* ── Dock：固定区与「最近使用」区之间的细分隔线 ─────────── */
+.dock-sep {
+  width: 1px; height: 34px; align-self: center; margin: 0 2px;
+  border-radius: 1px; background: rgba(255, 255, 255, 0.22);
+}

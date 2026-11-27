@@ -45,6 +45,17 @@ function toast(text) {
   toast._timer = setTimeout(() => t.classList.add('hidden'), 1600)
 }
 
+/* 桥接调用兜底：window.desktop 上没有这个方法（preload 未同步）或调用抛错，
+   都归一成 { ok:false, error }，调用方只看 ok，不产生未捕获的 Promise 拒绝 */
+async function desktopCall(name, ...args) {
+  try {
+    const fn = window.desktop && window.desktop[name]
+    return fn ? await fn(...args) : { ok: false, error: '暂不可用' }
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) }
+  }
+}
+
 async function launch(app) {
   if (!app) return
   if (app.uwp) {
@@ -126,6 +137,7 @@ function renderDock() {
     tip.textContent = app.name
     item.appendChild(tip)
     item.addEventListener('click', () => launch(app))
+    dockMeta.set(item, { app, recent: false }) // 右键菜单用：固定区（不显示「从 Dock 移除」）
     host.appendChild(item)
   }
   // 右端 ^ 入口：托盘向上展开（非沉浸模式也能用，与沉浸栏 ^ 同一浮层）
@@ -137,6 +149,90 @@ function renderDock() {
   trayItem.appendChild(trayTip)
   trayItem.addEventListener('click', () => openTrayPop(trayItem))
   host.appendChild(trayItem)
+  // 「最近使用」区异步追加（固定部分已同步画完），插在托盘入口左侧
+  appendDockRecent(++dockRenderSeq, host, trayItem, picked).catch(() => {})
+}
+
+/* ── Dock「最近使用」区 ────────────────────────────────
+   固定部分（renderDock）同步画完；最近记录异步取到后追加在托盘入口左侧，
+   与固定区之间用一条细分隔线区分，Dock 应用图标补到 DOCK_MAX 个为止（不含托盘入口） */
+const DOCK_MAX = 11
+const dockMeta = new WeakMap() // dock-item 节点 → { app, recent }，右键菜单据此取应用
+let dockRenderSeq = 0 // 每次重画 +1；旧的异步追加发现序号变了就放弃，防重复追加 / 乱序
+
+// 去重键：有 path 按 path（Windows 路径不分大小写），UWP 没有 path 按 name
+function dockKeyOf(app) {
+  return app.path ? 'p:' + String(app.path).toLowerCase() : 'n:' + String(app.name || '').trim().toLowerCase()
+}
+
+function mkDockItem(app) {
+  const item = el('div', 'dock-item')
+  item.appendChild(iconNode(app))
+  const tip = el('div', 'tip')
+  tip.textContent = app.name
+  item.appendChild(tip)
+  item.addEventListener('click', () => launch(app))
+  return item
+}
+
+// 「最近使用」区已移除项的 key 列表（存的是 path，没有 path 的 UWP 存 name）：
+// 内存里的设置已经有了直接用，还没载入就现读一次
+async function loadDockRecentHidden() {
+  let list = state.settings && state.settings.dockRecentHidden
+  if (!Array.isArray(list)) {
+    const s = await desktopCall('settingsGet')
+    list = s && Array.isArray(s.dockRecentHidden) ? s.dockRecentHidden : []
+  }
+  return list.filter((k) => typeof k === 'string')
+}
+
+async function appendDockRecent(seq, host, anchor, picked) {
+  const recent = await desktopCall('getRecentApps')
+  const hidden = await loadDockRecentHidden()
+  // await 期间 Dock 可能被重画：只认最新一次渲染、且锚点还在 Dock 里，才追加
+  if (seq !== dockRenderSeq || !anchor.isConnected) return
+  const room = DOCK_MAX - picked.length
+  if (room <= 0) return
+  const used = new Set(picked.map(dockKeyOf))
+  const byKey = new Map()
+  for (const a of state.apps) {
+    const k = dockKeyOf(a)
+    if (!byKey.has(k)) byKey.set(k, a)
+  }
+  const extras = []
+  for (const r of Array.isArray(recent) ? recent : []) {
+    if (extras.length >= room) break
+    if (!r || !r.name) continue
+    const key = dockKeyOf(r)
+    if (used.has(key) || hidden.includes(key)) continue
+    used.add(key)
+    // 能对上已扫描的应用就用完整应用对象（带 uwp / 图标），对不上就用记录本身
+    // 最近记录里也有打开过的文档 / 文件夹（launch 同样记一笔）：那些不是应用，不进 Dock
+    const isAppFile = /\.(exe|lnk|appref-ms|url)$/i.test(String(r.path || ''))
+    if (!byKey.has(key) && !isAppFile) continue
+    extras.push(byKey.get(key) || r)
+  }
+  if (!extras.length) return
+  host.insertBefore(el('div', 'dock-sep'), anchor)
+  for (const app of extras) {
+    const item = mkDockItem(app)
+    item.classList.add('dock-recent')
+    dockMeta.set(item, { app, recent: true })
+    host.insertBefore(item, anchor)
+  }
+}
+
+// 「从 Dock 移除」（仅最近使用区）：key 记进设置 dockRecentHidden，重画后最近区跳过它
+async function hideDockRecent(app) {
+  const key = dockKeyOf(app)
+  const list = await loadDockRecentHidden()
+  if (!list.includes(key)) list.push(key)
+  if (list.length > 200) list.splice(0, list.length - 200) // 上限封顶，防 settings.json 无限增长
+  state.settings.dockRecentHidden = list
+  const r = await desktopCall('settingsSet', { dockRecentHidden: list })
+  renderDock()
+  if (r && r.ok) toast('已从 Dock 移除「' + app.name + '」')
+  else toast('移除失败：' + ((r && r.error) || '未知错误'))
 }
 
 /* ── 桌面：文件夹图标 + 文件分类大卡片 ───────────────── */
@@ -1232,6 +1328,7 @@ if (window.desktop.onTaskbarState) {
 
 /* ── 托盘向上展开（原生 ^ 显示隐藏图标 + 后台应用）───────────── */
 const trayPop = { open: false, timer: 0 }
+const trayMeta = new WeakMap() // 托盘浮层里的图标 / 行节点 → { tray: t } | { win: w }，右键菜单据此取数据
 
 function closeTrayPop() {
   if (!trayPop.open) return
@@ -1299,6 +1396,7 @@ async function refreshTrayPop() {
       try { await window.desktop.trayClick(t) } catch {}
       closeTrayPop()
     })
+    trayMeta.set(b, { tray: t }) // 右键菜单用
     grid.appendChild(b)
   }
   pop.appendChild(grid)
@@ -1325,6 +1423,7 @@ async function refreshTrayPop() {
       try { await window.desktop.windowsActivate(w.h) } catch {}
       closeTrayPop()
     })
+    trayMeta.set(row, { win: w }) // 右键菜单用
     list.appendChild(row)
   }
   pop.appendChild(list)
@@ -1338,7 +1437,7 @@ if (tbTrayBtn) tbTrayBtn.addEventListener('click', () => openTrayPop(tbTrayBtn))
 document.addEventListener('pointerdown', (e) => {
   if (!trayPop.open) return
   const t = e.target
-  if (t && t.closest && (t.closest('#traypop') || t.closest('#tb-tray') || t.closest('#dock-tray'))) return
+  if (t && t.closest && (t.closest('#traypop') || t.closest('#tb-tray') || t.closest('#dock-tray') || t.closest('#cmenu'))) return // 点右键菜单不算点到浮层外面
   closeTrayPop()
 }, true)
 document.addEventListener('keydown', (e) => {
@@ -2855,6 +2954,67 @@ function inScrollable(t) {
 // 右缘水平意图累积器（400ms 内同向 ≥2 事件才算意图，单事件不触发）
 const edgeTp = { n: 0, last: 0, dir: 0 }
 
+// ── 面板打开后的双指「反向滑动」收起 ──────────────────────
+// 收起方向与打开方向相反：抽屉上滑开 → 下滑收；控制中心下滑开 → 上滑收；右侧列表左滑开 → 右滑收。
+// 值 = [滚轮轴, 收起那一下的 delta 符号]（自然滚动：手指上滑 → deltaY 为正，故下滑 = deltaY 负）
+const PANEL_CLOSE_DIR = { drawer: ['y', -1], shade: ['y', 1], niagara: ['x', 1] }
+const tpClose = { blocked: false } // 本轮手势是否被内容滚动挡住（手势开始那一刻记下）
+
+// 指针下的内容还能不能朝「收起方向」滚：沿祖先链找 SCROLL_EXEMPT 里的滚轮可滚动容器（可能嵌套），
+// 任一容器在该轴上没到头 → true（这一轮手势只滚内容，不收起面板）
+function scrollBlocksPanelClose(target, name) {
+  const dir = PANEL_CLOSE_DIR[name]
+  if (!dir) return false
+  const [axis, sign] = dir
+  for (let node = target instanceof Element ? target : null; node; node = node.parentElement) {
+    if (!node.matches(SCROLL_EXEMPT)) continue
+    const cs = getComputedStyle(node)
+    const overflow = axis === 'x' ? cs.overflowX : cs.overflowY
+    if (overflow !== 'auto' && overflow !== 'scroll') continue // hidden / visible：滚轮滚不动，不算挡住
+    const pos = axis === 'x' ? node.scrollLeft : node.scrollTop
+    const room = axis === 'x' ? node.scrollWidth - node.clientWidth : node.scrollHeight - node.clientHeight
+    if (sign > 0 ? pos < room - 1 : pos > 1) return true
+  }
+  return false
+}
+
+// 面板已打开时的滚轮：沿用 tp 累积器的阈值 / 事件数 / 窗口 / 冷却，反向滑动达到阈值就 panel.close()
+function onPanelWheelClose(e) {
+  if (e.ctrlKey) return // 捏合缩放交给页面
+  if (Math.abs(e.deltaY) >= 80 || Math.abs(e.deltaX) >= 80) { tp.fired = true; tp.src = 'mouse'; return } // 鼠标滚轮
+  const now = performance.now()
+  if (now - tp.last > 320) {
+    // 新一轮手势开始：这一刻记下指针下的内容能不能朝收起方向滚（能滚 = 被挡住，本轮只滚内容）
+    tp.x = 0; tp.y = 0; tp.n = 0; tp.start = now; tp.fired = false
+    tpClose.blocked = scrollBlocksPanelClose(e.target, panel.current)
+  }
+  tp.last = now
+  tp.src = 'touchpad' // 小步长连续 = 触控板双指
+  tp.x += e.deltaX
+  tp.y += e.deltaY
+  tp.n += 1
+  if (tp.fired) { e.preventDefault(); return } // 刚把面板打开的那一轮还在惯性滑行：吞掉，免得把刚打开的面板内容带着滚
+  if (now < tp.cool) return // 触发后 600ms 冷却，防连发误触
+  if (tp.n < 4 || now - tp.start > 500) return
+  if (tpClose.blocked) return // 内容还能滚：等滚到头之后开始的新一轮手势才收起
+
+  const ax = Math.abs(tp.x)
+  const ay = Math.abs(tp.y)
+  const TH = 140
+  const vertical = ay >= TH && ay > ax * 1.5
+  const horizontal = ax >= TH && ax > ay * 1.5
+  const cur = panel.current
+  let close = false
+  if (cur === 'drawer' && vertical && tp.y < 0) close = true         // 双指下滑：收起抽屉
+  else if (cur === 'shade' && vertical && tp.y > 0) close = true     // 双指上滑：收起控制中心
+  else if (cur === 'niagara' && horizontal && tp.x > 0) close = true // 双指右滑：收起右侧列表
+  if (!close) return
+  tp.fired = true
+  tp.cool = now + 600
+  e.preventDefault()
+  panel.close()
+}
+
 function gestureZone(x, y) {
   const W = window.innerWidth
   const H = window.innerHeight
@@ -3343,6 +3503,15 @@ function showDesktopMenu(x, y) {
   })
   addSep()
   addItem('刷新桌面图标', false, () => renderDesktopIcons())
+  // 新建文件夹：名称与资源管理器一致（「新建文件夹」「新建文件夹 (2)」…自动避让），成功后刷新桌面图标
+  addItem('新建文件夹', false, async () => {
+    const r = await desktopCall('newFolder')
+    if (r && r.ok) { renderDesktopIcons(); toast('已新建文件夹') }
+    else toast('新建文件夹失败：' + ((r && r.error) || '未知错误'))
+  })
+  addSep()
+  addItem('显示设置', false, openSettingsAction('ms-settings:display'))
+  addItem('个性化', false, openSettingsAction('ms-settings:personalization'))
   addSep()
   // 退出走 shell:quit → app.quit，before-quit 会还回系统任务栏与原生图标
   addItem('退出桌面外壳', false, () => window.desktop.quit())
@@ -3353,6 +3522,176 @@ function showDesktopMenu(x, y) {
   const top = Math.min(y, window.innerHeight - rect.height - 12)
   menu.style.left = Math.max(8, left) + 'px'
   menu.style.top = Math.max(8, top) + 'px'
+}
+
+/* ── 通用右键菜单底座（Dock / 托盘的应用菜单用）──────────
+   与 showDesktopMenu 共用 #cmenu：同一时刻只显示一个，每次先清空再建。
+   文案一律走 textContent：应用名 / 窗口标题来自别的进程，不能当 HTML 解析 */
+function mkMenuItem(label, run, opts) {
+  const o = opts || {}
+  const item = el('div', 'cmenu-item' + (o.danger ? ' danger' : ''))
+  item.textContent = label
+  item.addEventListener('click', async (e) => {
+    e.stopPropagation()
+    if (!o.keepOpen) hideContextMenu() // keepOpen：由条目自己决定何时收起（两步确认用）
+    try { await run(item) } catch (err) { toast('操作失败：' + String((err && err.message) || err)) }
+  })
+  return item
+}
+
+// 菜单文案截断：条目是单行不换行的，窗口标题 / 应用名可能很长
+function clipText(text, max) {
+  const s = String(text == null ? '' : text)
+  return s.length > max ? s.slice(0, max) + '…' : s
+}
+
+// 菜单定位：夹进视口（下 / 右留 12px，上 / 左至少 8px）；过高的菜单由 .cmenu 的 max-height 内部滚动兜底
+function placeMenuAt(menu, x, y) {
+  const rect = menu.getBoundingClientRect()
+  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 12)) + 'px'
+  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 12)) + 'px'
+}
+
+// 建一个菜单：build(addItem, addSep, addLabel) 只管填条目，定位 / 点击后收起在这里统一处理
+function showMenuAt(x, y, build) {
+  const menu = $('#cmenu')
+  if (!menu) return
+  menu.innerHTML = ''
+  build(
+    (label, run, opts) => menu.appendChild(mkMenuItem(label, run, opts)),
+    () => menu.appendChild(el('div', 'cmenu-sep')),
+    (text) => {
+      const node = el('div', 'cmenu-label')
+      node.textContent = text
+      menu.appendChild(node)
+    },
+  )
+  menu.classList.remove('hidden')
+  placeMenuAt(menu, x, y)
+}
+
+// 结束进程（force：先礼貌关闭，没关掉再强杀）；结果 toast 反馈，完成后回调（刷新托盘浮层）
+async function endProcess(pid, force, label, after) {
+  if (!(pid > 0)) { toast('无法结束：拿不到进程 ID'); return }
+  const r = await desktopCall('closeProcess', pid, force)
+  if (r && r.ok) toast((force ? '已强制结束：' : '已关闭：') + label)
+  else toast((force ? '强制结束失败：' : '关闭失败：') + ((r && r.error) || '未知错误'))
+  if (after) after()
+}
+
+// 「强制结束」两步确认：第一次点原地变成「再点一次确认强制结束」，2 秒后还原；第二次点才执行。
+// 不用 window.confirm（桌面层窗口里会弹成独立对话框）
+function addForceKillItem(addItem, pid, label, after) {
+  let armed = false
+  let timer = 0
+  return addItem('强制结束', async (item) => {
+    if (!armed) {
+      armed = true
+      item.textContent = '再点一次确认强制结束'
+      item.classList.add('armed')
+      timer = setTimeout(() => {
+        armed = false
+        item.textContent = '强制结束'
+        item.classList.remove('armed')
+      }, 2000)
+      return
+    }
+    clearTimeout(timer)
+    hideContextMenu()
+    await endProcess(pid, true, label, after)
+  }, { keepOpen: true, danger: true })
+}
+
+// 置前某个窗口：成功后收起托盘浮层（与左键点击一致）
+async function activateFromTray(h) {
+  const r = await desktopCall('windowsActivate', h)
+  if (r && r.ok) closeTrayPop()
+  else toast('切换窗口失败：' + ((r && r.error) || '未知错误'))
+}
+
+// 托盘浮层里的「打开文件位置」：先收起浮层（壳沉回应用之下），资源管理器窗口才不会被壳盖住
+async function showInFolderFromTray(path) {
+  closeTrayPop()
+  const r = await desktopCall('fsShowInFolder', path)
+  if (!r || !r.ok) toast('打不开文件位置：' + ((r && r.error) || '未知错误'))
+}
+
+/* Dock 图标右键：打开 / 以管理员身份运行 / 打开文件位置 / 从 Dock 移除（仅「最近使用」区） */
+function showDockMenu(x, y, itemEl) {
+  const meta = dockMeta.get(itemEl)
+  const app = meta && meta.app
+  if (!app) return // 托盘入口 / Dock 空白：没有应用可操作，不弹菜单
+  showMenuAt(x, y, (addItem) => {
+    addItem('打开', () => launch(app))
+    // UWP / 没有 path 的项没有可提权、可定位的文件：这两项不显示
+    if (app.path && !app.uwp) {
+      addItem('以管理员身份运行', async () => {
+        const r = await desktopCall('runAsAdmin', app.path)
+        if (r && r.ok) toast('已以管理员身份启动：' + app.name)
+        else toast('以管理员身份运行失败：' + ((r && r.error) || '未知错误'))
+      })
+      addItem('打开文件位置', async () => {
+        const r = await desktopCall('fsShowInFolder', app.path)
+        if (!r || !r.ok) toast('打不开文件位置：' + ((r && r.error) || '未知错误'))
+      })
+    }
+    if (meta.recent) addItem('从 Dock 移除', () => hideDockRecent(app))
+  })
+}
+
+let trayMenuSeq = 0 // 托盘浮层每次右键 +1：等窗口列表期间又右键了别处，旧请求作废
+
+/* 托盘浮层右键：通知区图标 → 打开 / 切到窗口 / 文件位置 / 关闭 / 强制结束 */
+function showTrayIconMenu(x, y, t) {
+  const name = t.name || '未知应用'
+  showMenuAt(x, y, (addItem, addSep, addLabel) => {
+    addLabel('通知区图标 · ' + clipText(name, 26))
+    addItem('打开 / 切到窗口', async () => {
+      const r = await desktopCall('trayClick', t)
+      if (r && r.ok) closeTrayPop() // 与左键一致：唤起后收起浮层
+      else toast('打开失败：' + ((r && r.error) || '未知错误'))
+    })
+    if (t.exe) addItem('打开文件位置', () => showInFolderFromTray(t.exe))
+    addSep()
+    addItem('关闭', () => endProcess(t.pid, false, name, refreshTrayPop))
+    addForceKillItem(addItem, t.pid, name, refreshTrayPop)
+  })
+}
+
+/* 托盘浮层右键：后台应用行 → 切到窗口 / 该应用的窗口 / 文件位置 / 关闭 / 强制结束。
+   窗口列表要等主进程查完再建菜单（shellctl 约几百毫秒）：拿不到就不显示「该应用的窗口」 */
+async function showTrayRowMenu(seq, x, y, w) {
+  const name = w.title || '后台应用'
+  const wins = await desktopCall('processWindows', w.pid)
+  if (seq !== trayMenuSeq || !trayPop.open) return // 等待期间浮层已收起 / 又右键了别处
+  const list = Array.isArray(wins) ? wins.filter((it) => it && it.h) : []
+  showMenuAt(x, y, (addItem, addSep, addLabel) => {
+    addLabel('后台应用 · ' + clipText(name, 26))
+    addItem('切到窗口', () => activateFromTray(w.h))
+    if (w.exe) addItem('打开文件位置', () => showInFolderFromTray(w.exe))
+    addSep()
+    addItem('关闭', () => endProcess(w.pid, false, name, refreshTrayPop))
+    addForceKillItem(addItem, w.pid, name, refreshTrayPop)
+    if (list.length) {
+      addSep()
+      addLabel('该应用的窗口')
+      for (const win of list) {
+        const item = addItem(clipText(win.title || '(无标题)', win.min ? 24 : 28) + (win.min ? '（已最小化）' : ''), () => activateFromTray(win.h))
+        item.title = win.title || '' // 悬停看完整标题
+      }
+    }
+  })
+}
+
+// 托盘浮层右键分发：通知区图标（.tp-icon）/ 后台应用行（.tp-row）各弹各的菜单
+function showTrayPopMenu(x, y, target) {
+  const seq = ++trayMenuSeq
+  const icon = target.closest('.tp-icon')
+  const row = icon ? null : target.closest('.tp-row')
+  const meta = icon ? trayMeta.get(icon) : (row ? trayMeta.get(row) : null)
+  if (!meta) return // 标题 / 分节文字 / 空白处：不弹
+  if (meta.tray) showTrayIconMenu(x, y, meta.tray)
+  else if (meta.win) showTrayRowMenu(seq, x, y, meta.win).catch(() => {})
 }
 
 /* ── 使用频率学习：常启动的应用在分类里排前面 ─────────── */
@@ -3614,7 +3953,7 @@ async function boot() {
   //   鼠标滚轮 = 大步长量化 delta → 排除出双指手势。
   // 仲裁顺序：滚动豁免 → 输入源分类 → 方向意图累积 → 阈值 + 600ms 冷却。
   document.addEventListener('wheel', (e) => {
-    if (panel.current) return
+    if (panel.current) { onPanelWheelClose(e); return } // 面板已打开：交给「反向滑动收起」，不再一刀切忽略
     if (e.ctrlKey) return // 捏合缩放交给页面
     if (inScrollable(e.target)) return // 滚动豁免：卡片上双指只滚动，不出手势
     if (Math.abs(e.deltaY) >= 80 || Math.abs(e.deltaX) >= 80) { tp.fired = true; tp.src = 'mouse'; return } // 鼠标滚轮
@@ -3649,6 +3988,13 @@ async function boot() {
   // 桌面右键菜单：换壁纸 / 透明模式 / 刷新图标
   document.addEventListener('contextmenu', (e) => {
     e.preventDefault()
+    // 按落点分流：Dock 图标 / 托盘浮层里的图标与后台应用行 → 各自的应用菜单，其余保持原逻辑
+    // （桌面图标自己的菜单在元素上已 stopPropagation，到不了这里，不受影响）
+    const target = e.target instanceof Element ? e.target : null
+    const dockHit = target ? target.closest('#dock') : null
+    // 注意从右键落点的 target 找图标：dockHit 是 #dock 容器自身，从它身上 closest 永远找不到 .dock-item
+    if (dockHit) { showDockMenu(e.clientX, e.clientY, target.closest('.dock-item')); return }
+    if (target && target.closest('#traypop')) { showTrayPopMenu(e.clientX, e.clientY, target); return }
     if (panel.current) return
     showDesktopMenu(e.clientX, e.clientY)
   })

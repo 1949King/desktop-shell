@@ -74,6 +74,11 @@ contextBridge.exposeInMainWorld('desktop', {
   openUri: (u) => ipcRenderer.invoke('shell:openUri', u),
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   settingsSet: (p) => ipcRenderer.invoke('settings:set', p),
+  // 应用右键菜单：新建文件夹 / 以管理员身份运行 / 进程顶层窗口 / 结束进程（先礼貌关闭，必要时强制）
+  newFolder: () => ipcRenderer.invoke('desktop:newFolder'),
+  runAsAdmin: (p) => ipcRenderer.invoke('app:runAsAdmin', p),
+  processWindows: (pid) => ipcRenderer.invoke('app:processWindows', pid),
+  closeProcess: (pid, force) => ipcRenderer.invoke('app:closeProcess', pid, !!force),
   hide: () => ipcRenderer.invoke('shell:hide'),
   quit: () => ipcRenderer.invoke('shell:quit'),
 })

@@ -4,7 +4,9 @@
   [long]$ShellPid = 0,
   [long]$Uid = 0,
   [long]$Msg = 0,
-  [string]$Out = ''
+  [string]$Out = '',
+  [int]$ProcId = 0,
+  [switch]$Force = $false
 )
 
 $ErrorActionPreference = 'Stop'
@@ -285,6 +287,43 @@ public class ShellCtl {
         }, IntPtr.Zero);
         return res;
     }
+
+    // Top-level windows of ONE process: visible or minimized with a non-empty title.
+    // Hidden helper windows (invisible and not iconic, or untitled) are skipped.
+    public static List<Dictionary<string, object>> ProcWindows(uint pid) {
+        var res = new List<Dictionary<string, object>>();
+        EnumWindows(delegate (IntPtr h, IntPtr l) {
+            uint wpid;
+            GetWindowThreadProcessId(h, out wpid);
+            if (wpid != pid) return true;
+            bool vis = IsWindowVisible(h);
+            bool min = IsIconic(h);
+            if (!vis && !min) return true;
+            int len = GetWindowTextLength(h);
+            if (len == 0) return true;
+            var tb = new StringBuilder(len + 2);
+            GetWindowText(h, tb, tb.Capacity);
+            string title = tb.ToString().Trim();
+            if (title.Length == 0) return true;
+            var d = new Dictionary<string, object>();
+            d["h"] = h.ToInt64();
+            d["title"] = title;
+            d["pid"] = (int)wpid;
+            d["min"] = min;
+            res.Add(d);
+            return true;
+        }, IntPtr.Zero);
+        return res;
+    }
+
+    // Graceful close: post WM_CLOSE to every top-level window of the process. Returns count posted.
+    public static int PostClose(uint pid) {
+        int n = 0;
+        foreach (var d in ProcWindows(pid)) {
+            if (PostMessage(new IntPtr((long)d["h"]), 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero)) n++;
+        }
+        return n;
+    }
 }
 '@
 
@@ -338,6 +377,43 @@ switch ($Action) {
       [System.IO.File]::WriteAllText($Out, $json, $utf8)
     }
     Write-Output $json
+  }
+  # Top-level windows of one process (visible + minimized) as JSON; hidden helper windows are skipped.
+  'procwins' {
+    $json = '[]'
+    if ($ProcId -gt 0) {
+      $list = @([ShellCtl]::ProcWindows($ProcId) | ForEach-Object {
+        [pscustomobject]@{ h = $_.h; title = $_.title; pid = $_.pid; min = $_.min }
+      })
+      $json = ConvertTo-Json -InputObject $list -Compress -Depth 4
+    }
+    if ($Out) {
+      $utf8 = New-Object System.Text.UTF8Encoding($false)
+      [System.IO.File]::WriteAllText($Out, $json, $utf8)
+    }
+    Write-Output $json
+  }
+  # Graceful close of one process: WM_CLOSE to its windows, wait up to ~1.8s, force-kill only with -Force.
+  # Output is ASCII JSON on purpose; the caller maps the error codes to localized text.
+  'closepid' {
+    if ($ProcId -le 0) { Write-Output '{"ok":false,"error":"bad-pid"}'; break }
+    $target = Get-Process -Id $ProcId -ErrorAction SilentlyContinue
+    # never touch the shell that hosts the desktop
+    if ($target -and $target.ProcessName -ieq 'explorer') { Write-Output '{"ok":false,"error":"refused"}'; break }
+    [void][ShellCtl]::PostClose($ProcId)
+    $deadline = [DateTime]::UtcNow.AddMilliseconds(1800)
+    while ([DateTime]::UtcNow -lt $deadline -and (Get-Process -Id $ProcId -ErrorAction SilentlyContinue)) {
+      Start-Sleep -Milliseconds 150
+    }
+    if (-not (Get-Process -Id $ProcId -ErrorAction SilentlyContinue)) { Write-Output '{"ok":true}'; break }
+    if (-not $Force) { Write-Output '{"ok":false,"error":"still-running"}'; break }
+    try {
+      Stop-Process -Id $ProcId -Force -ErrorAction Stop
+      Write-Output '{"ok":true}'
+    } catch {
+      # already gone between the checks: count as closed
+      if (-not (Get-Process -Id $ProcId -ErrorAction SilentlyContinue)) { Write-Output '{"ok":true}' } else { Write-Output '{"ok":false,"error":"kill-failed"}' }
+    }
   }
   default {
     $list = [ShellCtl]::List() | ForEach-Object {
