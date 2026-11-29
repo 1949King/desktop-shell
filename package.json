@@ -17,6 +17,7 @@
     "electron-builder": "^26.18.0"
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "lunar-javascript": "^1.7.7"
   },
   "build": {
@@ -57,8 +58,12 @@
           ]
         }
       ],
-      "icon": "build/icon.ico",
-      "signAndEditExecutable": false
+      "icon": "build/icon.ico"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "1949King",
+      "repo": "desktop-shell"
     },
     "nsis": {
       "oneClick": false,

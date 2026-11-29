@@ -588,6 +588,8 @@ function updateFullscreenSleep(cls, hwnd, info) {
   shellSleeping = covered
   bootLog('fullscreen sleep: ' + (covered ? 'on' : 'off') + ' (fg=' + cls + ')')
   try { if (win && !win.isDestroyed()) win.webContents.send('shell:sleep', covered) } catch {}
+  // 自动更新：全屏休眠期间攒下的新版本提示，醒来后补发
+  if (!covered) flushPendingUpdateNotice()
 }
 
 /** 壳窗口句柄：订阅前台事件时带给助手，用来判断前台窗口和壳是否在同一块显示器 */
@@ -2255,7 +2257,15 @@ function createTray() {
   // 优先项目应用图标（见 loadTrayIcon），找不到图标文件时回退内联圆点
   tray = new Tray(loadTrayIcon() || nativeImage.createFromBuffer(Buffer.from(png, 'base64')))
   tray.setToolTip('Windows 桌面外壳')
-  tray.setContextMenu(Menu.buildFromTemplate([
+  tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenu()))
+  tray.on('click', toggleDesktop)
+  // 图标注册后 explorer 才建托盘偏好子键：异步把它固定到通知区可见区，失败只写日志不影响启动
+  try { promoteTrayIcon(1) } catch (e) { bootLog('tray: promote failed: ' + (e && e.message)) }
+}
+
+/** 托盘菜单模板：抽成函数是为了更新状态变化时能整份重建（见 refreshTrayMenu） */
+function buildTrayMenu() {
+  return [
     { label: '显示/隐藏桌面', accelerator: 'Ctrl+Alt+D', click: toggleDesktop },
     { label: '回到桌面（最小化所有窗口）', click: () => showDesktop() },
     { type: 'separator' },
@@ -2270,11 +2280,218 @@ function createTray() {
       checked: !!loadSettings().desktopEmbed,
       click: (item) => { setDesktopEmbed(item.checked).catch(() => {}) },
     },
+    // 自动更新：文案随更新状态走（见 updateTrayItem）
+    updateTrayItem(),
     { label: '退出', click: () => gracefulQuit() },
-  ]))
-  tray.on('click', toggleDesktop)
-  // 图标注册后 explorer 才建托盘偏好子键：异步把它固定到通知区可见区，失败只写日志不影响启动
-  try { promoteTrayIcon(1) } catch (e) { bootLog('tray: promote failed: ' + (e && e.message)) }
+  ]
+}
+
+/** 按当前状态重建托盘菜单（更新状态 / 下载进度变化时调用） */
+function refreshTrayMenu() {
+  if (!tray || tray.isDestroyed()) return
+  tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenu()))
+}
+
+// ── 自动更新（electron-updater · 更新源为 GitHub Releases）──────────────────
+// 仅打包版生效；检查 / 下载失败只写日志，不弹窗、不抢前台。
+// 安装必须排在「还原原生桌面 + 助手退出」之后（见 gracefulQuit）：
+// 安装器在更新模式下约 1s 后就强杀同名进程，而助手 DesktopSvc.exe 在安装目录内，进程不退出时文件无法覆盖。
+const UPDATE_FIRST_CHECK_DELAY_MS = 30 * 1000
+const UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
+const UPDATE_HELPER_EXIT_WAIT_MS = 4000
+let appUpdater = null              // electron-updater 实例；开发态 / 加载失败为 null
+let updateState = 'idle'           // idle / checking / downloading / downloaded / latest / error
+let updateVersion = ''             // 发现 / 已下载的新版本号
+let updatePercent = 0              // 下载进度（整数百分比）
+let updateInstallRequested = false // 用户在托盘点了「重启并安装更新」：装完自动重启
+let updateNoticePending = false    // 全屏休眠中下载完成：醒来再提示
+let updateNoticeShown = false      // 本次运行已提示过「有新版本」，用户不理会时不重复打扰
+let updateInstallCancelled = false // 系统会话结束（注销 / 关机）时不安装
+let updateCheckDelayTimer = 0
+let updateCheckIntervalTimer = 0
+
+/** electron-updater 的日志参数转成一行文本（只取文本，序列化失败不抛） */
+function formatUpdaterLog(args) {
+  return Array.prototype.slice.call(args).map((a) => {
+    if (a instanceof Error) return a.message
+    if (typeof a === 'string') return a
+    try { return JSON.stringify(a) } catch { return String(a) }
+  }).join(' ')
+}
+
+/** 加载 electron-updater：仅打包版生效；缺模块 / 初始化失败只记日志，返回 null 表示自动更新不可用 */
+function loadAppUpdater() {
+  if (appUpdater) return appUpdater
+  if (!app.isPackaged) return null
+  try {
+    const autoUpdater = require('electron-updater').autoUpdater
+    autoUpdater.logger = {
+      info: (...args) => bootLog('updater: ' + formatUpdaterLog(args)),
+      warn: (...args) => bootLog('updater warn: ' + formatUpdaterLog(args)),
+      error: (...args) => bootLog('updater error: ' + formatUpdaterLog(args)),
+    }
+    // 本项目只发完整安装包，不开 web 安装器
+    autoUpdater.disableWebInstaller = true
+    // 安装统一走 gracefulQuit（先还原桌面、等助手退出），不让 electron-updater 在 quit 事件里自行安装
+    autoUpdater.autoInstallOnAppQuit = false
+    appUpdater = autoUpdater
+    bootLog('updater: loaded')
+  } catch (e) {
+    bootLog('updater: load failed: ' + ((e && e.message) || e))
+  }
+  return appUpdater
+}
+
+/** 更新状态变化：落日志并刷新托盘文案 */
+function setUpdateState(state) {
+  updateState = state
+  bootLog('updater: state -> ' + state + (updateVersion ? ' (v' + updateVersion + ')' : ''))
+  try { refreshTrayMenu() } catch (e) { bootLog('updater: tray refresh failed: ' + ((e && e.message) || e)) }
+}
+
+/** 绑定更新器事件：状态只在这里流转 */
+function setupAppUpdater(updater) {
+  updater.on('update-available', (info) => {
+    updateVersion = (info && info.version) || ''
+    setUpdateState('downloading')
+  })
+  updater.on('update-not-available', () => setUpdateState('latest'))
+  updater.on('download-progress', (p) => {
+    // 进度事件很密：整数百分比变了才重建托盘菜单
+    const percent = Math.floor((p && p.percent) || 0)
+    if (percent === updatePercent) return
+    updatePercent = percent
+    try { refreshTrayMenu() } catch {}
+  })
+  updater.on('update-downloaded', (info) => {
+    updateVersion = (info && info.version) || ''
+    setUpdateState('downloaded')
+    noticeUpdateReady()
+  })
+  // 已下载的新版本不能被之后一次失败的检查盖掉（例如网络抖动）
+  updater.on('error', (e) => {
+    bootLog('updater error: ' + ((e && (e.stack || e.message)) || e))
+    if (updateState !== 'downloaded') setUpdateState('error')
+  })
+}
+
+/** 启动自动更新：启动 30s 后首查，之后每 4h 一次；定时器不阻止进程退出 */
+function initAutoUpdate() {
+  const updater = loadAppUpdater()
+  if (!updater) return
+  try {
+    setupAppUpdater(updater)
+    updateCheckDelayTimer = setTimeout(() => runUpdateCheck(false), UPDATE_FIRST_CHECK_DELAY_MS)
+    updateCheckIntervalTimer = setInterval(() => runUpdateCheck(false), UPDATE_CHECK_INTERVAL_MS)
+    try { updateCheckDelayTimer.unref(); updateCheckIntervalTimer.unref() } catch {}
+    bootLog('updater: init ok, current v' + app.getVersion())
+  } catch (e) {
+    bootLog('updater: init failed: ' + ((e && e.message) || e))
+  }
+}
+
+/** 执行一次检查：manual=true 来自托盘点击（没有新版本时给气泡反馈，自动检查保持静默） */
+function runUpdateCheck(manual) {
+  const updater = loadAppUpdater()
+  if (!updater || quitting) return
+  // 检查 / 下载进行中不重复发起
+  if (updateState === 'checking' || updateState === 'downloading') return
+  const prevState = updateState
+  setUpdateState('checking')
+  Promise.resolve()
+    .then(() => updater.checkForUpdates())
+    .then((result) => {
+      if (manual && result && !result.isUpdateAvailable) {
+        showTrayNotice('检查更新', '当前已是最新版本 v' + app.getVersion())
+      }
+    })
+    .catch((e) => {
+      bootLog('updater: check failed: ' + ((e && (e.message || e)) || e))
+      setUpdateState(prevState === 'downloaded' ? 'downloaded' : 'error')
+    })
+}
+
+/** 托盘气泡提示（不抢前台、不阻塞壳窗口） */
+function showTrayNotice(title, content) {
+  if (!tray || tray.isDestroyed()) return
+  try { tray.displayBalloon({ iconType: 'info', title, content }) } catch (e) { bootLog('updater: balloon failed: ' + ((e && e.message) || e)) }
+}
+
+/** 新版本下载完成：全屏休眠（游戏 / 视频）期间不打扰，醒来再提示；用户不理会时每次运行只提示一次 */
+function noticeUpdateReady() {
+  if (quitting) return
+  if (shellSleeping) {
+    updateNoticePending = true
+    bootLog('updater: notice deferred (fullscreen sleep)')
+    return
+  }
+  if (updateNoticeShown) return
+  updateNoticeShown = true
+  bootLog('updater: notice v' + updateVersion)
+  showTrayNotice('发现新版本 v' + updateVersion, '已下载完成。右键点击托盘图标，选「重启并安装更新」即可升级。')
+}
+
+/** 全屏休眠结束：把攒着的新版本提示补发 */
+function flushPendingUpdateNotice() {
+  if (!updateNoticePending || shellSleeping || quitting) return
+  updateNoticePending = false
+  noticeUpdateReady()
+}
+
+/** 托盘「检查更新」项：文案随更新状态走 */
+function updateTrayItem() {
+  const current = app.getVersion()
+  if (!app.isPackaged) return { label: '检查更新…（开发态不可用，当前 v' + current + '）', enabled: false }
+  if (updateState === 'checking') return { label: '正在检查更新…', enabled: false }
+  if (updateState === 'downloading') return { label: '正在下载更新 v' + updateVersion + '（' + updatePercent + '%）', enabled: false }
+  if (updateState === 'downloaded') return { label: '重启并安装更新 v' + updateVersion, click: requestUpdateInstall }
+  const suffix = '（当前 v' + current + '）'
+  if (updateState === 'latest') return { label: '已是最新版本' + suffix + '，再查一次', click: () => runUpdateCheck(true) }
+  if (updateState === 'error') return { label: '检查更新…（上次检查失败）', click: () => runUpdateCheck(true) }
+  return { label: '检查更新…' + suffix, click: () => runUpdateCheck(true) }
+}
+
+/** 托盘点击「重启并安装更新」：走统一退出流程，装完自动重启 */
+function requestUpdateInstall() {
+  if (updateState !== 'downloaded' || quitting) return
+  updateInstallRequested = true
+  bootLog('updater: install requested by user')
+  gracefulQuit()
+}
+
+/** 等文件不再被占用：运行中的 exe 无法以写方式打开，以此确认助手进程已退出；超时也放行并记日志 */
+function waitForFileUnlock(file, maxMs) {
+  const deadline = Date.now() + maxMs
+  return new Promise((resolve) => {
+    const probe = () => {
+      if (Date.now() >= deadline) {
+        bootLog('updater: ' + file + ' still locked after ' + maxMs + 'ms, continue anyway')
+        return resolve(false)
+      }
+      let fd = 0
+      try {
+        fd = fs.openSync(file, 'r+')
+      } catch (e) {
+        if (e.code !== 'EBUSY' && e.code !== 'EPERM') {
+          bootLog('updater: cannot probe ' + file + ': ' + ((e && e.code) || e))
+          return resolve(false)
+        }
+        return setTimeout(probe, 200)
+      }
+      try { fs.closeSync(fd) } catch {}
+      resolve(true)
+    }
+    probe()
+  })
+}
+
+/** 退出流程收尾处安装已下载的新版本：先确认助手文件已不被占用，再交给 electron-updater */
+async function installDownloadedUpdate() {
+  const updater = appUpdater
+  if (!updater) return
+  const unlocked = await waitForFileUnlock(toolFile('DesktopSvc.exe'), UPDATE_HELPER_EXIT_WAIT_MS)
+  bootLog('updater: quitAndInstall (helper unlocked=' + unlocked + ', restart=' + updateInstallRequested + ')')
+  updater.quitAndInstall(true, updateInstallRequested)
 }
 
 // ── 托盘图标固定显示（不收进 ^ 隐藏区）─────────────────────────────────
@@ -2574,6 +2791,8 @@ app.whenReady().then(async () => {
   // Windows 注销 / 关机：系统会话结束时不会走完整个退出流程，必须同步兜底还原图标
   win.on('session-end', () => {
     bootLog('session-end: restore desktop synchronously')
+    // 会话即将结束：此时拉起安装器会被系统一并终止，留下装了一半的安装目录
+    updateInstallCancelled = true
     restoreDesktopNow()
   })
   // 系统「显示桌面」（Win+D / 三指下滑等原生手势）不会触发普通窗口事件，
@@ -2628,6 +2847,8 @@ app.whenReady().then(async () => {
   screen.on('display-added', scheduleDisplayRefit)
   screen.on('display-removed', scheduleDisplayRefit)
   createTray()
+  // 自动更新：仅打包版生效，启动 30s 后开始第一次检查
+  initAutoUpdate()
   globalShortcut.register('Control+Alt+D', toggleDesktop)
 
   // 沉浸式任务栏：Ctrl+Alt+T 切换（隐藏系统任务栏 ↔ 恢复）
@@ -3544,6 +3765,11 @@ async function gracefulQuit() {
   try { await restoreDesktopAsync() } catch {}
   // helper 存活时 Electron 会卡在退出阶段，必须先让它退出再 app.quit（实测 25 项用例卡在 E20）
   try { await desktopService.shutdownAndWait(1500) } catch {}
+  // 自动更新：已下载的新版本等原生桌面还原、助手退出后再装（安装器会强杀同名进程并覆盖安装目录）；
+  // 用户点过「重启并安装更新」则装完自动重启，否则静默安装不重启
+  if (appUpdater && updateState === 'downloaded' && !updateInstallCancelled) {
+    try { await installDownloadedUpdate() } catch (e) { bootLog('updater: install failed: ' + ((e && e.message) || e)) }
+  }
   bootLog('quit: restore done, calling app.quit()')
   app.quit()
   bootLog('quit: app.quit() returned')
