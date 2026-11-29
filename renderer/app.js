@@ -929,6 +929,17 @@ async function refreshNotifications(requestAccess = false, preset = null) {
         body.appendChild(el('div', 'noti-text', n.body))
       }
       item.appendChild(body)
+      // 快捷回复入口：收起通知中心，在灵动岛上列出预设短语（点一条 = 复制并打开来源应用）
+      if (n.aumid || n.app) {
+        const rep = el('button', 'noti-reply', '💬')
+        rep.title = '快捷回复：复制短语'
+        rep.addEventListener('click', (ev) => {
+          ev.stopPropagation()
+          panel.close(true)
+          cloudReplyOpen({ app: n.app, aumid: n.aumid })
+        })
+        item.appendChild(rep)
+      }
       item.appendChild(el('span', 'noti-time', n.time ? relTime(n.time) : ''))
       if (n.id) {
         const del = el('button', 'noti-del', '×')
@@ -1805,6 +1816,8 @@ const cloud = {
 function cloudSet(state, title, sub, opts = {}) {
   const el0 = $('#fluid-cloud')
   if (!el0) return
+  // 快捷回复视图打开期间岛归它独占：媒体轮询 / 定时回落都不抢，收起时由 cloudReplyClose 回到默认态
+  if (cloud.view === 'reply' && state !== 'reply') return
   const changed = el0.dataset.state !== state
   el0.dataset.state = state
   cloud.state = state // 补上状态归集（旧版漏赋值，停播后岛不回落）
@@ -1992,12 +2005,15 @@ function cloudRenderExtra() {
   const ly = $('#fc-lyrics')
   const sh = $('#fc-shelf')
   const tm = $('#fc-time')
+  const rp = $('#fc-reply')
   if (ly) ly.classList.toggle('hidden', !(expanded && cloud.view === 'media'))
   if (sh) sh.classList.toggle('hidden', !(expanded && cloud.view === 'shelf'))
   // 时间文本仅展开 + 媒体视图显示（收起态保持胶囊简洁）
   if (tm) tm.classList.toggle('hidden', !(expanded && cloud.view === 'media'))
+  if (rp) rp.classList.toggle('hidden', !(expanded && cloud.view === 'reply'))
   if (expanded && cloud.view === 'media') cloudLyricTick(true)
   if (expanded && cloud.view === 'shelf') cloudRenderShelf()
+  if (expanded && cloud.view === 'reply') cloudRenderReply()
 }
 
 /* 当前歌词行号：轮询 position + 本地经过时间插值 */
@@ -2253,6 +2269,8 @@ function cloudToggleExpand(forceView) {
     cloud.view = ''
     cloudRenderExtra()
     cloudFit()
+    // 从快捷回复视图收起（点卡片空白处 / 点暂存架胶囊）时回到默认态
+    if (cloud.state === 'reply') cloudIdle()
   }
 }
 
@@ -2272,7 +2290,8 @@ function cloudNotify(app, title, body, id, aumid) {
   const hit = (state.apps || []).find((a) => a.name && app && (a.name === app || a.name.includes(app) || app.includes(a.name)))
   // 来源应用信息：点击卡片时据此把它的窗口拉到前台
   cloud.notifySource = { app, aumid: aumid || '', path: (hit && hit.path) || '' }
-  const actions = [{ icon: '↗', title: '跳到 ' + (app || '来源应用') + '（点卡片也可）', run: () => openNotifySource(cloud.notifySource) }]
+  const actions = [{ icon: '💬', title: '快捷回复：复制短语并打开 ' + (app || '来源应用'), run: () => cloudReplyOpen({ app, aumid: aumid || '' }) },
+    { icon: '↗', title: '跳到 ' + (app || '来源应用') + '（点卡片也可）', run: () => openNotifySource(cloud.notifySource) }]
   if (hit) actions.push({ icon: '⧉', title: '打开 ' + hit.name, run: () => launch(hit) })
   if (id) actions.push({
     icon: '×', title: '隐藏这条通知', run: async () => {
@@ -2302,6 +2321,147 @@ function cloudTask(title, sub, pct) {
   if (pct === undefined || pct >= 100) {
     cloud.timer = setTimeout(() => { cloudIdle(); pollMedia() }, 2600)
   }
+}
+
+/* ── 灵动岛 · 快捷回复 ─────────────────────────────────────
+   说明：Windows 没有通用的「通知回复」接口（WinRT 只能读通知内容），微信 / QQ 也不开放发送入口，
+   所以这里做的是「预设短语 / 现输入的话 → 一键复制 → 唤起来源应用」，切过去 Ctrl+V 即可发出。
+   短语存在 settings.quickReplies，只在本机 */
+const REPLY_MAX_ITEMS = 30
+const REPLY_MAX_LEN = 200
+const REPLY_DEFAULTS = ['收到，马上处理', '好的，没问题', '稍等，我看完回你', '我在忙，晚点联系', '辛苦了！']
+const replyUi = { busy: false }
+
+function replyList() {
+  const raw = state.settings && state.settings.quickReplies
+  // 还没存过短语：先用一组默认的，用户增删后才写进设置（存过空列表就按空的算，不复活默认）
+  if (!Array.isArray(raw)) return REPLY_DEFAULTS.slice()
+  return raw.filter((x) => typeof x === 'string' && x.trim())
+}
+
+/* 把一句话加进预设（去重、新加的排最前、条数封顶） */
+async function replyAdd(text) {
+  const value = String(text == null ? '' : text).trim().slice(0, REPLY_MAX_LEN)
+  if (!value) { toast('先输入一句话'); return false }
+  const list = [value, ...replyList().filter((x) => x !== value)].slice(0, REPLY_MAX_ITEMS)
+  await replySave(list)
+  cloudRenderReply()
+  cloudFit()
+  toast('已加入快捷短语')
+  return true
+}
+
+async function replySave(list) {
+  state.settings.quickReplies = list
+  try { await window.desktop.settingsSet({ quickReplies: list }) } catch {}
+}
+
+/* 复制一句话；有来源应用时顺带唤起（用户切过去 Ctrl+V 即可发出） */
+async function replySend(text, target) {
+  const value = String(text == null ? '' : text).trim()
+  if (!value || replyUi.busy) return
+  replyUi.busy = true
+  try {
+    const r = await desktopCall('clipWriteText', value)
+    if (!r || !r.ok) { toast('复制失败：' + ((r && r.error) || '未知错误')); return }
+    cloudReplyClose()
+    if (target && (target.app || target.aumid)) await openNotifySource(target)
+    else toast('已复制')
+  } finally {
+    replyUi.busy = false
+  }
+}
+
+/* 打开快捷回复视图：停在指定通知的来源上，15 秒无操作自动收回 */
+function cloudReplyOpen(target) {
+  const node = $('#fluid-cloud')
+  if (!node) return
+  clearTimeout(cloud.timer) // 通知态的自动回落先停掉，不然回复到一半岛会缩回
+  if (target) cloud.notifySource = target
+  const src = cloud.notifySource || {}
+  cloud.view = 'reply'
+  node.dataset.expanded = 'true'
+  cloudSet('reply', '快捷回复', src.app ? '回复 ' + src.app : '点一条短语即可复制', {
+    actions: [{ icon: '↗', title: '打开 ' + (src.app || '来源应用'), run: () => openNotifySource(src) }],
+  })
+  clearTimeout(cloud.expandTimer)
+  cloud.expandTimer = setTimeout(cloudReplyClose, 15000)
+}
+
+/* 收起快捷回复视图并回到默认态 */
+function cloudReplyClose() {
+  const node = $('#fluid-cloud')
+  if (!node || cloud.view !== 'reply') return
+  clearTimeout(cloud.expandTimer)
+  node.dataset.expanded = 'false'
+  cloud.view = ''
+  cloudRenderExtra()
+  cloudIdle()
+  pollMedia()
+}
+
+/* 视图内容：提示 + 短语胶囊（悬停可删）+ 现输入框（回车 / 「复制」= 复制） */
+function cloudRenderReply() {
+  const host = $('#fc-reply')
+  if (!host) return
+  const target = cloud.notifySource || {}
+  const items = replyList()
+  host.innerHTML = ''
+  const tip = el('div', 'fc-reply-tip')
+  tip.textContent = '点一条短语 = 复制' + (target.app ? '并打开 ' + target.app + '，切过去 Ctrl+V' : '') + ' · Esc 收起'
+  host.appendChild(tip)
+  const list = el('div', 'fc-reply-list')
+  if (!items.length) list.appendChild(el('div', 'fc-reply-tip', '还没有短语，在下面输入一句，点 ＋ 存起来'))
+  for (const text of items) {
+    const chip = el('div', 'fc-reply-chip')
+    chip.title = '点击复制' + (target.app ? '并打开 ' + target.app : '')
+    const label = el('span', 'fc-reply-text')
+    label.textContent = text // 用户自己输入的内容：只当纯文本，不走 innerHTML
+    chip.appendChild(label)
+    const del = el('span', 'fc-reply-x', '×')
+    del.title = '删除这条短语'
+    del.addEventListener('click', async (e) => {
+      e.stopPropagation()
+      await replySave(replyList().filter((x) => x !== text))
+      cloudRenderReply()
+      cloudFit()
+    })
+    chip.appendChild(del)
+    chip.addEventListener('click', (e) => { e.stopPropagation(); replySend(text, target) })
+    list.appendChild(chip)
+  }
+  host.appendChild(list)
+  const add = el('div', 'fc-reply-add')
+  const input = document.createElement('input')
+  input.className = 'fc-reply-input'
+  input.id = 'fc-reply-input'
+  input.type = 'text'
+  input.placeholder = '输入要回的话，回车 = 复制'
+  input.autocomplete = 'off'
+  input.maxLength = REPLY_MAX_LEN
+  // 输入法组字中按回车是「上屏」，不能当成发送
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return
+    e.preventDefault()
+    e.stopPropagation()
+    replySend(input.value, target)
+  })
+  input.addEventListener('click', (e) => e.stopPropagation()) // 点输入框不收起岛
+  add.appendChild(input)
+  // ＋ = 把输入的话存为短语；复制 = 只复制这一句
+  const addBtn = el('button', 'fc-reply-go', '＋')
+  addBtn.title = '存为快捷短语'
+  addBtn.addEventListener('click', async (e) => {
+    e.stopPropagation()
+    if (await replyAdd(input.value)) { input.value = ''; try { input.focus() } catch {} }
+  })
+  add.appendChild(addBtn)
+  const go = el('button', 'fc-reply-go', '复制')
+  go.title = target.app ? '复制并打开 ' + target.app : '复制'
+  go.addEventListener('click', (e) => { e.stopPropagation(); replySend(input.value, target) })
+  add.appendChild(go)
+  host.appendChild(add)
+  setTimeout(() => { try { if (cloud.view === 'reply') input.focus() } catch {} }, 60)
 }
 
 /* ── 文件暂存架（参考 fly-island 文件中转 / 岛仔置物架）──
@@ -3230,7 +3390,7 @@ const ZONE = { bottom: 90, right: 60, top: 46, left: 60 }
 const DRAG_THRESHOLD = 8
 // 滚动豁免：可滚动容器上的滚轮/拖拽只滚动，不触发边缘手势
 // （修复右列卡片与右缘列表 / 控制中心手势重合的误触）
-const SCROLL_EXEMPT = '.widgets, .fm-grid, .dd-grid, .drawer-folders, .noti-list, .pal-list, .fc-shelf, .cd-body, .recent-files, #niagara, .clip-list'
+const SCROLL_EXEMPT = '.widgets, .fm-grid, .dd-grid, .drawer-folders, .noti-list, .pal-list, .fc-shelf, .fc-reply, .cd-body, .recent-files, #niagara, .clip-list'
 function inScrollable(t) {
   try { return !!(t && t.closest && t.closest(SCROLL_EXEMPT)) } catch { return false }
 }
@@ -4626,6 +4786,8 @@ async function boot() {
   document.body.addEventListener('pointercancel', onPointerUp)
 
   window.addEventListener('keydown', (e) => {
+    // 灵动岛快捷回复：Esc 收起。输入法组字中的 Esc 是「取消组字」，交给输入法自己处理
+    if (cloud.view === 'reply' && e.key === 'Escape' && !e.isComposing) { e.preventDefault(); cloudReplyClose(); return }
     if (pal.open) {
       if (e.key === 'Escape') { e.preventDefault(); palClose() }
       return

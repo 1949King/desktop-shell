@@ -3063,6 +3063,14 @@ app.whenReady().then(async () => {
     } else return { ok: false, error: 'unsupported' }
     return { ok: true }
   })
+  // 灵动岛快捷回复：把预设短语 / 现输入的话写进剪贴板。只写本机剪贴板，不经过任何网络；
+  // 写回后采集端按内容去重并提到最前，不会在中转站里多出一条
+  ipcMain.handle('clip:writeText', (_e, text) => {
+    const value = String(text == null ? '' : text)
+    if (!value.trim()) return { ok: false, error: 'empty' }
+    clipboard.writeText(value)
+    return { ok: true }
+  })
   ipcMain.handle('clip:pin', (_e, id, pinned) => {
     const it = clip.items.find((x) => x.id === String(id || ''))
     if (!it) return { ok: false }
