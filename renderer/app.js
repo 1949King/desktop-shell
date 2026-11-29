@@ -3497,8 +3497,17 @@ const DRAG_THRESHOLD = 8
 // 滚动豁免：可滚动容器上的滚轮/拖拽只滚动，不触发边缘手势
 // （修复右列卡片与右缘列表 / 控制中心手势重合的误触）
 const SCROLL_EXEMPT = '.widgets, .fm-grid, .dd-grid, .drawer-folders, .noti-list, .pal-list, .fc-shelf, .fc-reply, .cd-body, .recent-files, #niagara, .clip-list, .wg-picker'
-function inScrollable(t) {
-  try { return !!(t && t.closest && t.closest(SCROLL_EXEMPT)) } catch { return false }
+// 右缘手势区：卡片栏（距右 34px）与手势区（60px）重叠，落在卡片上的手势也必须能开出列表
+function inRightEdgeZone(x) {
+  return x > window.innerWidth - ZONE.right
+}
+// x 传入时右缘手势区内不豁免：否则指针落在右列卡片上的左滑永远触发不了
+function inScrollable(t, x) {
+  try {
+    if (!(t && t.closest && t.closest(SCROLL_EXEMPT))) return false
+    if (x !== undefined && inRightEdgeZone(x)) return false
+    return true
+  } catch { return false }
 }
 // 右缘水平意图累积器（400ms 内同向 ≥2 事件才算意图，单事件不触发）
 const edgeTp = { n: 0, last: 0, dir: 0 }
@@ -3589,7 +3598,9 @@ function applyProgress(name, p) {
 function onPointerDown(e) {
   gesture.active = null
   gesture.capturing = false
-  if (inScrollable(e.target)) return // 可滚动容器上的拖动交给滚动/内部拖拽
+  // 右缘手势区内的卡片：按下拖动是移动卡片，不当成边缘手势（滚轮 / 双指不受影响）
+  if (inRightEdgeZone(e.clientX) && e.target.closest && e.target.closest('.widget')) return
+  if (inScrollable(e.target, e.clientX)) return // 可滚动容器上的拖动交给滚动/内部拖拽
   const zone = gestureZone(e.clientX, e.clientY)
   if (panel.current) {
     if (zone && zone === panel.current) {
@@ -4020,20 +4031,21 @@ function bindClip() {
     toast('已清空未置顶的历史')
   })
   bindClipDrop()
-  // 左缘悬停：指针贴着屏幕最左侧停留 500ms 且没有面板打开 → 滑出中转站（桌面可见时才收得到指针事件）
+  // 左缘悬停：指针贴着屏幕左缘（10px 内）停留 400ms 且没有面板打开 → 滑出中转站
+  // 原先是 3px / 500ms：只有把指针甩进角落才命中，实际很难触发。（桌面可见时才收得到指针事件）
   const hover = { x: 0, y: 0, t: 0, timer: 0 }
   const cancel = () => { clearTimeout(hover.timer); hover.t = 0 }
   document.addEventListener('pointermove', (e) => {
     if (panel.current || pal.open) { cancel(); return }
-    if (e.clientX > 3) { cancel(); return }
+    if (e.clientX > 10) { cancel(); return }
     hover.x = e.clientX; hover.y = e.clientY
     if (!hover.t) {
       hover.t = performance.now()
       clearTimeout(hover.timer)
       hover.timer = setTimeout(() => {
-        if (!panel.current && hover.t && performance.now() - hover.t >= 500) panel.open('clip')
+        if (!panel.current && hover.t && performance.now() - hover.t >= 400) panel.open('clip')
         hover.t = 0
-      }, 520)
+      }, 420)
     }
   })
   document.addEventListener('mouseleave', cancel)
@@ -4779,14 +4791,14 @@ async function boot() {
   // 鼠标滚轮在边缘区直接开抽屉（笔记本无触屏时的主力交互）
   document.addEventListener('wheel', (e) => {
     if (panel.current) return
-    if (inScrollable(e.target)) return // 滚动豁免：卡片滚动不触发边缘手势
+    if (inScrollable(e.target, e.clientX)) return // 滚动豁免：卡片滚动不触发边缘手势（右缘手势区内不豁免，否则落在右列卡片上的左滑永远开不了列表）
     const zone = gestureZone(e.clientX, e.clientY)
     if (!zone) return
     if (zone === 'drawer' && e.deltaY < 0) { e.preventDefault(); panel.open('drawer') }
     else if (zone === 'shade' && e.deltaY > 0) { e.preventDefault(); panel.open('shade') }
     else if (zone === 'niagara') {
-      // 右缘只认水平意图：垂直滚动不再误开列表
-      if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return
+      // 右缘只认「向左」的水平意图：垂直滚动不再误开列表；向右滑留给双指手势开中转站
+      if (e.deltaX >= 0 || Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return
       const now = performance.now()
       const dir = Math.sign(e.deltaX)
       if (now - edgeTp.last > 400 || edgeTp.dir !== dir) { edgeTp.n = 0; edgeTp.dir = dir }
@@ -4797,7 +4809,7 @@ async function boot() {
     }
   }, { passive: false })
 
-  // ── 触控板双指手势：上滑→应用抽屉 / 下滑→控制中心 / 左滑→应用列表 ──────
+  // ── 触控板双指手势：上滑→应用抽屉 / 下滑→控制中心 / 左滑→应用列表 / 右滑→中转站 ──
   // Windows 不把"几根手指"交给应用，只能拿到 wheel 的方向/步长/频率；
   // 双指在触控板上只产生滚动，不会触发系统的三指/四指手势，因此不会误触。
   // 鼠标滚轮每次 delta 很大（±100/±120），用「单事件上限 + 事件数」把它排除。
@@ -4810,7 +4822,7 @@ async function boot() {
   document.addEventListener('wheel', (e) => {
     if (panel.current) { onPanelWheelClose(e); return } // 面板已打开：交给「反向滑动收起」，不再一刀切忽略
     if (e.ctrlKey) return // 捏合缩放交给页面
-    if (inScrollable(e.target)) return // 滚动豁免：卡片上双指只滚动，不出手势
+    if (inScrollable(e.target, e.clientX)) return // 滚动豁免：卡片上双指只滚动，不出手势（右缘手势区除外）
     if (Math.abs(e.deltaY) >= 80 || Math.abs(e.deltaX) >= 80) { tp.fired = true; tp.src = 'mouse'; return } // 鼠标滚轮
     const now = performance.now()
     if (now - tp.last > 320) { tp.x = 0; tp.y = 0; tp.n = 0; tp.start = now; tp.fired = false }
@@ -4827,6 +4839,7 @@ async function boot() {
     const ay = Math.abs(tp.y)
     const TH = 140
     if (ay >= TH && ay > ax * 1.5) {
+      if (inRightEdgeZone(e.clientX)) return // 右缘只认水平意图：卡片栏右缘上的垂直滚动只滚卡片
       tp.fired = true
       tp.cool = now + 600
       // 自然滚动：手指上滑 → deltaY 为正
@@ -4836,7 +4849,7 @@ async function boot() {
       tp.fired = true
       tp.cool = now + 600
       if (tp.x < 0) { e.preventDefault(); panel.open('niagara') }   // 双指左滑：找应用
-      else { e.preventDefault(); if (panel.current) panel.close() }
+      else { e.preventDefault(); panel.open('clip') }               // 双指右滑：中转站
     }
   }, { passive: false })
 
