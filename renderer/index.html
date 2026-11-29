@@ -96,6 +96,26 @@
   </aside>
   <div id="ni-label" class="ni-label hidden"></div>
 
+  <!-- 抽屉：中转站（左缘悬停 / 左缘右拉 / Alt+V）· 剪贴板历史 + 文件暂存 -->
+  <aside id="clip" class="sheet sheet-left">
+    <div class="clip-head">
+      <div class="sheet-title"><span class="grab"></span><span>中转站</span></div>
+      <input id="clip-search" type="text" placeholder="搜索剪贴板…" autocomplete="off" spellcheck="false" />
+      <button class="sheet-close" id="clip-close">关闭</button>
+    </div>
+    <div id="clip-tabs" class="clip-tabs">
+      <button data-tab="all" class="on">全部</button>
+      <button data-tab="text">文本</button>
+      <button data-tab="image">图片</button>
+      <button data-tab="file">文件 / 暂存</button>
+    </div>
+    <div id="clip-list" class="clip-list"></div>
+    <div class="clip-foot">
+      <span>点击文本 / 图片 = 重新复制并收起 · 图片和暂存文件可直接拖出</span>
+      <button id="clip-clear" class="sheet-close">清空</button>
+    </div>
+  </aside>
+
   <!-- 抽屉三：通知中心（下滑 / Alt+2）· 左控制 / 右通知 -->
   <section id="shade" class="sheet sheet-top">
     <div class="shade-body">

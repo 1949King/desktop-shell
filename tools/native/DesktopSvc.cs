@@ -377,6 +377,9 @@ namespace DesktopShell
                     case "fg":
                         result = Foreground.Snapshot();
                         break;
+                    case "clip.seq":
+                        result = new Dictionary<string, object> { { "seq", Foreground.ClipSequence() } };
+                        break;
                     case "shell.raise":
                         if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
                         result = ShellLayer.Raise(Convert.ToInt64(req["value"]));
@@ -785,6 +788,16 @@ namespace DesktopShell
         internal static Dictionary<string, object> Snapshot()
         {
             return new Dictionary<string, object> { { "cls", ClassName() } };
+        }
+
+        [DllImport("user32.dll")]
+        private static extern uint GetClipboardSequenceNumber();
+
+        /// <summary>剪贴板序号：系统每次剪贴板变化 +1。只读一个整数，不解码内容，
+        /// 主进程 500ms 轮询一次，序号没变就不碰剪贴板（轻量监听）。</summary>
+        internal static uint ClipSequence()
+        {
+            return GetClipboardSequenceNumber();
         }
     }
 

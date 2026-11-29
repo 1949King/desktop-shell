@@ -35,6 +35,8 @@ const ACTION_TO_CMD = {
   sink: 'shell.sink',
   // 壁纸探测：系统壁纸路径 + 是否有动态壁纸进程（旧版助手不认识 → main.js 回退 reg + tasklist）
   wallProbe: 'wall.probe',
+  // 剪贴板序号（轻量监听：序号没变就不读剪贴板内容）
+  clipSeq: 'clip.seq',
 }
 
 let exePath = ''

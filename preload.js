@@ -1,6 +1,6 @@
 'use strict'
 
-const { contextBridge, ipcRenderer } = require('electron')
+const { contextBridge, ipcRenderer, webUtils } = require('electron')
 
 contextBridge.exposeInMainWorld('desktop', {
   getApps: () => ipcRenderer.invoke('shell:getApps'),
@@ -72,6 +72,16 @@ contextBridge.exposeInMainWorld('desktop', {
   launchMediaSource: (s) => ipcRenderer.invoke('media:launchSource', s),
   mediaLyrics: (t, a) => ipcRenderer.invoke('media:lyrics', t, a),
   shelfDragOut: (p) => ipcRenderer.send('shelf:dragOut', p),
+  // 中转站 · 剪贴板历史（全部本地存储）
+  clipList: () => ipcRenderer.invoke('clip:list'),
+  clipCopy: (id) => ipcRenderer.invoke('clip:copy', id),
+  clipPin: (id, on) => ipcRenderer.invoke('clip:pin', id, !!on),
+  clipRemove: (id) => ipcRenderer.invoke('clip:remove', id),
+  clipClear: () => ipcRenderer.invoke('clip:clear'),
+  clipToShelf: (id) => ipcRenderer.invoke('clip:toShelf', id),
+  onClipOpen: (cb) => ipcRenderer.on('clip:open', () => cb()),
+  // 拖拽进来的文件取真实路径（Electron 32+ 移除了 File.path）
+  pathForFile: (file) => { try { return webUtils.getPathForFile(file) || '' } catch { return '' } },
   procTop: (n) => ipcRenderer.invoke('proc:top', n),
   isAdmin: () => ipcRenderer.invoke('app:isAdmin'),
   relaunchAdmin: () => ipcRenderer.invoke('app:relaunchAdmin'),

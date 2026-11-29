@@ -33,6 +33,9 @@ try {
 }
 
 const { execFile, execFileSync, spawn } = require('node:child_process')
+const url = require('node:url')
+const clipboard = require('electron').clipboard
+const ClipboardItem = require('electron').ClipboardItem
 const desktopService = require('./desktopService')
 
 // 这台机器上 Chromium 沙箱会导致启动失败，必须在 Chromium 初始化前关掉
@@ -1810,6 +1813,167 @@ function createWindow() {
   })
 }
 
+// ── 中转站 · 剪贴板历史（全部存在本地，绝不上传）──────────────────────
+// 监听方式：500ms 读一次系统剪贴板序号（助手里一个 user32 调用），序号没变就不碰剪贴板；
+// 序号变了才解码内容。不 hook、不注入别的进程。助手不可用时退回「只跟踪文本」。
+const CLIP_MAX_ITEMS = 100
+const CLIP_MAX_TEXT = 20000
+const CLIP_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+const CLIP_MAX_CACHE_BYTES = 50 * 1024 * 1024
+const clip = { items: [], seq: -1, lastText: null, saveTimer: 0, busy: false }
+let clipPollTimer = 0
+
+function clipFile() { return path.join(app.getPath('userData'), 'clipboard.json') }
+function clipDir() { return path.join(app.getPath('userData'), 'clipboard') }
+
+/** 读取本地历史（data\clipboard.json）；图片文件已被清掉的条目直接丢弃 */
+function loadClipboardHistory() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(clipFile(), 'utf8'))
+    clip.items = Array.isArray(raw)
+      ? raw.filter((x) => x && x.id && (x.kind === 'text' ? typeof x.text === 'string' : typeof x.file === 'string'))
+      : []
+  } catch { clip.items = [] }
+  clip.items = clip.items.filter((x) => x.kind === 'text' || fs.existsSync(x.file))
+  clipEnforceLimits()
+}
+
+function saveClipboardHistory() {
+  try {
+    fs.mkdirSync(path.dirname(clipFile()), { recursive: true })
+    fs.writeFileSync(clipFile(), JSON.stringify(clip.items), 'utf8')
+  } catch (e) { bootLog('clip: save failed ' + ((e && e.message) || e)) }
+}
+
+/** 写盘合并 400ms：连续复制时不必每条都落盘 */
+function saveClipboardHistorySoon() {
+  clearTimeout(clip.saveTimer)
+  clip.saveTimer = setTimeout(saveClipboardHistory, 400)
+}
+
+/** 超出条数 / 图片缓存体积时，从最旧的未置顶项开始清理；置顶项不参与淘汰 */
+function clipEnforceLimits() {
+  let imageBytes = 0
+  for (const it of clip.items) if (it.kind === 'image') imageBytes += it.size || 0
+  const evict = (entry) => {
+    clip.items = clip.items.filter((x) => x !== entry)
+    if (entry.kind === 'image') { imageBytes -= entry.size || 0; try { fs.unlinkSync(entry.file) } catch {} }
+  }
+  for (let i = clip.items.length - 1; i >= 0; i--) {
+    if (clip.items.filter((x) => !x.pinned).length <= CLIP_MAX_ITEMS) break
+    if (!clip.items[i].pinned) evict(clip.items[i])
+  }
+  for (let i = clip.items.length - 1; i >= 0 && imageBytes > CLIP_MAX_CACHE_BYTES; i--) {
+    if (!clip.items[i].pinned) evict(clip.items[i])
+  }
+}
+
+/** Electron 44 的剪贴板接口是 W3C 风格（read / has / write 全部异步）。
+ *  密码管理器 / 隐私模式会写入「禁止被记录」的原生格式，这类内容不采集 */
+const CLIP_OS_FORMAT = 'electron application/osclipboard;format="'
+const CLIP_PRIVATE_MARK = CLIP_OS_FORMAT + 'ExcludeClipboardContentFromMonitorProcessing"'
+
+function clipNewId() {
+  return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+}
+
+/** 采集一次剪贴板（只在序号变化后调用）。与已有条目内容相同（含我们自己写回的）不新增，只提到最前。 */
+async function clipCapture() {
+  if (clip.busy) return
+  clip.busy = true
+  try {
+    if (await clipboard.has(CLIP_PRIVATE_MARK)) return
+    let entry = null
+    const text = await clipboard.readText()
+    if (text && text.trim()) {
+      if (text.length > CLIP_MAX_TEXT) return // 整本书级别的超长文本不收，本地文件体积会失控
+      entry = { id: clipNewId(), kind: 'text', mime: 'text/plain', text, hash: 't:' + text }
+    } else {
+      const items = await clipboard.read()
+      const findType = (re) => {
+        for (const item of items) for (const t of item.types || []) if (re.test(t)) return { item, type: t }
+        return null
+      }
+      const imageHit = findType(/^image\//)
+      const fileHit = findType(/^text\/uri-list$/) // 资源管理器里「复制」文件时系统给出 file:/// 列表
+      if (imageHit) {
+        const mime = imageHit.type
+        const buf = Buffer.from(await (await imageHit.item.getType(imageHit.type)).arrayBuffer())
+        if (buf.length > CLIP_MAX_IMAGE_BYTES) return // 单张超大图不收
+        const img = nativeImage.createFromBuffer(buf)
+        if (img.isEmpty()) return
+        const size = img.getSize()
+        // 统一存 PNG（无损、拖出去别的软件都认），拖出的文件名用「剪贴板图片_日期」
+        const data = img.toPNG()
+        entry = {
+          id: clipNewId(), kind: 'image', mime: 'image/png', size: data.length, w: size.width, h: size.height,
+          hash: 'i:' + crypto.createHash('sha1').update(data).digest('hex'), file: '', png: data,
+        }
+      } else if (fileHit) {
+        // 在资源管理器里复制的文件：只记路径，点击后加入文件暂存架
+        const blob = await fileHit.item.getType(fileHit.type)
+        const list = (await blob.text()).split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+        const paths = []
+        for (const line of list) {
+          try { const p = url.fileURLToPath(line); if (!paths.includes(p)) paths.push(p) } catch {}
+        }
+        if (paths.length) entry = { id: clipNewId(), kind: 'file', path: paths[0], paths, hash: 'f:' + paths.join('|') }
+      }
+    }
+    if (!entry) return
+    const dup = clip.items.find((x) => x.hash === entry.hash)
+    if (dup) {
+      clip.items = [dup, ...clip.items.filter((x) => x !== dup)]
+      dup.time = Date.now()
+    } else {
+      if (entry.kind === 'image') {
+        fs.mkdirSync(clipDir(), { recursive: true })
+        entry.file = path.join(clipDir(), entry.id + '.png')
+        fs.writeFileSync(entry.file, entry.png)
+      }
+      delete entry.png
+      entry.time = Date.now()
+      clip.items.unshift(entry)
+    }
+    clipEnforceLimits()
+    saveClipboardHistorySoon()
+  } catch (e) {
+    bootLog('clip: capture failed ' + ((e && e.message) || e))
+  } finally {
+    clip.busy = false
+  }
+}
+
+/** 轮询：序号变化才采集 */
+async function clipPoll() {
+  if (quitting || clip.busy) return
+  try {
+    if (desktopService.isEnabled()) {
+      const res = await desktopService.callAction('clipSeq')
+      const seq = res && Number(res.seq)
+      if (!Number.isFinite(seq)) return
+      if (clip.seq === -1) clip.seq = seq // 首次只记基线，不采集壳启动前就在剪贴板里的内容
+      else if (seq !== clip.seq) { clip.seq = seq; clipCapture() }
+    } else {
+      // 助手不可用：只跟踪文本（读图片要解码整张位图，轮询代价太高）
+      const text = clipboard.readText()
+      if (text !== clip.lastText) { clip.lastText = text; clipCapture() }
+    }
+  } catch {}
+}
+
+function clipPublic(it) {
+  const { hash, ...rest } = it
+  if (rest.kind === 'image') rest.src = url.pathToFileURL(rest.file).href
+  return rest
+}
+
+function clipStart() {
+  loadClipboardHistory()
+  clearInterval(clipPollTimer)
+  clipPollTimer = setInterval(clipPoll, 500)
+}
+
 // 面板打开时临时置顶，关闭后回到普通层级
 let panelOpen = false
 
@@ -2394,6 +2558,14 @@ app.whenReady().then(async () => {
     win.webContents.send('palette:open')
   })
 
+  // 中转站：Alt+V 呼出剪贴板历史（与 Alt+Space 同一套置顶 / 沉层机制）
+  globalShortcut.register('Alt+V', () => {
+    if (!win || win.isDestroyed() || nativeFallbackActive) return
+    panelOpen = true
+    raiseForPanel()
+    win.webContents.send('clip:open')
+  })
+
   // 恢复上次的任务栏状态
   try {
     const s = loadSettings()
@@ -2790,6 +2962,60 @@ app.whenReady().then(async () => {
   // ── 文件暂存架：原生拖出（参考 fly-island 文件中转：默认复制、岛内保留条目）──
   // 16x16 文件形兜底拖拽图（非图片文件拿不到缩略图时用）
   const SHELF_DRAG_ICON = 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAB2SURBVDhPY6AqeP76s8PT158bsOHrD15EQ5XhBiCFz958+Y8NHz576/+uI5fmQJViB4QMWLDuAH5D8Blw5e5zsCEgjNM7+AxAxiB1UC2ogGoGTFmw6X9F2xwMDBInygBCmPYGDAMvEMK0MwBfbkTGIHUQHQwMADhhLRiihPqJAAAAAElFTkSuQmCC'
+  // ── 中转站 · 剪贴板历史 IPC（数据只在本地 data 目录）────────────
+  ipcMain.handle('clip:list', () => clip.items.map(clipPublic))
+  // 点选条目 → 写回剪贴板。自己写回也会让序号变化，采集时按内容去重、提到最前，不会多出一条
+  ipcMain.handle('clip:copy', async (_e, id) => {
+    const it = clip.items.find((x) => x.id === String(id || ''))
+    if (!it) return { ok: false, error: 'not found' }
+    if (it.kind === 'text') clipboard.writeText(it.text)
+    else if (it.kind === 'image') {
+      const data = fs.existsSync(it.file) ? fs.readFileSync(it.file) : null
+      if (!data) return { ok: false, error: 'image missing' }
+      clipboard.write([new ClipboardItem({ 'image/png': new Blob([data]) })])
+    } else return { ok: false, error: 'unsupported' }
+    return { ok: true }
+  })
+  ipcMain.handle('clip:pin', (_e, id, pinned) => {
+    const it = clip.items.find((x) => x.id === String(id || ''))
+    if (!it) return { ok: false }
+    it.pinned = !!pinned
+    saveClipboardHistorySoon()
+    return { ok: true }
+  })
+  ipcMain.handle('clip:remove', (_e, id) => {
+    const it = clip.items.find((x) => x.id === String(id || ''))
+    if (it && it.kind === 'image') { try { fs.unlinkSync(it.file) } catch {} }
+    clip.items = clip.items.filter((x) => x !== it)
+    saveClipboardHistorySoon()
+    return { ok: true }
+  })
+  // 清空未置顶的历史（置顶条目保留）
+  ipcMain.handle('clip:clear', () => {
+    for (const it of clip.items) if (!it.pinned && it.kind === 'image') { try { fs.unlinkSync(it.file) } catch {} }
+    clip.items = clip.items.filter((x) => x.pinned)
+    saveClipboardHistorySoon()
+    return { ok: true }
+  })
+  // 在资源管理器里复制过的文件：一键加入文件暂存架（只记路径）
+  ipcMain.handle('clip:toShelf', (_e, id) => {
+    const it = clip.items.find((x) => x.id === String(id || ''))
+    if (!it || it.kind !== 'file') return { ok: false, error: 'file missing' }
+    // 复制多个文件时一次全部加入；已经不存在的跳过
+    const shelf = (loadSettings().shelf || []).filter((x) => x && !(it.paths || [it.path]).includes(x.path))
+    let added = 0
+    for (const p of (it.paths || [it.path])) {
+      if (!fs.existsSync(p)) continue
+      let size = 0
+      try { size = fs.statSync(p).size } catch {}
+      shelf.push({ path: p, name: path.basename(p), size })
+      added++
+    }
+    saveSettings({ shelf })
+    return { ok: added > 0, added }
+  })
+  clipStart()
+
   // 注意：startDrag 必须在 dragstart 同步链路里调用，故用 on/send 而非 handle/invoke
   ipcMain.on('shelf:dragOut', (e, p) => {
     const file = String(p || '')

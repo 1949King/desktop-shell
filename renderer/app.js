@@ -2990,11 +2990,14 @@ const panel = {
     drawer: { el: null, axis: 'y', sign: 1 },
     niagara: { el: null, axis: 'x', sign: 1 },
     shade: { el: null, axis: 'y', sign: -1 },
+    // 中转站：左侧抽屉，从左滑入（sign = -1）
+    clip: { el: null, axis: 'x', sign: -1 },
   },
   init() {
     this.defs.drawer.el = $('#drawer')
     this.defs.niagara.el = $('#niagara')
     this.defs.shade.el = $('#shade')
+    this.defs.clip.el = $('#clip')
   },
   open(name) {
     if (this.current === name) return
@@ -3011,6 +3014,7 @@ const panel = {
     window.desktop.panelOpen()
     if (name === 'niagara') $('#ni-label').classList.remove('hidden')
     if (name === 'shade') { refreshStats(); refreshRecent(); refreshNotifications() }
+    if (name === 'clip') clipPanelOpen()
   },
   close(immediate) {
     if (!this.current) return
@@ -3042,11 +3046,11 @@ const panel = {
 const gesture = { active: null, startX: 0, startY: 0, progress: 0, capturing: false, pointerId: 0 }
 // 触控板手势累积器（方向 + 位移 + 事件数 + 输入源 + 冷却）
 const tp = { x: 0, y: 0, n: 0, last: 0, start: 0, fired: false, cool: 0, src: '' }
-const ZONE = { bottom: 90, right: 60, top: 46 }
+const ZONE = { bottom: 90, right: 60, top: 46, left: 60 }
 const DRAG_THRESHOLD = 8
 // 滚动豁免：可滚动容器上的滚轮/拖拽只滚动，不触发边缘手势
 // （修复右列卡片与右缘列表 / 控制中心手势重合的误触）
-const SCROLL_EXEMPT = '.widgets, .fm-grid, .dd-grid, .drawer-folders, .noti-list, .pal-list, .fc-shelf, .cd-body, .recent-files, #niagara'
+const SCROLL_EXEMPT = '.widgets, .fm-grid, .dd-grid, .drawer-folders, .noti-list, .pal-list, .fc-shelf, .cd-body, .recent-files, #niagara, .clip-list'
 function inScrollable(t) {
   try { return !!(t && t.closest && t.closest(SCROLL_EXEMPT)) } catch { return false }
 }
@@ -3056,7 +3060,7 @@ const edgeTp = { n: 0, last: 0, dir: 0 }
 // ── 面板打开后的双指「反向滑动」收起 ──────────────────────
 // 收起方向与打开方向相反：抽屉上滑开 → 下滑收；控制中心下滑开 → 上滑收；右侧列表左滑开 → 右滑收。
 // 值 = [滚轮轴, 收起那一下的 delta 符号]（自然滚动：手指上滑 → deltaY 为正，故下滑 = deltaY 负）
-const PANEL_CLOSE_DIR = { drawer: ['y', -1], shade: ['y', 1], niagara: ['x', 1] }
+const PANEL_CLOSE_DIR = { drawer: ['y', -1], shade: ['y', 1], niagara: ['x', 1], clip: ['x', -1] }
 const tpClose = { blocked: false } // 本轮手势是否被内容滚动挡住（手势开始那一刻记下）
 
 // 指针下的内容还能不能朝「收起方向」滚：沿祖先链找 SCROLL_EXEMPT 里的滚轮可滚动容器（可能嵌套），
@@ -3107,6 +3111,7 @@ function onPanelWheelClose(e) {
   if (cur === 'drawer' && vertical && tp.y < 0) close = true         // 双指下滑：收起抽屉
   else if (cur === 'shade' && vertical && tp.y > 0) close = true     // 双指上滑：收起控制中心
   else if (cur === 'niagara' && horizontal && tp.x > 0) close = true // 双指右滑：收起右侧列表
+  else if (cur === 'clip' && horizontal && tp.x < 0) close = true       // 双指左滑：收起中转站
   if (!close) return
   tp.fired = true
   tp.cool = now + 600
@@ -3120,6 +3125,7 @@ function gestureZone(x, y) {
   if (y > H - ZONE.bottom) return 'drawer'
   if (x > W - ZONE.right) return 'niagara'
   if (y < ZONE.top) return 'shade'
+  if (x < ZONE.left) return 'clip'
   return null
 }
 
@@ -3127,7 +3133,8 @@ function applyProgress(name, p) {
   const def = panel.defs[name]
   if (!def) return
   const v = (1 - p) * 102
-  const t = def.axis === 'x' ? `translateX(${v}%)` : `translateY(${def.sign > 0 ? v : -v}%)`
+  // sign：右侧面板向右滑出（+），左侧面板向左滑出（-）
+  const t = def.axis === 'x' ? `translateX(${(def.sign || 1) * v}%)` : `translateY(${def.sign > 0 ? v : -v}%)`
   def.el.style.transition = 'none'
   def.el.style.transform = t
   $('#scrim').classList.toggle('on', p > 0.05)
@@ -3168,9 +3175,10 @@ function onPointerMove(e) {
   let raw = 0
   if (name === 'drawer') raw = closing ? dy : -dy
   else if (name === 'niagara') raw = closing ? dx : -dx
+  else if (name === 'clip') raw = closing ? -dx : dx
   else if (name === 'shade') raw = closing ? -dy : dy
 
-  const size = name === 'niagara' ? 430 : window.innerHeight * (name === 'shade' ? 0.7 : 0.78)
+  const size = (name === 'niagara' || name === 'clip') ? 430 : window.innerHeight * (name === 'shade' ? 0.7 : 0.78)
   const p = Math.max(0, Math.min(1, raw / (size * 0.8)))
   gesture.progress = p
   applyProgress(name, closing ? 1 - p : p)
@@ -3306,6 +3314,284 @@ async function palActivate(index) {
     }
     palClose()
   }
+}
+
+/* ── 中转站 · 剪贴板历史 + 文件暂存（左侧抽屉）──────────
+   数据由主进程存本地（data\clipboard.json + data\clipboard\），渲染层只负责展示与交互 */
+const clipUi = { items: [], tab: 'all', busy: false }
+
+// 搜索：子串优先，其次「字符按顺序出现」的模糊匹配（如 wx → 微信 weixin 不适用，仅文本内容）
+function clipMatch(q, s) {
+  const h = String(s || '').toLowerCase()
+  const n = q.toLowerCase()
+  if (!n) return true
+  if (h.includes(n)) return true
+  if (n.length < 2) return false
+  let i = 0
+  for (let k = 0; k < h.length && i < n.length; k++) if (h[k] === n[i]) i++
+  return i === n.length
+}
+
+function fmtClipTime(t) {
+  if (!t) return ''
+  const d = new Date(t)
+  const now = new Date()
+  const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+  const sameDay = d.toDateString() === now.toDateString()
+  return sameDay ? hm : (d.getMonth() + 1) + '-' + d.getDate() + ' ' + hm
+}
+
+function clipOp(icon, title, run) {
+  const b = el('button', '', icon)
+  b.title = title
+  b.addEventListener('click', (e) => { e.stopPropagation(); run() })
+  return b
+}
+
+async function clipLoad() {
+  try {
+    const list = await window.desktop.clipList()
+    clipUi.items = Array.isArray(list) ? list : []
+  } catch { clipUi.items = [] }
+  clipRender()
+}
+
+function clipRender() {
+  const host = $('#clip-list')
+  if (!host) return
+  const q = ($('#clip-search') || {}).value || ''
+  const tab = clipUi.tab
+  const rows = []
+  // 置顶优先，其余按时间倒序
+  const sorted = clipUi.items.slice().sort((a, b) => (!!b.pinned - !!a.pinned) || (b.time - a.time))
+  for (const it of sorted) {
+    if (tab !== 'all' && tab !== it.kind) continue
+    const hay = it.kind === 'text' ? it.text : (it.kind === 'file' ? it.path : '')
+    if (q && !clipMatch(q, hay)) continue
+    rows.push(it)
+  }
+  // 「文件」页与全部页里一并展示文件暂存架（拖进壳里的文件，可拖到微信 / 邮件）
+  if (tab === 'all' || tab === 'file') {
+    for (const s of cloud.shelf) {
+      if (q && !clipMatch(q, s.name + ' ' + s.path)) continue
+      rows.push({ kind: 'shelf', path: s.path, name: s.name, size: s.size })
+    }
+  }
+  host.innerHTML = ''
+  if (!rows.length) {
+    const empty = el('div', 'clip-empty')
+    empty.innerHTML = q ? '没有匹配的内容' : (tab === 'file'
+      ? '把文件拖到这个面板，或拖到灵动岛上<br>就能暂存在这里，之后直接拖进微信 / 邮件'
+      : '复制过的文本、截图会自动出现在这里<br>只存在本机，不会上传')
+    host.appendChild(empty)
+    return
+  }
+  for (const it of rows) {
+    const row = el('div', 'clip-item' + (it.pinned ? ' pinned' : ''))
+    const ops = el('div', 'clip-ops')
+    if (it.kind === 'text') {
+      row.appendChild(el('div', 'clip-thumb', 'T'))
+      const main = el('div', 'clip-main')
+      main.appendChild(el('div', 'clip-text', it.text))
+      main.appendChild(el('div', 'clip-meta', (it.pinned ? '已置顶 · ' : '') + fmtClipTime(it.time) + ' · ' + it.text.length + ' 字'))
+      row.appendChild(main)
+      ops.appendChild(clipOp(it.pinned ? '★' : '☆', it.pinned ? '取消置顶' : '置顶', async () => {
+        await window.desktop.clipPin(it.id, !it.pinned).catch(() => {})
+        clipLoad()
+      }))
+      ops.appendChild(clipOp('×', '删除这条', async () => {
+        await window.desktop.clipRemove(it.id).catch(() => {})
+        clipLoad()
+      }))
+      // 点击 = 重新复制并收起面板
+      row.addEventListener('click', async () => {
+        if (clipUi.busy) return
+        clipUi.busy = true
+        try {
+          const r = await window.desktop.clipCopy(it.id)
+          if (r && r.ok) { toast('已复制'); panel.close() } else toast('复制失败：条目已不存在')
+        } catch { toast('复制失败') }
+        clipUi.busy = false
+      })
+    } else if (it.kind === 'image') {
+      const thumb = el('div', 'clip-thumb wide')
+      const img = new Image()
+      img.src = it.src
+      thumb.appendChild(img)
+      row.appendChild(thumb)
+      const main = el('div', 'clip-main')
+      main.appendChild(el('div', 'clip-name', '图片 ' + it.w + ' × ' + it.h))
+      main.appendChild(el('div', 'clip-meta', fmtClipTime(it.time) + ' · ' + fmtSize(it.size) + ' · 点击复制，可拖出'))
+      row.appendChild(main)
+      row.draggable = true
+      row.addEventListener('dragstart', (e) => {
+        e.stopPropagation()
+        try { e.dataTransfer.setData('text/plain', it.file) } catch {}
+        window.desktop.shelfDragOut(it.file)
+      })
+      ops.appendChild(clipOp(it.pinned ? '★' : '☆', it.pinned ? '取消置顶' : '置顶', async () => {
+        await window.desktop.clipPin(it.id, !it.pinned).catch(() => {})
+        clipLoad()
+      }))
+      ops.appendChild(clipOp('×', '删除这条', async () => {
+        await window.desktop.clipRemove(it.id).catch(() => {})
+        clipLoad()
+      }))
+      row.addEventListener('click', async () => {
+        if (clipUi.busy) return
+        clipUi.busy = true
+        try {
+          const r = await window.desktop.clipCopy(it.id)
+          if (r && r.ok) { toast('已复制图片'); panel.close() } else toast('图片文件已不存在')
+        } catch { toast('复制失败') }
+        clipUi.busy = false
+      })
+    } else if (it.kind === 'file') {
+      row.appendChild(el('div', 'clip-thumb', 'F'))
+      const main = el('div', 'clip-main')
+      const count = (it.paths && it.paths.length) || 1
+      main.appendChild(el('div', 'clip-name', (it.path || '').split('\\').pop() + (count > 1 ? '  等 ' + count + ' 个文件' : '')))
+      main.appendChild(el('div', 'clip-meta', it.path))
+      row.appendChild(main)
+      row.title = it.path
+      ops.appendChild(clipOp('↧', count > 1 ? '全部加入文件暂存架' : '加入文件暂存架', async () => {
+        const r = await window.desktop.clipToShelf(it.id).catch(() => null)
+        toast(r && r.ok ? '已加入暂存架' + (r.added > 1 ? '（' + r.added + ' 个）' : '') : '文件已不存在')
+        await clipShelfRefresh(); cloudRefreshBadge(); clipRender()
+      }))
+      ops.appendChild(clipOp('×', '删除这条', async () => {
+        await window.desktop.clipRemove(it.id).catch(() => {})
+        clipLoad()
+      }))
+    } else {
+      // 文件暂存架条目：可拖出到微信 / 邮件；移除不删原文件
+      const t = shelfType(it.name || '')
+      const thumb = el('div', 'clip-thumb', t.label.charAt(0))
+      thumb.style.color = t.color
+      row.appendChild(thumb)
+      const main = el('div', 'clip-main')
+      main.appendChild(el('div', 'clip-name', it.name || ''))
+      main.appendChild(el('div', 'clip-meta', '暂存 · ' + t.label + (it.size ? ' · ' + fmtSize(it.size) : '') + ' · 可拖出'))
+      row.appendChild(main)
+      row.title = it.path
+      row.draggable = true
+      row.addEventListener('dragstart', (e) => {
+        e.stopPropagation()
+        try { e.dataTransfer.setData('text/plain', it.path) } catch {}
+        window.desktop.shelfDragOut(it.path)
+      })
+      row.addEventListener('dblclick', () => window.desktop.launch(it.path))
+      ops.appendChild(clipOp('↗', '打开', () => window.desktop.launch(it.path)))
+      ops.appendChild(clipOp('×', '从暂存架移除（不删原文件）', () => {
+        cloud.shelf = cloud.shelf.filter((x) => x.path !== it.path)
+        cloudShelfSave(); cloudRefreshBadge(); clipRender()
+      }))
+    }
+    row.appendChild(ops)
+    host.appendChild(row)
+  }
+}
+
+// 暂存架以主进程 settings.json 为准：主进程（如「复制过的文件加入暂存架」）改过之后要重新读一次
+async function clipShelfRefresh() {
+  try { const s = await window.desktop.settingsGet(); if (s) state.settings = s } catch {}
+  cloudShelfLoad()
+}
+
+// 打开面板：重新读历史、搜索框聚焦（输入法在壳窗口内可用）
+async function clipPanelOpen() {
+  await clipShelfRefresh()
+  clipLoad()
+  const input = $('#clip-search')
+  if (input) { input.value = ''; setTimeout(() => { try { input.focus() } catch {} }, 60) }
+}
+
+function clipFileDropPath(f) {
+  try { return (window.desktop.pathForFile && window.desktop.pathForFile(f)) || f.path || '' } catch { return '' }
+}
+
+// 文件拖进面板 → 加入文件暂存架（只记路径，不复制）
+function bindClipDrop() {
+  const box = $('#clip')
+  box.addEventListener('dragover', (e) => {
+    let types = []
+    try { types = Array.from(e.dataTransfer.types || []) } catch {}
+    if (!types.includes('Files')) return
+    e.preventDefault()
+    e.stopPropagation()
+    e.dataTransfer.dropEffect = 'copy'
+    box.classList.add('drop')
+  })
+  box.addEventListener('dragleave', (e) => {
+    if (e.relatedTarget && box.contains(e.relatedTarget)) return
+    box.classList.remove('drop')
+  })
+  box.addEventListener('drop', (e) => {
+    box.classList.remove('drop')
+    const files = Array.from((e.dataTransfer && e.dataTransfer.files) || [])
+    if (!files.length) return
+    e.preventDefault()
+    e.stopPropagation()
+    let added = 0
+    for (const f of files) {
+      const p = clipFileDropPath(f)
+      if (!p || cloud.shelf.some((x) => x.path === p)) continue
+      cloud.shelf.push({ path: p, name: f.name || p.split('\\').pop(), size: f.size || 0 })
+      added++
+    }
+    cloudShelfSave()
+    cloudRefreshBadge()
+    clipUi.tab = 'file'
+    clipTabsSync()
+    clipRender()
+    toast(added ? '已暂存 ' + added + ' 个文件' : '已在暂存架中')
+  })
+}
+
+function clipTabsSync() {
+  document.querySelectorAll('#clip-tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === clipUi.tab))
+}
+
+function bindClip() {
+  const input = $('#clip-search')
+  const box = $('#clip')
+  if (!input || !box) return
+  let timer = 0
+  input.addEventListener('input', () => {
+    clearTimeout(timer)
+    timer = setTimeout(clipRender, 90)
+  })
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); panel.close() }
+  })
+  document.querySelectorAll('#clip-tabs button').forEach((b) => {
+    b.addEventListener('click', () => { clipUi.tab = b.dataset.tab || 'all'; clipTabsSync(); clipRender() })
+  })
+  $('#clip-close').addEventListener('click', () => panel.close())
+  $('#clip-clear').addEventListener('click', async () => {
+    await window.desktop.clipClear().catch(() => {})
+    clipLoad()
+    toast('已清空未置顶的历史')
+  })
+  bindClipDrop()
+  // 左缘悬停：指针贴着屏幕最左侧停留 500ms 且没有面板打开 → 滑出中转站（桌面可见时才收得到指针事件）
+  const hover = { x: 0, y: 0, t: 0, timer: 0 }
+  const cancel = () => { clearTimeout(hover.timer); hover.t = 0 }
+  document.addEventListener('pointermove', (e) => {
+    if (panel.current || pal.open) { cancel(); return }
+    if (e.clientX > 3) { cancel(); return }
+    hover.x = e.clientX; hover.y = e.clientY
+    if (!hover.t) {
+      hover.t = performance.now()
+      clearTimeout(hover.timer)
+      hover.timer = setTimeout(() => {
+        if (!panel.current && hover.t && performance.now() - hover.t >= 500) panel.open('clip')
+        hover.t = 0
+      }, 520)
+    }
+  })
+  document.addEventListener('mouseleave', cancel)
+  if (window.desktop.onClipOpen) window.desktop.onClipOpen(() => { clipUi.tab = 'all'; clipTabsSync(); panel.open('clip') })
 }
 
 function bindPalette() {
@@ -3941,7 +4227,8 @@ async function boot() {
       e.stopPropagation()
       let added = 0
       for (const f of files) {
-        const p = f.path || ''
+        // Electron 32+ 移除了 File.path，统一经 preload 的 webUtils 取真实路径
+        const p = clipFileDropPath(f)
         if (!p || cloud.shelf.some((x) => x.path === p)) continue
         cloud.shelf.push({ path: p, name: f.name || p.split('\\').pop(), size: f.size || 0, fresh: true })
         added++
@@ -3991,6 +4278,7 @@ async function boot() {
   panel.init()
   bindSearch()
   bindPalette()
+  bindClip()
 
   // 读取设置（拖拽排序 / 手动归组）
   try {

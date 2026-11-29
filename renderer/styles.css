@@ -723,6 +723,66 @@ body[data-widget-theme="clear"] .widget { background: rgba(255, 255, 255, 0.04);
 }
 .sheet.open { transform: translate(0, 0) !important; }
 
+/* ── 中转站（左侧抽屉）：剪贴板历史 + 文件暂存 ─────────── */
+.sheet-left {
+  top: 0; left: 0; bottom: 0; width: 420px;
+  border-radius: 0 var(--radius) var(--radius) 0;
+  transform: translateX(-102%);
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 14px 20px 14px 30px;
+  overflow: hidden;
+}
+.clip-head { display: flex; align-items: center; gap: 12px; padding: 6px 0 4px; }
+#clip-search {
+  flex: 1; min-width: 0; height: 34px;
+  border-radius: 999px; border: 1px solid var(--stroke);
+  background: rgba(255, 255, 255, 0.07); color: var(--text);
+  padding: 0 16px; font-size: 13px; font-family: var(--font); outline: none;
+}
+#clip-search::placeholder { color: rgba(255, 255, 255, 0.4); }
+.clip-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.clip-tabs button {
+  border: 1px solid transparent; background: transparent; color: var(--text-dim);
+  font-family: var(--font); font-size: 12px; padding: 5px 12px; border-radius: 999px; cursor: pointer;
+}
+.clip-tabs button:hover { background: rgba(255, 255, 255, 0.08); color: var(--text); }
+.clip-tabs button.on { background: rgba(255, 255, 255, 0.14); border-color: var(--stroke); color: var(--text); }
+.clip-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px; }
+.clip-empty { padding: 40px 10px; text-align: center; color: var(--text-faint); font-size: 13px; line-height: 1.8; }
+.clip-item {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 9px 10px; border-radius: 14px; cursor: pointer;
+  background: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: background .15s;
+}
+.clip-item:hover { background: rgba(255, 255, 255, 0.14); }
+.clip-item.pinned { border-color: rgba(255, 214, 120, 0.45); }
+.clip-thumb {
+  flex: 0 0 auto; width: 52px; height: 52px; border-radius: 10px; overflow: hidden;
+  display: grid; place-items: center; font-size: 12px; color: var(--text-dim);
+  background: rgba(255, 255, 255, 0.08);
+}
+.clip-thumb img { width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+.clip-thumb.wide { width: 96px; }
+.clip-main { flex: 1; min-width: 0; }
+.clip-text {
+  font-size: 13px; line-height: 1.45; color: var(--text); word-break: break-all;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  white-space: pre-wrap;
+}
+.clip-name { font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clip-meta { margin-top: 3px; font-size: 11px; color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clip-ops { flex: 0 0 auto; display: flex; gap: 2px; opacity: 0; }
+.clip-item:hover .clip-ops { opacity: 1; }
+.clip-ops button {
+  width: 26px; height: 26px; border: 0; border-radius: 8px; cursor: pointer;
+  background: transparent; color: var(--text-dim); font-size: 13px;
+}
+.clip-ops button:hover { background: rgba(255, 255, 255, 0.16); color: var(--text); }
+.clip-foot { display: flex; align-items: center; gap: 10px; font-size: 11px; color: var(--text-faint); }
+.clip-foot .sheet-close { margin-left: auto; }
+#clip.drop { border-color: rgba(120, 200, 255, 0.6); }
+
 /* ── 抽屉一：应用 ───────────────────────────────────── */
 .sheet-head { display: flex; align-items: center; gap: 16px; padding: 6px 0 14px; }
 .sheet-title { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; }
