@@ -321,7 +321,7 @@ function callOnceSync(action, outFile) {
 }
 
 /** 订阅前台窗口类名变化（替代 shellctl.ps1 fgwatch，省掉一个常驻 PowerShell） */
-function subscribeForeground(onChange) {
+function subscribeForeground(onChange, shellHwnd) {
   fgListener = onChange
   const connect = () => {
     if (!enabled || fgSocket) return
@@ -333,7 +333,10 @@ function subscribeForeground(onChange) {
       socket.setEncoding('utf8')
       socket.on('connect', () => {
         seq += 1
-        socket.write(JSON.stringify({ id: seq, cmd: 'fgwatch' }) + '\n')
+        // shell：壳窗口句柄（可选）。助手据此标出前台窗口和壳是否在同一块显示器（全屏休眠用）
+        const msg = { id: seq, cmd: 'fgwatch' }
+        if (shellHwnd) msg.shell = shellHwnd
+        socket.write(JSON.stringify(msg) + '\n')
       })
       socket.on('data', (chunk) => {
         buffer += chunk
@@ -348,7 +351,14 @@ function subscribeForeground(onChange) {
           if (!ready && msg.ok === true) { ready = true; continue }
           if (msg.event === 'foreground' && typeof msg.cls === 'string' && fgListener) {
             // hwnd 由助手随事件推送（旧版助手没有 → 0，主进程退回 win.isFocused() 判定）
-            try { fgListener(msg.cls, Number.isFinite(msg.hwnd) ? msg.hwnd : 0) } catch {}
+            // info 同理（旧版助手没有 → null，主进程按「没盖住」处理）：
+            //   fs = 前台窗口整屏盖住自己所在的显示器；sameMon = 它和壳在同一块显示器
+            // 矩形在助手坐标系里被 DPI 虚拟化过，判定必须由助手做，这里只透传结论
+            let info = null
+            if (msg.fs === true || msg.fs === false) {
+              info = { fs: msg.fs === true, sameMon: msg.sameMon !== false }
+            }
+            try { fgListener(msg.cls, Number.isFinite(msg.hwnd) ? msg.hwnd : 0, info) } catch {}
           }
         }
       })

@@ -457,10 +457,13 @@ namespace DesktopShell
         private static void StreamForeground(StreamWriter writer, NamedPipeServerStream pipe, string line)
         {
             int id = 0;
+            // shell：壳窗口句柄（可选）。带上后助手会标出「前台窗口和壳是否在同一块显示器」
+            long shellHwnd = 0;
             try
             {
                 Dictionary<string, object> req = Json.Deserialize<Dictionary<string, object>>(line);
                 if (req != null && req.ContainsKey("id") && req["id"] != null) id = Convert.ToInt32(req["id"]);
+                if (req != null && req.ContainsKey("shell") && req["shell"] != null) shellHwnd = Convert.ToInt64(req["shell"]);
             }
             catch { }
             Log("fgwatch subscribed");
@@ -492,11 +495,20 @@ namespace DesktopShell
                     lastHwnd = fgHwnd.ToInt64();
                     try
                     {
+                        // rect：前台窗口矩形（助手坐标系）。fs：它是否整屏盖住自己所在的显示器；
+                        // sameMon：它和壳是否在同一块显示器。
+                        // 主进程用 fs + sameMon 判断全屏游戏 / 视频时让壳休眠。
+                        // 注意：助手不是 DPI 感知进程，矩形被系统按缩放比虚拟化过，不能拿到主进程去比物理像素，
+                        // 所以「窗口 vs 显示器」的比较必须在这里做（同一个坐标系）。
+                        Dictionary<string, object> fg = Foreground.FullscreenOf(fgHwnd, shellHwnd);
                         writer.WriteLine(Json.Serialize(new Dictionary<string, object>
                         {
                             { "event", "foreground" },
                             { "cls", cls },
-                            { "hwnd", lastHwnd }
+                            { "hwnd", lastHwnd },
+                            { "rect", fg["rect"] },
+                            { "fs", fg["fs"] },
+                            { "sameMon", fg["sameMon"] }
                         }));
                     }
                     catch
@@ -788,6 +800,86 @@ namespace DesktopShell
         internal static Dictionary<string, object> Snapshot()
         {
             return new Dictionary<string, object> { { "cls", ClassName() } };
+        }
+
+        private struct FGRECT { public int L; public int T; public int R; public int B; }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr h, out FGRECT r);
+
+        /// <summary>前台窗口矩形（物理像素）。取不到时全为 0，主进程按「没盖住」处理，不会误休眠。</summary>
+        internal static Dictionary<string, object> RectOf(IntPtr h)
+        {
+            FGRECT r;
+            if (h == IntPtr.Zero || !GetWindowRect(h, out r))
+            {
+                return new Dictionary<string, object> { { "x", 0 }, { "y", 0 }, { "w", 0 }, { "h", 0 } };
+            }
+            return new Dictionary<string, object>
+            {
+                { "x", r.L }, { "y", r.T }, { "w", r.R - r.L }, { "h", r.B - r.T }
+            };
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FGRECTS { public int L; public int T; public int R; public int B; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MONITORINFO
+        {
+            public int cbSize;
+            public FGRECTS rcMonitor;
+            public FGRECTS rcWork;
+            public uint dwFlags;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+        /// <summary>前台窗口是否整屏盖住自己所在的显示器，以及它和壳是否在同一块显示器。
+        /// 全在助手自己的坐标系里比较（窗口矩形 vs 显示器矩形），不受 DPI 虚拟化影响。
+        /// 任何一步取不到都按「没盖住」处理。</summary>
+        internal static Dictionary<string, object> FullscreenOf(IntPtr h, long shellHwnd)
+        {
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            result["rect"] = RectOf(h);
+            bool fs = false;
+            bool sameMon = true;
+            try
+            {
+                IntPtr mon = MonitorFromWindow(h, 2 /* MONITOR_DEFAULTTONEAREST */);
+                MONITORINFO mi = new MONITORINFO();
+                mi.cbSize = Marshal.SizeOf(mi);
+                if (mon != IntPtr.Zero && h != IntPtr.Zero && GetMonitorInfo(mon, ref mi) && mi.rcMonitor.R > mi.rcMonitor.L)
+                {
+                    FGRECT r;
+                    if (GetWindowRect(h, out r))
+                    {
+                        // 最大化的窗口四周会多出一圈边框（负坐标），所以是「不小于显示器」而不是「相等」
+                        fs = r.L <= mi.rcMonitor.L && r.T <= mi.rcMonitor.T && r.R >= mi.rcMonitor.R && r.B >= mi.rcMonitor.B;
+                    }
+                    if (shellHwnd != 0)
+                    {
+                        IntPtr shellMon = MonitorFromWindow(new IntPtr(shellHwnd), 2);
+                        sameMon = shellMon == IntPtr.Zero || shellMon == mon;
+                    }
+                }
+                else
+                {
+                    sameMon = false;
+                }
+            }
+            catch
+            {
+                fs = false;
+                sameMon = false;
+            }
+            result["fs"] = fs;
+            result["sameMon"] = sameMon;
+            return result;
         }
 
         [DllImport("user32.dll")]

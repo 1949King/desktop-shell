@@ -82,6 +82,8 @@ contextBridge.exposeInMainWorld('desktop', {
   onClipOpen: (cb) => ipcRenderer.on('clip:open', () => cb()),
   // 多屏布局记忆：显示器插拔 / 分辨率变化后主进程通知渲染层恢复布局
   onDisplayChanged: (cb) => ipcRenderer.on('display:changed', (_e, info) => cb(info)),
+  // 全屏休眠：前台应用整屏盖住桌面时主进程下发 true，离开时 false
+  onShellSleep: (cb) => ipcRenderer.on('shell:sleep', (_e, on) => cb(on)),
   // 拖拽进来的文件取真实路径（Electron 32+ 移除了 File.path）
   pathForFile: (file) => { try { return webUtils.getPathForFile(file) || '' } catch { return '' } },
   procTop: (n) => ipcRenderer.invoke('proc:top', n),

@@ -576,9 +576,32 @@ function isShellForeground(hwnd) {
   return win.isFocused()
 }
 
+// ── 全屏休眠：前台应用整屏盖住壳所在的显示器（全屏游戏 / 视频）时，让渲染层停掉轮询与动画 ──
+// 灵动岛 / 挂件都是壳窗口的一部分，被盖住时本来就看不见，这里省的是后台开销。
+// 判定由助手完成并随前台事件给出：info.fs = 前台窗口整屏盖住自己所在的显示器，
+// info.sameMon = 它和壳在同一块显示器（助手坐标系被 DPI 虚拟化过，矩形不能拿到这里比）。
+// 桌面窗口（Progman / WorkerW）自身就是整屏的，必须排除，否则一回桌面就休眠。
+let shellSleeping = false
+function updateFullscreenSleep(cls, hwnd, info) {
+  const covered = !!(info && info.fs && info.sameMon && !DESKTOP_PEEK_CLASSES.includes(cls) && !isShellForeground(hwnd))
+  if (covered === shellSleeping) return
+  shellSleeping = covered
+  bootLog('fullscreen sleep: ' + (covered ? 'on' : 'off') + ' (fg=' + cls + ')')
+  try { if (win && !win.isDestroyed()) win.webContents.send('shell:sleep', covered) } catch {}
+}
+
+/** 壳窗口句柄：订阅前台事件时带给助手，用来判断前台窗口和壳是否在同一块显示器 */
+function shellHwndForHelper() {
+  try {
+    if (win && !win.isDestroyed()) return Number(win.getNativeWindowHandle().readBigInt64LE(0))
+  } catch {}
+  return 0
+}
+
 /** 前台窗口类名变化：识别系统「显示桌面」的开始与结束 */
-function handleForegroundClass(cls, hwnd) {
+function handleForegroundClass(cls, hwnd, info) {
   if (quitting) return
+  updateFullscreenSleep(cls, hwnd, info)
   // 崩溃兜底态：壳是主动退回后台的，前台窗口变化（包括桌面窗口）不能再触发任何抬升 / 重建
   if (nativeFallbackActive) return
   // 前台是壳自己（repairShellSurface 的 restore() 会激活壳）→ 属自激变化，不参与 peek 判定。
@@ -727,12 +750,12 @@ function startForegroundWatcher() {
   if (fgWatcher || fgWatcherStopped) return
   if (desktopService.isEnabled()) {
     let gotClass = false
-    desktopService.subscribeForeground((cls, hwnd) => {
+    desktopService.subscribeForeground((cls, hwnd, info) => {
       // 首个事件留痕：排查「进桌面壳没反应」时，用它区分「事件没送到」与「主进程判定没过」
       if (!gotClass) bootLog('fgwatch: first event cls=' + cls + ' hwnd=' + hwnd)
       gotClass = true
-      handleForegroundClass(cls, hwnd)
-    })
+      handleForegroundClass(cls, hwnd, info)
+    }, shellHwndForHelper())
     bootLog('fgwatch: subscribed via helper')
     // helper 订阅迟迟没有首帧时回退 PowerShell，保证「显示桌面」识别不失效
     setTimeout(() => {

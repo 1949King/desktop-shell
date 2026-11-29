@@ -492,6 +492,12 @@ body.wall-transparent * { backdrop-filter: none !important; }
 .widget-free { position: fixed; width: 298px; z-index: 13; animation: none; }
 .widget-free.widget-moving { z-index: 80; opacity: .92; box-shadow: 0 22px 54px rgba(0, 0, 0, 0.45); }
 
+/* 全屏休眠（前台应用整屏盖住桌面）：暂停常驻动画，省 GPU；离开全屏自动恢复 */
+body.shell-sleeping .fluid-cloud,
+body.shell-sleeping .fluid-cloud *,
+body.shell-sleeping .widget,
+body.shell-sleeping .widget * { animation-play-state: paused !important; }
+
 /* 播放器卡片 */
 .wg-media { display: flex; gap: 12px; align-items: center; }
 .wg-cover {

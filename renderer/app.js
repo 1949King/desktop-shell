@@ -362,6 +362,33 @@ async function clampIconPosToViewport(vw, vh) {
   return true
 }
 
+/** 系统 / 进程卡片刷新（定时器与「休眠醒来」共用） */
+function refreshDynamicWidgets() {
+  document.querySelectorAll('.widget').forEach((card) => {
+    const id = card.dataset.id
+    const w = widgets.list.find((x) => x.id === id)
+    if (!w) return
+    const body = card.querySelector('.wg-body')
+    if (!body) return
+    if (w.kind === 'system') renderSystemWidget(body)
+    else if (w.kind === 'process') renderProcessWidget(body)
+  })
+}
+
+/* ── 全屏休眠：前台应用（全屏游戏 / 视频）整屏盖住桌面时，停掉轮询与动画 ──
+   主进程通过 shell:sleep 下发开 / 关；醒来后立即补刷一次，画面不滞后 */
+const sleep = { on: false }
+function setShellSleep(on) {
+  on = !!on
+  if (sleep.on === on) return
+  sleep.on = on
+  document.body.classList.toggle('shell-sleeping', on)
+  if (on) return
+  refreshStats()
+  refreshDynamicWidgets()
+  scheduleMediaPoll(0)
+}
+
 /** 主显示器变了（插拔 / 分辨率 / 缩放）：有记录就按记录重排，否则把越界图标夹回屏内 */
 async function applyDisplayLayout(info) {
   const vw = Math.round(info.width / info.scaleFactor)
@@ -1988,6 +2015,7 @@ function cloudLyricIndex() {
 
 /* 收起单行歌词 / 展开三行歌词（参考岛仔顶 dock 单行歌词） */
 function cloudLyricTick(force) {
+  if (sleep.on) return // 全屏休眠中不走字
   const m = cloud.media
   if (!m || !m.hasMedia) return
   const el0 = $('#fluid-cloud')
@@ -2085,6 +2113,8 @@ let mediaPlaying = false
 function scheduleMediaPoll(delay) {
   clearTimeout(mediaPollTimer)
   mediaPollTimer = setTimeout(async () => {
+    // 全屏休眠中不起 PowerShell，只留一个轻量定时器等醒来
+    if (sleep.on) { scheduleMediaPoll(2000); return }
     if (mediaPollBusy) { scheduleMediaPoll(1000); return }
     mediaPollBusy = true
     try { await pollMedia() } catch {} finally { mediaPollBusy = false }
@@ -4305,16 +4335,8 @@ async function boot() {
   clearInterval(cloud.pollTimer)
   setInterval(cloudProgressTick, 1000) // 音乐进度 1s 插值（平滑进度条 + 时间文本）
   setInterval(() => {
-    // 系统 / 进程卡片定时刷新（其他卡片不重绘，避免闪烁）
-    document.querySelectorAll('.widget').forEach((card) => {
-      const id = card.dataset.id
-      const w = widgets.list.find((x) => x.id === id)
-      if (!w) return
-      const body = card.querySelector('.wg-body')
-      if (!body) return
-      if (w.kind === 'system') renderSystemWidget(body)
-      else if (w.kind === 'process') renderProcessWidget(body)
-    })
+    // 系统 / 进程卡片定时刷新（其他卡片不重绘，避免闪烁）；全屏休眠中不刷
+    if (!sleep.on) refreshDynamicWidgets()
   }, 5000)
   // 天气每 10 分钟刷新一次
   setInterval(() => {
@@ -4402,7 +4424,9 @@ async function boot() {
   refreshStats()
   refreshRecent()
   refreshNotifications()
-  setInterval(refreshStats, 5000)
+  setInterval(() => {
+    if (!sleep.on) refreshStats()
+  }, 5000)
   setInterval(() => {
     if (panel.current === 'shade') { refreshRecent(); refreshNotifications() }
   }, 30000)
@@ -4431,6 +4455,10 @@ async function boot() {
   bindClip()
   try {
     window.desktop.onDisplayChanged((info) => { applyDisplayLayout(info).catch(() => {}) })
+  } catch {}
+  // 全屏休眠：前台应用整屏盖住桌面 → 停轮询与动画
+  try {
+    window.desktop.onShellSleep((on) => setShellSleep(on))
   } catch {}
   // 读取设置（拖拽排序 / 手动归组）
   try {
