@@ -488,6 +488,10 @@ body.wall-transparent * { backdrop-filter: none !important; }
 }
 .wg-tool:hover { background: rgba(255, 255, 255, 0.2); color: var(--text); }
 
+/* 自由摆放的卡片：脱离右侧卡片栏，固定在桌面任意位置（位置由 app.js placeFreeWidget 写入） */
+.widget-free { position: fixed; width: 298px; z-index: 13; animation: none; }
+.widget-free.widget-moving { z-index: 80; opacity: .92; box-shadow: 0 22px 54px rgba(0, 0, 0, 0.45); }
+
 /* 播放器卡片 */
 .wg-media { display: flex; gap: 12px; align-items: center; }
 .wg-cover {

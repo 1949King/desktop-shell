@@ -371,6 +371,8 @@ async function applyDisplayLayout(info) {
     if (s) state.settings = s
   } catch {}
   if (info.restored) await renderDesktopIcons()
+  // 自由摆放的卡片按比例落位并夹回新屏内（列里的卡片不受影响）
+  renderWidgets()
   await clampIconPosToViewport(vw, vh)
   // 灵动岛展开宽度与瀑布流列数随视口重算（resize 事件也会触发，这里补一次保证顺序在铺满之后）
   cloudFit()
@@ -2401,6 +2403,73 @@ function widgetRemove(id) {
   renderWidgets()
 }
 
+/* ── 卡片自由摆放 ───────────────────────────────────────
+   按住标题栏把手拖到桌面任意位置；位置按「占屏幕宽 / 高的比例」保存（w.pos.fx / fy），
+   换分辨率 / 换屏幕后比例不变，再由 placeFreeWidget 夹回屏内；拖回右侧卡片栏松手 = 归位。 */
+function placeFreeWidget(card, w) {
+  if (!w.pos || typeof w.pos.fx !== 'number' || typeof w.pos.fy !== 'number') return
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  card.classList.add('widget-free')
+  // 先按比例落位量出尺寸，再夹到屏内（右 / 下不出屏，四周留 8px）
+  card.style.left = Math.round(w.pos.fx * vw) + 'px'
+  card.style.top = Math.round(w.pos.fy * vh) + 'px'
+  const width = card.offsetWidth
+  const height = card.offsetHeight
+  card.style.left = Math.max(8, Math.min(Math.round(w.pos.fx * vw), vw - width - 8)) + 'px'
+  card.style.top = Math.max(8, Math.min(Math.round(w.pos.fy * vh), vh - height - 8)) + 'px'
+}
+
+function makeWidgetMovable(card, w, tools) {
+  const handle = el('button', 'wg-tool', '✥')
+  handle.title = '拖动移动位置（拖回右侧卡片栏松手 = 归位）'
+  handle.style.cursor = 'move'
+  // 把手在可排序的标题栏里：拦掉原生拖拽，只走下面的 pointer 自由拖动
+  handle.addEventListener('dragstart', (e) => e.preventDefault())
+  handle.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return
+    e.stopPropagation()
+    e.preventDefault()
+    const host = $('#widgets')
+    const r = card.getBoundingClientRect()
+    const offX = e.clientX - r.left
+    const offY = e.clientY - r.top
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    // 先按当前位置切成固定定位再拖，卡片不会跳
+    card.classList.add('widget-free', 'widget-moving')
+    card.style.width = r.width + 'px'
+    card.style.left = r.left + 'px'
+    card.style.top = r.top + 'px'
+    let lastX = r.left
+    let lastY = r.top
+    const onMove = (ev) => {
+      lastX = Math.max(0, Math.min(ev.clientX - offX, vw - r.width))
+      lastY = Math.max(0, Math.min(ev.clientY - offY, vh - r.height))
+      card.style.left = lastX + 'px'
+      card.style.top = lastY + 'px'
+    }
+    const finish = (ev) => {
+      handle.removeEventListener('pointermove', onMove)
+      handle.removeEventListener('pointerup', finish)
+      handle.removeEventListener('pointercancel', finish)
+      card.classList.remove('widget-moving')
+      // 松手点落在卡片栏里 → 归位（回右侧纵向流）；否则记下当前位置
+      const hr = host ? host.getBoundingClientRect() : null
+      const inColumn = !!hr && ev.clientX >= hr.left && ev.clientX <= hr.right && ev.clientY >= hr.top && ev.clientY <= hr.bottom
+      if (inColumn) delete w.pos
+      else w.pos = { fx: +(lastX / vw).toFixed(4), fy: +(lastY / vh).toFixed(4) }
+      widgetSave()
+      renderWidgets()
+    }
+    try { handle.setPointerCapture(e.pointerId) } catch {}
+    handle.addEventListener('pointermove', onMove)
+    handle.addEventListener('pointerup', finish)
+    handle.addEventListener('pointercancel', finish)
+  })
+  tools.appendChild(handle)
+}
+
 function renderWidgets() {
   const host = $('#widgets')
   if (!host) return
@@ -2451,6 +2520,8 @@ function renderWidgets() {
     del.title = '移除卡片'
     del.addEventListener('click', (ev) => { ev.stopPropagation(); widgetRemove(w.id) })
     tools.appendChild(del)
+    // 卡片自由摆放：把手放在删除按钮左边
+    makeWidgetMovable(card, w, tools)
     head.appendChild(tools)
     card.appendChild(head)
 
@@ -2466,6 +2537,33 @@ function renderWidgets() {
     else if (w.kind === 'system') renderSystemWidget(body)
     else if (w.kind === 'process') renderProcessWidget(body)
     else if (w.kind === 'note') renderNoteWidget(body, w)
+    // 已自由摆放的卡片：内容渲染完再按比例落位并夹回屏内（提前量高度会量到空卡片）
+    placeFreeWidget(card, w)
+  }
+  // 天气 / 系统状态等卡片的内容是异步填充的，刚渲染完时还偏矮；稍后再夹一次兜底
+  requestAnimationFrame(clampFreeWidgets)
+  setTimeout(clampFreeWidgets, 400)
+}
+
+/** 把所有自由摆放的卡片夹回屏内（只改显示位置，不改保存的比例；正在拖的不动） */
+function clampFreeWidgets() {
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  for (const card of document.querySelectorAll('#widgets .widget-free')) {
+    if (card.classList.contains('widget-moving')) continue
+    const r = card.getBoundingClientRect()
+    let left = r.left
+    let top = r.top
+    if (r.right > vw - 8) left = vw - 8 - r.width
+    if (r.bottom > vh - 8) top = vh - 8 - r.height
+    if (r.left < 8) left = 8
+    if (r.top < 8) top = 8
+    left = Math.max(8, Math.round(left))
+    top = Math.max(8, Math.round(top))
+    if (left !== Math.round(r.left) || top !== Math.round(r.top)) {
+      card.style.left = left + 'px'
+      card.style.top = top + 'px'
+    }
   }
 }
 
