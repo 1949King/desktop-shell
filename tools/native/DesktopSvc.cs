@@ -1187,12 +1187,17 @@ namespace DesktopShell
         internal static Dictionary<string, object> RecoverAtLogon(string dir)
         {
             SessionState state = Read(dir);
-            bool owned = state.owned && state.hidden;
             bool stale = IsFromPreviousLogon(state.updated);
+            // 以「此刻图标是否真的被隐藏」为准，不再只信 owned：
+            // 助手不可用时壳会退回 PowerShell 隐藏图标，那条路径不写 helper-state，
+            // 于是 owned=false / hidden=false 但注册表 HideIcons=1，只靠 owned 会漏还原（实测开机空桌面）。
+            // 本命令只由壳自己登记的 RunOnce 在登录时调用，stale 保证不会误动同一轮登录内新隐藏的状态。
+            bool hiddenNow = false;
+            try { hiddenNow = Convert.ToBoolean(Icons.Snapshot()["hidden"]); } catch { }
             bool restored = false;
-            if (owned && stale)
+            if (stale && hiddenNow)
             {
-                Program.Log("recover at logon: icons left hidden by previous logon, restoring");
+                Program.Log("recover at logon: icons left hidden by previous logon, restoring (owned=" + state.owned + ", hiddenNow=" + hiddenNow + ")");
                 Icons.SetVisible(true);
                 Thread.Sleep(60);
                 state.owned = false;
@@ -1202,7 +1207,7 @@ namespace DesktopShell
             }
             else
             {
-                Program.Log("recover at logon: nothing to restore (owned=" + owned + ", stale=" + stale + ")");
+                Program.Log("recover at logon: nothing to restore (stale=" + stale + ", hiddenNow=" + hiddenNow + ")");
             }
             Dictionary<string, object> result = new Dictionary<string, object>();
             result["ok"] = true;

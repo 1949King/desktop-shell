@@ -576,6 +576,8 @@ function isShellForeground(hwnd) {
 /** 前台窗口类名变化：识别系统「显示桌面」的开始与结束 */
 function handleForegroundClass(cls, hwnd) {
   if (quitting) return
+  // 崩溃兜底态：壳是主动退回后台的，前台窗口变化（包括桌面窗口）不能再触发任何抬升 / 重建
+  if (nativeFallbackActive) return
   // 前台是壳自己（repairShellSurface 的 restore() 会激活壳）→ 属自激变化，不参与 peek 判定。
   // 否则「minimize→restore」与 fgwatch 构成反馈环：restore 把前台交给壳→被误判 peek end→
   // 再修复→sink 把壳压到桌面层下→前台又回 Progman→再 enter，壳在桌面层上下振荡→空白桌面闪烁。
@@ -616,6 +618,7 @@ function handleForegroundClass(cls, hwnd) {
  *  只有用户主动隐藏了壳（Ctrl+Alt+D / 托盘）时，才展示原生桌面。 */
 function enterDesktopPeek(source) {
   if (quitting) return
+  if (nativeFallbackActive) return
   if (desktopPeekActive) return
   desktopPeekActive = true
   peekShellRepaired = false
@@ -1620,6 +1623,60 @@ function lunarDay(year, month, day) {
 let win = null
 let tray = null
 
+// ── 兜底：界面层救不回来时退回原生桌面 ────────────────────────────────
+// 触发：渲染层 60s 内连续崩溃 RENDER_FALLBACK_STREAK 次，或页面加载失败。
+// 做法：壳退到后台（与用户主动「隐藏桌面」同一条路，原生图标由既有 hide 路径还回去），
+// 系统任务栏也一并还回；托盘 / Ctrl+Alt+D 仍可把壳叫回来。绝不把用户留在全屏空白里。
+const RENDER_FALLBACK_STREAK = 3
+const RENDER_FALLBACK_RETRY_MS = 60000
+let nativeFallbackActive = false
+// 兜底期间页面已在后台重载成功：用户下次唤回时不必再重载
+let nativeFallbackPageReady = false
+let nativeFallbackTimer = 0
+
+/** 兜底期间延后在后台重载一次，加载成功只标记就绪，仍保持原生桌面直到用户主动打开 */
+function scheduleFallbackRetry() {
+  clearTimeout(nativeFallbackTimer)
+  nativeFallbackTimer = setTimeout(() => {
+    if (quitting || !win || win.isDestroyed() || !nativeFallbackActive) return
+    bootLog('fallback: background reload')
+    try { win.reload() } catch {}
+  }, RENDER_FALLBACK_RETRY_MS)
+}
+
+function enterNativeFallback(reason) {
+  if (nativeFallbackActive || quitting) return
+  nativeFallbackActive = true
+  const wasVisible = !!(win && !win.isDestroyed() && win.isVisible())
+  bootLog('fallback: enter native desktop (' + reason + ', visible=' + wasVisible + ')')
+  // 兜底期间把「显示桌面」识别状态清零：否则前台窗口监听会把刚隐藏的壳又拉回来
+  desktopPeekActive = false
+  peekShellRepaired = false
+  peekDesktopLowered = false
+  try {
+    if (win && !win.isDestroyed()) {
+      win.setAlwaysOnTop(false)
+      shellHiddenByUser = true
+      win.hide()
+    }
+  } catch (e) {
+    bootLog('fallback: hide window failed: ' + ((e && e.message) || e))
+  }
+  // 沉浸态下系统任务栏是被壳藏掉的，兜底期间必须还回，否则用户既没有图标也没有任务栏
+  try { if (taskbarHidden) syncTaskbarHidden(false) } catch {}
+  if (wasVisible && tray) {
+    try {
+      tray.displayBalloon({
+        iconType: 'warning',
+        title: '桌面外壳已暂时退到后台',
+        content: '界面连续出错，已为你还原原生桌面。点击托盘图标或按 Ctrl+Alt+D 可重新打开。',
+      })
+    } catch {}
+  }
+  // 延后在后台重载一次：加载成功只标记就绪，不自动弹回，由用户决定何时打开
+  scheduleFallbackRetry()
+}
+
 const SHOT_PANEL = (() => {
   const a = process.argv.find((s) => s.startsWith('--panel='))
   return a ? a.slice('--panel='.length) : ''
@@ -1677,6 +1734,16 @@ function createWindow() {
     const now = Date.now()
     renderGoneStreak = now - renderGoneAt > 60000 ? 1 : Math.min(renderGoneStreak + 1, 5)
     renderGoneAt = now
+    // 兜底：连续崩到阈值（或已处于兜底态又崩）不再重载，退回原生桌面等用户 / 定时器再试
+    if (renderGoneStreak >= RENDER_FALLBACK_STREAK || nativeFallbackActive) {
+      if (nativeFallbackActive) {
+        // 后台重载后页面又崩：标记未就绪并重新排一次后台重试，兜底态保持不变
+        nativeFallbackPageReady = false
+        scheduleFallbackRetry()
+      }
+      enterNativeFallback('render gone ' + reason + ' (streak ' + renderGoneStreak + ')')
+      return
+    }
     const delay = Math.min(30000, 1000 * Math.pow(2, renderGoneStreak - 1))
     bootLog('render gone: ' + reason + ', reload in ' + delay + 'ms (streak ' + renderGoneStreak + ')')
     setTimeout(() => {
@@ -1694,6 +1761,21 @@ function createWindow() {
     console.error('RENDER_UNRESPONSIVE')
     try { win.webContents.forcefullyCrashRenderer() } catch {}
     setTimeout(() => { try { win && win.reload() } catch {} }, 600)
+  })
+  // 页面加载失败：窗口此刻是空的，直接走兜底退回原生桌面
+  win.webContents.on('did-fail-load', (_e, code, desc, url, isMain) => {
+    if (!isMain) return
+    // -3 ERR_ABORTED 是导航被打断（如重载 / 关窗），不是加载失败
+    if (code === -3) return
+    bootLog('load failed: ' + code + ' ' + desc + ' ' + url)
+    enterNativeFallback('load failed ' + code)
+  })
+  // 兜底期间后台重载成功：只标记就绪，继续留在原生桌面，等用户打开壳
+  win.webContents.on('did-finish-load', () => {
+    if (!nativeFallbackActive) return
+    nativeFallbackPageReady = true
+    clearTimeout(nativeFallbackTimer)
+    bootLog('fallback: page reloaded in background, stay on native desktop until user opens shell')
   })
 
   win.on('closed', () => {
@@ -1847,10 +1929,22 @@ function toggleDesktop() {
     win.hide()
   } else {
     shellHiddenByUser = false
+    // 从崩溃兜底态回来：页面没就绪就先重载；兜底期间还回去的系统任务栏按设置重新隐藏
+    const fromFallback = nativeFallbackActive
+    if (fromFallback) {
+      clearTimeout(nativeFallbackTimer)
+      if (!nativeFallbackPageReady) { try { win.reload() } catch {} }
+    }
+    try { if (loadSettings().taskbarHidden && !taskbarHidden) syncTaskbarHidden(true) } catch {}
     win.show()
     win.setAlwaysOnTop(false)
     sendToBottom()
     win.focus()
+    // 壳已回到前台：解除兜底门禁，让渲染层重新接管图标穿透
+    if (fromFallback) {
+      nativeFallbackActive = false
+      nativeFallbackPageReady = false
+    }
   }
 }
 
@@ -1896,6 +1990,10 @@ function createTray() {
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '显示/隐藏桌面', accelerator: 'Ctrl+Alt+D', click: toggleDesktop },
     { label: '回到桌面（最小化所有窗口）', click: () => showDesktop() },
+    { type: 'separator' },
+    // 兜底入口：界面卡住 / 出错时一键回到原生桌面（不退出壳），再点一次可叫回
+    { label: '还原原生桌面（不退出）', click: () => { if (win && !win.isDestroyed() && win.isVisible()) toggleDesktop() } },
+    { label: '还原原生桌面并退出', click: () => gracefulQuit() },
     { type: 'separator' },
     // 方案 B 开关（实验，已知限制见 embedShellWindow）：勾选=壳挂进系统桌面层（显示桌面不闪），取消=原行为
     {
@@ -2141,6 +2239,8 @@ if (!gotLock) {
       applyGesture(g)
       return
     }
+    // 崩溃兜底态下页面是空的：双击图标唤回时走与托盘相同的路径（先重载、按设置恢复任务栏）
+    if (nativeFallbackActive) { toggleDesktop(); return }
     win.show()
     win.setAlwaysOnTop(false)
     sendToBottom()
@@ -2189,7 +2289,8 @@ app.whenReady().then(async () => {
     const s1 = loadSettings()
     setIconRecoverHook(!!(s1.takeover || s1.passthroughIcons))
   } catch {}
-  createWindow()
+  // 建窗失败不能连带让托盘也建不出来：否则进程常驻却没有窗口也没有托盘，用户既看不到也退不掉
+  try { createWindow() } catch (e) { bootLog('createWindow failed: ' + ((e && e.stack) || e)) }
   bootLog('window created')
   // 外壳隐藏（Ctrl+Alt+D / 托盘）时还回原生图标；重新显示再隐藏，避免两层桌面重合
   win.on('hide', showNativeIconsWhileShellHidden)
@@ -2297,7 +2398,11 @@ app.whenReady().then(async () => {
   ipcMain.handle('wall:getSettings', () => loadSettings())
   ipcMain.handle('wall:engineRunning', () => isWallEngineRunning())
   // 穿透开关同步：透明时隐藏原生图标，退出透明时还回（仅还本进程隐藏的）
-  ipcMain.handle('wall:passthrough', (_e, on) => queuePassthrough(!!on))
+  // 崩溃兜底态下拒绝重新隐藏：壳在后台，用户要的是能看见的原生桌面
+  ipcMain.handle('wall:passthrough', (_e, on) => {
+    if (nativeFallbackActive && on) return { ok: true, hidden: false, deferred: true }
+    return queuePassthrough(!!on)
+  })
 
   ipcMain.handle('wall:setMode', (_e, mode) => {
     saveSettings({ wallMode: mode })
@@ -3066,6 +3171,9 @@ async function restoreDesktopAsync() {
     bootLog('quit: restored native desktop icons (hidden=' + hidden + ')')
   } catch (e) {
     bootLog('quit: restore desktop failed: ' + (e && e.message))
+    // 异步还原没走完：放开标记，用同步路径再还一次，不能带着「图标被隐藏」的状态退出
+    desktopRestoreDone = false
+    try { restoreDesktopNow() } catch {}
   }
 }
 
@@ -3074,6 +3182,12 @@ let quitting = false
 async function gracefulQuit() {
   if (quitting) return
   quitting = true
+  // 退出看门狗：还原 / 助手收尾任一步卡住都不能让进程赖着不走（图标已被还原时同步兜底会自动跳过）
+  setTimeout(() => {
+    bootLog('quit: watchdog fired, force exit')
+    try { restoreDesktopNow() } catch {}
+    app.exit(0)
+  }, 15000)
   // 先把壳从桌面层摘回顶层窗口再收尾，避免带着跨进程父子关系退出
   try { await unembedShellWindow() } catch {}
   try { await restoreDesktopAsync() } catch {}
