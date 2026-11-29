@@ -2259,6 +2259,10 @@ process.on('unhandledRejection', (err) => {
 
 app.whenReady().then(async () => {
   bootLog('whenReady')
+  // 第二实例（已有壳在运行，只是来唤起它）：绝不建窗、不做启动对账。
+  // 原先这里照常建窗 → 一块全屏壳盖在用户当前应用上面（图标 / Dock 与应用重合），
+  // 退出时还会走还原流程把原生图标和任务栏还回来、关掉常驻助手。
+  if (!gotLock) { bootLog('secondary instance: skip startup, exit'); app.quit(); return }
   // 崩溃遗留恢复必须先于建窗：否则渲染端穿透 hide 会先看到遗留 hidden=1
   // 按所有权规则不认领，随后恢复 show 又把图标露出 → 重合复发
   try {
@@ -3201,6 +3205,8 @@ async function gracefulQuit() {
 // 退出前把系统任务栏和桌面图标都还回去，绝不把用户留在「没桌面」的状态
 function restoreDesktopNow() {
   if (desktopRestoreDone) return
+  // 第二实例从未接管过桌面，不能替持锁的常驻实例还原
+  if (!gotLock) { desktopRestoreDone = true; return }
   desktopRestoreDone = true
   // 常驻 helper 存活时由它负责还原图标，避免与 PowerShell 同时切 0x7402 造成二次翻转
   if (desktopService.isEnabled() && desktopService.isRunning()) {
@@ -3240,6 +3246,8 @@ function restoreDesktopNow() {
 // 避免同步 execFileSync 超时导致图标没还回去。
 app.on('before-quit', (e) => {
   if (desktopRestoreDone) return
+  // 第二实例没有窗口也没接管桌面：直接退出，不走异步还原（否则会关掉常驻助手、把图标和任务栏还回来）
+  if (!gotLock) { desktopRestoreDone = true; bootLog('quit: secondary instance, exit directly'); return }
   try { e.preventDefault() } catch {}
   bootLog('before-quit: defer to async desktop restore')
   gracefulQuit()
