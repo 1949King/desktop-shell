@@ -501,8 +501,9 @@ namespace DesktopShell
                         break;
                     }
                 }
-                // 120ms 轮询：400ms 会让「进入桌面」的识别本身先慢半拍，壳露出来就有肉眼可见的延迟
-                Thread.Sleep(120);
+                // 15ms 轮询：400ms 会让「进入桌面」的识别本身先慢半拍，120ms 仍让裸壁纸最多露 7 帧（60Hz）。
+                // 单次采样只有两个 user32 调用（微秒级），加密到 15ms 后裸壁纸最多露 1~2 帧
+                Thread.Sleep(15);
             }
             Log("fgwatch ended");
         }

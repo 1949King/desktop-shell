@@ -657,6 +657,12 @@ async function raiseShellOverDesktop() {
     if (low && low.ok === true && low.covered === false) return // 桌面窗口没盖住壳，不用动
     if (low && low.ok === true && low.lowered > 0) {
       peekDesktopLowered = true
+      // Win+D / 三指手势进入桌面是分两步抬桌面窗口的：约 50ms 后系统会再把 WorkerW 抬到壳上面，
+      // 前台句柄和类名都没变 → 不会再来事件 → 壳一直被盖住（整段时间都是裸壁纸）。
+      // 这里补几次复查（desk.lower 幂等：没被盖就什么都不做）
+      ;[80, 250, 600].forEach((ms) => setTimeout(() => {
+        if (desktopPeekActive) ensureAboveDesktop('peek recheck')
+      }, ms))
       return
     }
     throw new Error('desktop windows not lowered')
@@ -676,6 +682,20 @@ async function raiseShellOverDesktop() {
     bootLog('desktop peek: raise via helper failed, fallback to repair (' + ((e && e.message) || e) + ')')
   }
   if (desktopPeekActive) repairShellSurface()
+}
+
+/** 层级守卫：壳处于「可见的普通窗口」时，必须始终排在系统桌面窗口（Progman / WorkerW）之上。
+ *  实测（2026-11-29 探针）：Win+D 回应用后桌面窗口会停在壳上面，下一次进桌面的第一眼就是裸壁纸，
+ *  而这类层级变化没有任何前台事件可听。desk.lower 是幂等的（没被盖直接返回），这里按需复查即可。 */
+async function ensureAboveDesktop(reason) {
+  if (quitting || nativeFallbackActive || shellEmbedded || shellHiddenByUser) return
+  if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) return
+  try {
+    if (!desktopService.isEnabled()) return
+    const hwnd = Number(win.getNativeWindowHandle().readBigInt64LE(0))
+    const low = await desktopService.callAction('lower', hwnd)
+    if (low && low.ok === true && low.lowered > 0) bootLog('desktop layer: lowered desktop windows over shell (' + reason + ')')
+  } catch {}
 }
 
 /** 重启壳窗口的透明合成面（实测：最小化→还原一次即可恢复绘制） */
@@ -2333,8 +2353,12 @@ app.whenReady().then(async () => {
     if (min && !shellWasMinimized) { shellWasMinimized = true; handleShellMinimized() }
     if (!min) shellWasMinimized = false
   }, 1000)
+  // 层级守卫：系统会在没有任何事件的情况下把桌面窗口排到壳上面（Win+D 回应用后实测复现），
+  // 下一次进桌面就先露出一段裸壁纸。每 2s 幂等校正一次，壳隐藏 / 最小化 / 挂载 / 兜底期间不动
+  const layerGuard = setInterval(() => ensureAboveDesktop('guard'), 2000)
   win.on('closed', () => {
     clearInterval(shellWatchdog)
+    clearInterval(layerGuard)
     stopForegroundWatcher()
   })
   // 焦点/失焦/显示切换后强制刷新透明合成面，防白色残影与图标迟显
