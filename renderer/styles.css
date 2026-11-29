@@ -210,8 +210,9 @@ body.wall-transparent * { backdrop-filter: none !important; }
   flex-wrap: wrap; /* 展开态歌词 / 暂存架换行到第二排 */
   padding: 7px 16px;
   min-height: 32px;
-  border-radius: 99px;
-  background: rgba(12, 17, 28, 0.62);
+  /* 圆角 / 底色不透明度可在「外观微调」里调（--island-radius / --island-alpha，见 UI_TUNE_DEFS） */
+  border-radius: var(--island-radius, 99px);
+  background: rgba(12, 17, 28, var(--island-alpha, 0.62));
   border: 1px solid rgba(255, 255, 255, 0.10);
   backdrop-filter: blur(20px) saturate(1.5);
   box-shadow: 0 8px 26px rgba(0, 0, 0, 0.32);
@@ -301,7 +302,7 @@ body.wall-transparent * { backdrop-filter: none !important; }
   background: rgba(16, 22, 36, 0.86);
   border-color: rgba(111, 168, 255, 0.35);
   box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5), 0 0 26px rgba(77, 139, 255, 0.22);
-  border-radius: 22px;
+  border-radius: min(var(--island-radius, 99px), 22px);
   padding: 8px 14px;
 }
 .fluid-cloud[data-state="media"] .fc-dot { background: #4d8bff; transform: scale(1.15); }
@@ -314,7 +315,7 @@ body.wall-transparent * { backdrop-filter: none !important; }
 .fluid-cloud[data-state="notify"] .fc-inner {
   background: rgba(38, 30, 16, 0.9);
   border-color: rgba(255, 200, 110, 0.4);
-  border-radius: 20px;
+  border-radius: min(var(--island-radius, 99px), 20px);
   box-shadow: 0 14px 38px rgba(0, 0, 0, 0.45), 0 0 24px rgba(255, 190, 90, 0.18);
 }
 .fluid-cloud[data-state="notify"] .fc-dot { background: #ffc86b; box-shadow: 0 0 10px rgba(255, 200, 107, 0.8); }
@@ -324,7 +325,7 @@ body.wall-transparent * { backdrop-filter: none !important; }
 .fluid-cloud[data-state="task"] .fc-inner {
   background: rgba(14, 32, 30, 0.9);
   border-color: rgba(110, 235, 190, 0.38);
-  border-radius: 20px;
+  border-radius: min(var(--island-radius, 99px), 20px);
 }
 .fluid-cloud[data-state="task"] .fc-dot { background: #6eebbe; box-shadow: 0 0 10px rgba(110, 235, 190, 0.8); }
 .fluid-cloud[data-state="task"] .fc-sub { max-height: 16px; opacity: 1; }
@@ -340,7 +341,7 @@ body.wall-transparent * { backdrop-filter: none !important; }
 /* 点击展开：整块胶囊放大成卡片（对应 app.js 的 data-expanded） */
 .fluid-cloud[data-expanded="true"] .fc-inner {
   padding: 12px 18px;
-  border-radius: 24px;
+  border-radius: min(var(--island-radius, 99px), 24px);
   background: rgba(16, 22, 36, 0.92);
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.06) inset;
   transform: translateY(2px);
@@ -426,18 +427,18 @@ body.wall-transparent * { backdrop-filter: none !important; }
 
 /* 拖入投放态：白色细线 + 内侧淡光（参考 fly-island 拖入覆盖层最终配色） */
 .fluid-cloud[data-state="drop"] .fc-inner {
-  border-color: rgba(255, 255, 255, 0.5); border-radius: 20px;
+  border-color: rgba(255, 255, 255, 0.5); border-radius: min(var(--island-radius, 99px), 20px);
   box-shadow: 0 14px 38px rgba(0, 0, 0, 0.45), 0 0 0 3px rgba(255, 255, 255, 0.12) inset;
 }
 .fluid-cloud[data-state="drop"] .fc-dot { background: #fff; box-shadow: 0 0 10px rgba(255, 255, 255, 0.8); }
 .fluid-cloud[data-state="drop"] .fc-sub { max-height: 16px; opacity: 1; }
 
 /* 暂存架态：中性白 */
-.fluid-cloud[data-state="shelf"] .fc-inner { background: rgba(16, 22, 36, 0.88); border-color: rgba(255, 255, 255, 0.22); border-radius: 22px; }
+.fluid-cloud[data-state="shelf"] .fc-inner { background: rgba(16, 22, 36, 0.88); border-color: rgba(255, 255, 255, 0.22); border-radius: min(var(--island-radius, 99px), 22px); }
 .fluid-cloud[data-state="shelf"] .fc-dot { background: #d8d6cf; box-shadow: 0 0 10px rgba(216, 214, 207, 0.6); }
 .fluid-cloud[data-state="shelf"] .fc-sub { max-height: 16px; opacity: 1; }
 /* 快捷回复态：沿用通知的暖色，展开成圆角卡片 */
-.fluid-cloud[data-state="reply"] .fc-inner { background: rgba(38, 30, 16, 0.92); border-color: rgba(255, 200, 110, 0.4); border-radius: 22px; }
+.fluid-cloud[data-state="reply"] .fc-inner { background: rgba(38, 30, 16, 0.92); border-color: rgba(255, 200, 110, 0.4); border-radius: min(var(--island-radius, 99px), 22px); }
 .fluid-cloud[data-state="reply"] .fc-dot { background: #ffc86b; box-shadow: 0 0 10px rgba(255, 200, 107, 0.8); }
 .fluid-cloud[data-state="reply"] .fc-sub { max-height: 16px; opacity: 1; }
 
@@ -666,6 +667,20 @@ body[data-widget-theme="clear"] .widget { background: rgba(255, 255, 255, 0.04);
   font-size: 12px; color: var(--text-dim);
 }
 .wg-pick:hover { background: rgba(255,255,255,.1); color: var(--text); }
+
+/* 外观微调浮层（从「＋」菜单进入）：沿用 wg-picker 的外观，加宽放滑杆 */
+.wg-picker.ui-tune { width: 290px; }
+.ui-tune-row { display: grid; grid-template-columns: 60px 1fr 50px; align-items: center; gap: 8px; padding: 4px 11px; }
+.ui-tune-name { font-size: 12px; color: var(--text-dim); }
+.ui-tune-val { font-size: 11px; color: var(--text-faint); text-align: right; font-variant-numeric: tabular-nums; }
+.ui-tune-row input[type="range"] { width: 100%; height: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.ui-tune-reset {
+  display: block; margin: 6px 11px 5px; width: calc(100% - 22px); padding: 7px 0;
+  border-radius: 9px; border: 1px solid var(--stroke);
+  background: rgba(255, 255, 255, 0.06); color: var(--text-dim);
+  font-family: var(--font); font-size: 12px; cursor: pointer;
+}
+.ui-tune-reset:hover { background: rgba(255, 255, 255, 0.12); color: var(--text); }
 .wg-pick.active { color: #cfe0ff; background: var(--accent-soft); }
 
 .hc-time { font-size: 76px; font-weight: 200; letter-spacing: -3px; line-height: 1; text-shadow: 0 8px 40px rgba(0, 0, 0, 0.35); }
@@ -746,7 +761,9 @@ body[data-widget-theme="clear"] .widget { background: rgba(255, 255, 255, 0.04);
 .sheet-bottom {
   left: 0; right: 0; bottom: 0;
   height: auto; max-height: 76vh;
-  border-radius: var(--radius) var(--radius) 0 0;
+  /* 应用抽屉（大文件夹）：圆角 / 底色可在「外观微调」里调 */
+  border-radius: var(--folder-radius, var(--radius)) var(--folder-radius, var(--radius)) 0 0;
+  background: var(--folder-bg, var(--surface));
   transform: translateY(102%);
   display: flex; flex-direction: column;
   padding: 14px 34px 22px;
@@ -881,8 +898,8 @@ body[data-widget-theme="clear"] .widget { background: rgba(255, 255, 255, 0.04);
 
 .drawer-detail {
   position: absolute; inset: 0;
-  background: var(--surface-solid);
-  border-radius: var(--radius) var(--radius) 0 0;
+  background: var(--folder-bg-solid, var(--surface-solid));
+  border-radius: var(--folder-radius, var(--radius)) var(--folder-radius, var(--radius)) 0 0;
   padding: 14px 34px 26px;
   display: flex; flex-direction: column;
   z-index: 5;
@@ -1458,7 +1475,7 @@ body.taskbar-on.panel-open .sheet-bottom.open { bottom: 0; }
 }
 .fluid-cloud[data-expanded='true'] .fc-inner {
   padding: 12px 18px;
-  border-radius: 24px;
+  border-radius: min(var(--island-radius, 99px), 24px);
   background: rgba(14, 20, 34, 0.94);
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55), 0 0 40px rgba(77, 139, 255, 0.25);
 }

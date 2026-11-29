@@ -3124,6 +3124,17 @@ function bindWidgetPicker() {
       picker.appendChild(item)
     }
 
+    // 外观微调：灵动岛 / 大文件夹的圆角、不透明度、展开宽度、动画阻尼
+    picker.appendChild(el('div', 'cmenu-sep'))
+    const tune = el('div', 'wg-pick')
+    tune.appendChild(el('span', null, '⚙'))
+    tune.appendChild(el('span', null, '外观微调'))
+    tune.addEventListener('click', () => {
+      picker.remove()
+      picker = uiTuneOpen()
+    })
+    picker.appendChild(tune)
+
     document.body.appendChild(picker)
   })
 
@@ -3133,6 +3144,101 @@ function bindWidgetPicker() {
       picker = null
     }
   })
+}
+
+/* ── UI 参数微调 ────────────────────────────────────────
+   卖的是参数不是主题包：圆角 / 不透明度 / 展开宽度 / 动画阻尼，存 settings.uiTune。
+   css 回调把值落到 :root 变量；展开宽度与阻尼直接写回 CLOUD_EXPANDED / CLOUD_SPRING（都是可变对象） */
+const UI_TUNE_DEFS = [
+  { key: 'islandRadius', group: '灵动岛', name: '圆角', min: 8, max: 99, def: 99, unit: 'px', css: (v) => ({ '--island-radius': v + 'px' }) },
+  { key: 'islandAlpha', group: '灵动岛', name: '不透明度', min: 30, max: 100, def: 62, unit: '%', css: (v) => ({ '--island-alpha': v / 100 }) },
+  { key: 'islandWidth', group: '灵动岛', name: '展开宽度', min: 360, max: 800, def: 520, unit: 'px' },
+  { key: 'islandDamping', group: '灵动岛', name: '动画阻尼', min: 10, max: 40, def: 22, unit: '', tip: '小 = 回弹明显，大 = 干脆利落' },
+  { key: 'folderRadius', group: '大文件夹', name: '圆角', min: 0, max: 60, def: 26, unit: 'px', css: (v) => ({ '--folder-radius': v + 'px' }) },
+  // 底色分别是抽屉面板（--surface）与文件夹详情（--surface-solid）的 RGB，只改透明度。
+  // own 列的变量每次先清再写：默认值时详情页回到完全不透明（它盖在应用列表上面，半透明会透出底下的图标）
+  { key: 'folderAlpha', group: '大文件夹', name: '不透明度', min: 40, max: 100, def: 86, unit: '%',
+    own: ['--folder-bg', '--folder-bg-solid'],
+    css: (v) => (v === 86 ? { '--folder-bg': '' } : { '--folder-bg': `rgba(20, 27, 40, ${v / 100})`, '--folder-bg-solid': `rgba(17, 26, 40, ${v / 100})` }) },
+]
+
+// 取某个参数的当前值：没存过 / 存坏了（非数字、null、布尔、越界）一律回默认
+// （注意 Number(null) 是 0、Number('') 也是 0，不能只靠 isFinite 判断）
+function uiTuneValue(def) {
+  const raw = (state.settings && state.settings.uiTune && state.settings.uiTune[def.key])
+  let v = (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') ? NaN : Number(raw)
+  if (!Number.isFinite(v)) v = def.def
+  return Math.max(def.min, Math.min(def.max, Math.round(v)))
+}
+
+function applyUiTune() {
+  const root = document.documentElement.style
+  for (const def of UI_TUNE_DEFS) {
+    const v = uiTuneValue(def)
+    // own 里的变量可能这次不返回（如默认值走 CSS 自带的回退），先清掉旧值
+    if (def.css) {
+      for (const name of def.own || []) root.removeProperty(name)
+      for (const [name, val] of Object.entries(def.css(v))) { if (val !== '') root.setProperty(name, val) }
+    }
+    if (def.key === 'islandWidth') CLOUD_EXPANDED.width = v
+    if (def.key === 'islandDamping') CLOUD_SPRING.damping = v
+  }
+}
+
+let uiTuneSaveTimer = 0
+function uiTuneScheduleSave() {
+  clearTimeout(uiTuneSaveTimer)
+  uiTuneSaveTimer = setTimeout(() => {
+    window.desktop.settingsSet({ uiTune: { ...((state.settings && state.settings.uiTune) || {}) } }).catch(() => {})
+  }, 400)
+}
+
+/* 打开微调浮层；拖动即时生效，松手后落盘。返回浮层元素，交给 bindWidgetPicker 的「点外面关闭」逻辑 */
+function uiTuneOpen() {
+  const box = el('div', 'wg-picker ui-tune')
+  const render = () => {
+    box.innerHTML = ''
+    let group = ''
+    for (const def of UI_TUNE_DEFS) {
+      if (def.group !== group) { group = def.group; box.appendChild(el('div', 'cmenu-label', group)) }
+      const row = el('div', 'ui-tune-row')
+      row.title = def.tip || ''
+      row.appendChild(el('span', 'ui-tune-name', def.name))
+      const range = document.createElement('input')
+      range.type = 'range'
+      range.min = def.min
+      range.max = def.max
+      range.step = 1
+      range.value = uiTuneValue(def)
+      const val = el('span', 'ui-tune-val')
+      const sync = () => { val.textContent = range.value + def.unit }
+      sync()
+      range.addEventListener('input', () => {
+        if (!state.settings.uiTune || typeof state.settings.uiTune !== 'object') state.settings.uiTune = {}
+        state.settings.uiTune[def.key] = Number(range.value)
+        sync()
+        applyUiTune()
+        cloudFit() // 展开宽度变了，展开态要重新量一次
+        uiTuneScheduleSave()
+      })
+      row.appendChild(range)
+      row.appendChild(val)
+      box.appendChild(row)
+    }
+    const reset = el('button', 'ui-tune-reset', '恢复默认')
+    reset.addEventListener('click', () => {
+      state.settings.uiTune = {}
+      applyUiTune()
+      cloudFit()
+      uiTuneScheduleSave()
+      render()
+      toast('外观已恢复默认')
+    })
+    box.appendChild(reset)
+  }
+  render()
+  document.body.appendChild(box)
+  return box
 }
 
 
@@ -3390,7 +3496,7 @@ const ZONE = { bottom: 90, right: 60, top: 46, left: 60 }
 const DRAG_THRESHOLD = 8
 // 滚动豁免：可滚动容器上的滚轮/拖拽只滚动，不触发边缘手势
 // （修复右列卡片与右缘列表 / 控制中心手势重合的误触）
-const SCROLL_EXEMPT = '.widgets, .fm-grid, .dd-grid, .drawer-folders, .noti-list, .pal-list, .fc-shelf, .fc-reply, .cd-body, .recent-files, #niagara, .clip-list'
+const SCROLL_EXEMPT = '.widgets, .fm-grid, .dd-grid, .drawer-folders, .noti-list, .pal-list, .fc-shelf, .fc-reply, .cd-body, .recent-files, #niagara, .clip-list, .wg-picker'
 function inScrollable(t) {
   try { return !!(t && t.closest && t.closest(SCROLL_EXEMPT)) } catch { return false }
 }
@@ -4486,6 +4592,7 @@ async function boot() {
   // 流体云 + 卡片栏
   widgetLoad()
   document.body.dataset.widgetTheme = (state.settings && state.settings.widgetTheme) || 'glass'
+  applyUiTune() // 外观参数（圆角 / 不透明度 / 展开宽度 / 阻尼）要在第一次展开灵动岛之前就位
   renderWidgets()
   bindWidgetPicker()
   cloudIdle()
