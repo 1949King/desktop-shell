@@ -325,7 +325,59 @@ function openFilePanel(title, items) {
 
 
 /* 桌面图标自由摆放：pointer 拖动 + 保存偏移 */
+// 多屏布局记忆：key → 图标节点，显示器变化后按新视口把偏移夹回屏内
+const iconNodes = new Map()
+
+/** 显示器变化后把越界的图标偏移夹回屏内（vw/vh 为新视口的 CSS 像素尺寸），有改动才落盘 */
+async function clampIconPosToViewport(vw, vh) {
+  const map = (state.settings && state.settings.iconPos) || {}
+  const next = { ...map }
+  let changed = false
+  for (const [key, node] of iconNodes) {
+    const pos = map[key]
+    if (!pos || !node.isConnected) continue
+    // 不清位移再量：卡片带 transform 过渡，清掉的瞬间计算值仍是旧偏移；
+    // 改用「当前矩形 - 当前计算位移」反推原始位置，过渡进行中也准
+    const r = node.getBoundingClientRect()
+    const m = /matrix\(([^)]+)\)/.exec(getComputedStyle(node).transform)
+    const mt = m ? m[1].split(',').map(Number) : [1, 0, 0, 1, 0, 0]
+    const base = {
+      left: r.left - mt[4], top: r.top - mt[5],
+      right: r.right - mt[4], bottom: r.bottom - mt[5],
+    }
+    const minX = 8 - base.left
+    const minY = 8 - base.top
+    const maxX = Math.max(minX, vw - base.right - 8)
+    const maxY = Math.max(minY, vh - base.bottom - 8)
+    const x = Math.min(Math.max(pos.x, minX), maxX)
+    const y = Math.min(Math.max(pos.y, minY), maxY)
+    if (x === pos.x && y === pos.y) continue
+    next[key] = { x: Math.round(x), y: Math.round(y) }
+    node.style.transform = 'translate(' + next[key].x + 'px,' + next[key].y + 'px)'
+    changed = true
+  }
+  if (!changed) return false
+  state.settings.iconPos = next
+  await window.desktop.settingsSet({ iconPos: next })
+  return true
+}
+
+/** 主显示器变了（插拔 / 分辨率 / 缩放）：有记录就按记录重排，否则把越界图标夹回屏内 */
+async function applyDisplayLayout(info) {
+  const vw = Math.round(info.width / info.scaleFactor)
+  const vh = Math.round(info.height / info.scaleFactor)
+  try {
+    const s = await window.desktop.settingsGet()
+    if (s) state.settings = s
+  } catch {}
+  if (info.restored) await renderDesktopIcons()
+  await clampIconPosToViewport(vw, vh)
+  // 灵动岛展开宽度与瀑布流列数随视口重算（resize 事件也会触发，这里补一次保证顺序在铺满之后）
+  cloudFit()
+  niagaraWake()
+}
 function makeIconDraggable(node, key) {
+  iconNodes.set(key, node)
   const map = () => (state.settings && state.settings.iconPos) || {}
   const pos = map()[key]
   if (pos) {
@@ -4279,7 +4331,9 @@ async function boot() {
   bindSearch()
   bindPalette()
   bindClip()
-
+  try {
+    window.desktop.onDisplayChanged((info) => { applyDisplayLayout(info).catch(() => {}) })
+  } catch {}
   // 读取设置（拖拽排序 / 手动归组）
   try {
     const s = await window.desktop.settingsGet()

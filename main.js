@@ -970,8 +970,66 @@ function fitFullScreen() {
   if (!win || win.isDestroyed()) return
   try {
     const d = screen.getPrimaryDisplay()
-    win.setBounds(taskbarHidden ? d.bounds : d.workArea)
+    const target = taskbarHidden ? d.bounds : d.workArea
+    // 已经铺满就不再 setBounds：显示器插拔会连发多次事件，重复改尺寸只会多闪一下
+    const cur = win.getBounds()
+    if (cur.x === target.x && cur.y === target.y && cur.width === target.width && cur.height === target.height) return
+    win.setBounds(target)
   } catch {}
+}
+
+// ── 多屏布局记忆：桌面图标位置按「主显示器 宽x高@缩放」分别保存 ──────────
+// 拔插显示器 / 改分辨率后主屏尺寸变了，原来记的像素偏移可能落到屏幕外；
+// 每种屏幕各存一份（settings.layoutByDisplay[sig].iconPos），切回来原样恢复；
+// 第一次见到的屏幕沿用上一份，并由渲染层夹回屏内。
+let displaySig = '' // 当前主显示器签名；'' = 尚未确定
+let displayRefitTimer = 0
+
+function displaySignature(d) {
+  return d.bounds.width + 'x' + d.bounds.height + '@' + d.scaleFactor
+}
+
+/** 把 iconPos 记到指定屏幕名下（该屏幕已有记录时不覆盖，除非 force） */
+function rememberIconPos(sig, iconPos, force) {
+  if (!sig || !iconPos || typeof iconPos !== 'object') return
+  const s = loadSettings()
+  const memo = Object.assign({}, s.layoutByDisplay || {})
+  if (!force && memo[sig] && memo[sig].iconPos) return
+  memo[sig] = Object.assign({}, memo[sig], { iconPos })
+  saveSettings({ layoutByDisplay: memo })
+}
+
+/** 显示器插拔 / 分辨率 / 缩放变化：合并 300ms 内的多次事件，铺满 + 校正层级 + 通知渲染层恢复布局 */
+function scheduleDisplayRefit() {
+  clearTimeout(displayRefitTimer)
+  displayRefitTimer = setTimeout(() => {
+    displayRefitTimer = 0
+    if (!win || win.isDestroyed()) return
+    fitFullScreen()
+    const d = screen.getPrimaryDisplay()
+    const sig = displaySignature(d)
+    // 尺寸没变（任务栏 / DPI 微调等）只铺满即可，不动布局
+    if (sig === displaySig) return
+    const s = loadSettings()
+    const memo = s.layoutByDisplay && s.layoutByDisplay[sig]
+    // 新屏幕有记录 → 原样恢复；没有 → 沿用当前 iconPos，渲染层夹回屏内后再存一份
+    if (memo && memo.iconPos) saveSettings({ iconPos: memo.iconPos })
+    else if (s.iconPos) rememberIconPos(sig, s.iconPos)
+    displaySig = sig
+    bootLog('display: ' + sig + (memo && memo.iconPos ? ' (layout restored)' : ' (layout carried over)'))
+    // 拓扑变化后系统可能重排 Z 序，补一次层级校正
+    ensureAboveDesktop('display ' + sig)
+    try {
+      win.webContents.send('display:changed', {
+        sig,
+        width: d.bounds.width,
+        height: d.bounds.height,
+        scaleFactor: d.scaleFactor,
+        restored: !!(memo && memo.iconPos),
+      })
+    } catch {}
+    nudgeComposite()
+  }, 300)
 }
 
 // 检测第三方动态壁纸进程（Wallpaper Engine / Lively）是否在运行
@@ -1708,6 +1766,9 @@ const SHOT_PANEL = (() => {
 function createWindow() {
   const display = screen.getPrimaryDisplay()
   const { x, y, width, height } = display.bounds
+  // 多屏布局记忆：记下启动时主屏的签名，并把现有 iconPos 归到它名下（旧配置无缝接上）
+  displaySig = displaySignature(display)
+  rememberIconPos(displaySig, loadSettings().iconPos)
 
   win = new BrowserWindow({
     x, y, width, height,
@@ -2539,7 +2600,10 @@ app.whenReady().then(async () => {
     nudgeComposite()
   })
   // 分辨率/缩放/任务栏变化后重新铺满，防底缝复发
-  screen.on('display-metrics-changed', () => setTimeout(fitFullScreen, 200))
+  // 多屏布局记忆：三类事件合并到同一个去抖里，插拔时不再连发多次 setBounds
+  screen.on('display-metrics-changed', scheduleDisplayRefit)
+  screen.on('display-added', scheduleDisplayRefit)
+  screen.on('display-removed', scheduleDisplayRefit)
   createTray()
   globalShortcut.register('Control+Alt+D', toggleDesktop)
 
@@ -3203,6 +3267,8 @@ app.whenReady().then(async () => {
   ipcMain.handle('settings:set', (_e, patch) => {
     if (!patch || typeof patch !== 'object') return { ok: false }
     saveSettings(patch)
+    // 多屏布局记忆：图标位置一变就同步记到当前屏幕名下
+    if (patch.iconPos && displaySig) rememberIconPos(displaySig, patch.iconPos, true)
     return { ok: true }
   })
 
