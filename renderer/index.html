@@ -130,12 +130,12 @@
 
         <div class="sliders">
           <div class="slider-row" id="sl-brightness">
-            <span class="sl-icon">☀</span>
+            <span class="sl-icon" data-icon="sun"></span>
             <div class="sl-track"><div class="sl-fill"></div><div class="sl-thumb"></div></div>
             <span class="sl-val">--</span>
           </div>
           <div class="slider-row" id="sl-volume">
-            <span class="sl-icon">🔊</span>
+            <span class="sl-icon" data-icon="volume"></span>
             <div class="sl-track"><div class="sl-fill"></div><div class="sl-thumb"></div></div>
             <span class="sl-val">--</span>
           </div>
@@ -227,7 +227,7 @@
   <div id="palette" class="palette hidden">
     <div class="pal-inner">
       <div class="pal-head">
-        <span class="pal-icon">⌘</span>
+        <span class="pal-icon"><span class="pal-icon" data-icon="search"></span></span>
         <input id="pal-input" class="pal-input" placeholder="搜索应用、文件，或输入算式（如 12*3.5）…" autocomplete="off" spellcheck="false">
         <span class="pal-esc">Esc</span>
       </div>
@@ -240,14 +240,14 @@
 
   <!-- 沉浸式底栏（隐藏系统任务栏时出现） -->
   <footer id="taskbar" class="taskbar hidden">
-    <button class="tb-btn" id="tb-start" title="开始 · 应用抽屉（Alt+1）">⊞</button>
-    <button class="tb-btn" id="tb-search" title="搜索应用">🔍</button>
+    <button class="tb-btn" id="tb-start" title="开始 · 应用抽屉（Alt+1）"><span class="pal-icon" data-icon="grid"></span></button>
+    <button class="tb-btn" id="tb-search" title="搜索应用"><span class="pal-icon" data-icon="search"></span></button>
     <div id="tb-windows" class="tb-windows"></div>
     <div class="tb-tray">
-      <button class="tb-icon" id="tb-tray" title="显示隐藏的图标 · 后台应用">⌃</button>
-      <button class="tb-icon" id="tb-noti" title="通知中心（Alt+2）">🔔<span class="tb-badge hidden" id="tb-badge">0</span></button>
-      <button class="tb-icon" id="tb-vol" title="音量设置">🔊</button>
-      <button class="tb-icon" id="tb-batt" title="电源设置">🔋</button>
+      <button class="tb-icon" id="tb-tray" title="显示隐藏的图标 · 后台应用"><span class="pal-icon" data-icon="up"></span></button>
+      <button class="tb-icon" id="tb-noti" title="通知中心（Alt+2）"><span class="pal-icon" data-icon="bell"></span><span class="tb-badge hidden" id="tb-badge">0</span></button>
+      <button class="tb-icon" id="tb-vol" title="音量设置"><span class="pal-icon" data-icon="volume"></span></button>
+      <button class="tb-icon" id="tb-batt" title="电源设置"><span class="pal-icon" data-icon="battery"></span></button>
       <span class="tb-clock" id="tb-clock">--:--</span>
     </div>
   </footer>

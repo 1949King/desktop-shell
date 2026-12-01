@@ -144,6 +144,8 @@ function preflightDataDir() {
     bootLog('preflight: LOW DISK ' + bootPreflight.freeMB + 'MB at ' + DATA_DIR)
   }
   const sf = path.join(DATA_DIR, 'settings.json')
+  // 首次启动 = 数据目录里还没有 settings.json（渲染层据此播一次入场动画；whenReady 里会立刻写入该文件，下次不再算首次）
+  bootPreflight.firstLaunch = !fs.existsSync(sf)
   try {
     const raw = fs.readFileSync(sf, 'utf8')
     try {
@@ -156,7 +158,7 @@ function preflightDataDir() {
       bootPreflight.settingsCorrupt = true
     }
   } catch {}
-  bootLog(`preflight: free=${bootPreflight.freeMB}MB settingsCorrupt=${bootPreflight.settingsCorrupt}`)
+  bootLog(`preflight: free=${bootPreflight.freeMB}MB settingsCorrupt=${bootPreflight.settingsCorrupt} firstLaunch=${bootPreflight.firstLaunch}`)
   return bootPreflight
 }
 
@@ -3433,6 +3435,10 @@ app.whenReady().then(async () => {
   })
   // 启动自检结果：渲染层绑好监听时主动来取一次（自检可能比渲染层启动完成更早，推送会漏）
   ipcMain.handle('selfcheck:get', () => selfCheckResult)
+  // 渲染层启动信息：firstLaunch 供「首次启动入场动画」判定（见 renderer playFirstLaunchIfDue）
+  ipcMain.handle('boot:info', () => ({ firstLaunch: !!bootPreflight.firstLaunch }))
+  // 首次启动只算一次：这里就把 settings.json 落盘
+  if (bootPreflight.firstLaunch) saveSettings({ firstRunAt: Date.now() })
   // 点通知卡片跳到来源应用窗口（灵动岛 / 通知中心）
   ipcMain.handle('notify:open', (_e, target) => openNotifySource(target))
   ipcMain.handle('notify:clearOne', async (_e, id) => {

@@ -1635,3 +1635,79 @@ body.taskbar-on.panel-open .sheet-bottom.open { bottom: 0; }
   from { opacity: 0; transform: translateX(-50%) translateY(-10px) scale(.96); }
   to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
 }
+
+/* ══ 视觉打磨（2026-12-01）════════════════════════════════════════════
+   B③ 图标一致性：统一线框 + 圆角阶梯
+   圆角阶梯只有两档：--r-tile 给「磁贴级」容器（≥40px），--r-key 给「按键级」容器（≤36px） */
+:root { --r-tile: 12px; --r-key: 8px; }
+.icon-svg {
+  display: block; width: 1em; height: 1em;
+  fill: none; stroke: currentColor; stroke-width: 1.75;
+  stroke-linecap: round; stroke-linejoin: round;
+  overflow: visible; flex: none;
+}
+/* 尺寸基线：图标大小只由这里的 font-size 决定 */
+.q-icon, .qi { font-size: 18px; display: grid; place-items: center; }
+.tb-btn .pal-icon, .tb-icon .pal-icon { font-size: 16px; opacity: 1; display: grid; place-items: center; }
+.sl-icon { font-size: 18px; display: grid; place-items: center; }
+.wg-tool .icon-svg { font-size: 12px; }
+.quick, .wg-quick-btn, .app-tile .tile-icon { border-radius: var(--r-tile); }
+.tb-btn, .tb-icon, .wg-tool, .cal-nav, .noti-btn, .sheet-close, .wg-pick { border-radius: var(--r-key); }
+
+/* B① 卡片规格：渐变边框 + 内外双层阴影 + 间距阶梯
+   渐变边框用「双层背景」：padding-box 铺底色，border-box 铺高光渐变，边框透明处透出渐变 */
+:root { --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 20px; }
+.widget {
+  border-color: transparent;
+  background:
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    linear-gradient(155deg, rgba(255, 255, 255, 0.30), rgba(255, 255, 255, 0.07) 38%, rgba(77, 139, 255, 0.22)) border-box;
+  box-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.40),
+    0 2px 8px rgba(0, 0, 0, 0.26),
+    inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  transition: box-shadow .3s var(--ease);
+}
+.widget:hover { box-shadow: 0 24px 56px rgba(0, 0, 0, 0.46), 0 3px 10px rgba(0, 0, 0, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.14); }
+.widgets { gap: var(--sp-3); }
+.widget { padding: var(--sp-4); }
+.wg-head { margin-bottom: var(--sp-2); }
+.wg-quick { gap: var(--sp-2); }
+.wg-cover, .app-tile .tile-icon { border-radius: var(--r-tile); }
+
+/* B② 流体云动效：状态切换 / 按压 / 图标微动统一走弹簧曲线 */
+.fc-dot, .fc-badge, .fc-btn, .fc-cover { transition-timing-function: var(--ease-spring); }
+.fc-cover { transition-property: opacity, border-radius; transition-duration: .35s, .5s; border-radius: var(--r-key); }
+.fluid-cloud[data-expanded="true"] .fc-cover, .fluid-cloud[data-state="media"] .fc-cover { border-radius: var(--r-tile); }
+.fc-btn:hover, .fc-badge:hover { transform: scale(1.12); }
+.fc-btn:active, .fc-badge:active, .tb-btn:active, .tb-icon:active, .wg-tool:active, .quick:active, .wg-quick-btn:active { transform: scale(.92); }
+.quick, .wg-quick-btn, .tb-btn, .tb-icon, .wg-tool, .dock-item { transition-timing-function: var(--ease-spring); }
+
+/* B④ 首次启动入场：一圈光环从屏幕中心荡开，元素按离中心的距离依次显现（JS 设 --launch-delay） */
+.launch-ripple {
+  position: fixed; left: 50%; top: 50%; z-index: 950;
+  width: 40vmax; height: 40vmax; margin: -20vmax 0 0 -20vmax;
+  border-radius: 50%; pointer-events: none;
+  background: radial-gradient(circle, rgba(77, 139, 255, 0) 42%, rgba(120, 170, 255, 0.22) 58%, rgba(255, 255, 255, 0.30) 64%, rgba(77, 139, 255, 0) 72%);
+  transform: scale(0.04); opacity: 0;
+  animation: launchRipple 1.25s cubic-bezier(0.2, 0.7, 0.2, 1) forwards;
+}
+body.first-launch .launch-item {
+  animation: launchItem 0.62s var(--ease-spring) both;
+  animation-delay: var(--launch-delay, 0ms);
+}
+@keyframes launchRipple {
+  0% { transform: scale(0.04); opacity: 0; }
+  12% { opacity: 1; }
+  100% { transform: scale(5.2); opacity: 0; }
+}
+/* 只动 opacity 与 filter：这些元素的位置本身靠 transform 维持，动 transform 会把它们拽到中心 */
+@keyframes launchItem {
+  from { opacity: 0; filter: blur(8px); }
+  to { opacity: 1; filter: blur(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .launch-ripple { display: none; }
+  body.first-launch .launch-item { animation: none; }
+  .recover-card, .selfcheck, .quick, .wg-quick-btn, .tb-btn, .tb-icon, .wg-tool { animation: none; transition: none; }
+}

@@ -49,6 +49,8 @@ contextBridge.exposeInMainWorld('desktop', {
   // 启动自检提醒（权限 / 磁盘 / 安全软件）：主进程只在有提醒项时推送；get 用于渲染层晚绑定时不漏
   onSelfCheckNotes: (cb) => ipcRenderer.on('selfcheck:notes', (_e, notes) => cb(notes)),
   selfCheckGet: () => ipcRenderer.invoke('selfcheck:get'),
+  // 渲染层启动信息（firstLaunch：首次启动入场动画）
+  bootInfo: () => ipcRenderer.invoke('boot:info'),
   lunarMonth: (y, m) => ipcRenderer.invoke('lunar:month', y, m),
   lunarDay: (y, m, d) => ipcRenderer.invoke('lunar:day', y, m, d),
   taskbarGet: () => ipcRenderer.invoke('taskbar:get'),

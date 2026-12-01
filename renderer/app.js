@@ -11,6 +11,85 @@ const el = (tag, cls, html) => {
   return node
 }
 
+/* ── 线性图标：统一描边 / 圆角 / 尺寸基线 ───────────────────────────────
+   界面小图标全部走同一套 24×24 线框：描边 1.75、圆头圆角、stroke 跟随文字颜色，
+   尺寸只由容器的 font-size 决定（.icon-svg 为 1em）。原先用 emoji，各平台字形的
+   粗细、圆角、配色都不一样。glyphIcon：认识的字形换成线框，不认识的原样返回（不回归） */
+const ICON_PATHS = {
+  settings: '<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h9M17 18h3"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="18" r="2"/>',
+  cut: '<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 9.12 12 13"/>',
+  wifi: '<path d="M5 12.55a11 11 0 0 1 14.08 0M8.53 15.94a6 6 0 0 1 6.95 0M12 20h.01"/>',
+  bluetooth: '<path d="m7 7 10 10-5 5V2l5 5L7 17"/>',
+  moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/>',
+  pin: '<path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0z"/><circle cx="12" cy="10" r="3"/>',
+  battery: '<rect x="2" y="7" width="16" height="10" rx="2"/><path d="M22 11v2M6 11v2M10 11v2"/>',
+  signal: '<path d="M2 20h.01M7 20v-4M12 20v-8M17 20V8M22 4v16"/>',
+  plane: '<path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20M2 12h20"/>',
+  devices: '<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>',
+  cast: '<path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20a1 1 0 0 1 1 1"/>',
+  lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  focus: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>',
+  shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1 1 0 0 1 1.52 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1z"/>',
+  mute: '<path d="M11 5 6 9H2v6h4l5 4V5zM22 9l-6 6M16 9l6 6"/>',
+  power: '<path d="M12 2v10M18.4 6.6a9 9 0 1 1-12.77.04"/>',
+  dock: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 15h18M7 17.5h.01M11 17.5h.01"/>',
+  folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  tasks: '<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2M12 11h4M12 16h4M8 11h.01M8 16h.01"/>',
+  home: '<path d="M3 10l9-7 9 7v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM9 22V12h6v10"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
+  volume: '<path d="M11 5 6 9H2v6h4l5 4V5zM15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+  search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  up: '<path d="m18 15-6-6-6 6"/>',
+  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+  chat: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+  copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+  zap: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
+  weather: '<path d="M12 2v2M4.9 4.9l1.4 1.4M20 12h2M19.1 4.9l-1.4 1.4M15.9 12.4a4 4 0 0 0-6.2-4.7"/><path d="M17.5 19H9a5 5 0 0 1-1.4-9.8A6 6 0 0 1 19.6 12 3.5 3.5 0 0 1 17.5 19z"/>',
+  music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+  calendar: '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
+  chart: '<path d="M3 3v18h18M7 16v-4M12 16V8M17 16v-6"/>',
+  note: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
+  'arrow-up-right': '<path d="M7 17 17 7M7 7h10v10"/>',
+  prev: '<path d="M19 20 9 12l10-8v16z"/><path d="M5 19V5"/>',
+  play: '<path d="m6 4 14 8-14 8z"/>',
+  pause: '<path d="M6 4v16M18 4v16"/>',
+  next: '<path d="m5 4 10 8-10 8V4z"/><path d="M19 5v14"/>',
+}
+/** 线框 SVG 字符串；未知名返回空串 */
+function svgIcon(name) {
+  const body = ICON_PATHS[name]
+  return body ? `<svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">${body}</svg>` : ''
+}
+/** 字形（emoji）→ 线框；去掉变体选择符后查表，查不到原样返回 */
+const ICON_ALIASES = {
+  '\u2699': 'settings', '\u2702': 'cut', '\ud83d\udcf6': 'wifi', '\ud83d\udd37': 'bluetooth', '\ud83c\udf17': 'moon',
+  '\ud83d\udccd': 'pin', '\ud83d\udcb0': 'battery', '\ud83d\udce1': 'signal', '\u2708': 'plane', '\ud83d\udd17': 'link',
+  '\ud83c\udf10': 'globe', '\ud83d\udd0c': 'devices', '\ud83d\udda5': 'cast', '\ud83d\udd10': 'lock', '\ud83c\udf19': 'focus',
+  '\ud83d\udee1': 'shield', '\ud83d\udd07': 'mute', '\ud83d\ude80': 'power', '\ud83e\ude7f': 'dock', '\ud83d\udcc1': 'folder',
+  '\ud83d\udccb': 'tasks', '\ud83c\udfe0': 'home', '\u2600': 'sun', '\ud83d\udd0a': 'volume', '\ud83d\udd0d': 'search',
+  '\u229e': 'grid', '\u2303': 'up', '\ud83d\udd14': 'bell',
+  // 以下不在快捷开关里，但 icon 字段里出现过：一并映射，保证同一套线框
+  '\ud83d\udd0b': 'battery', '\ud83e\ude9f': 'dock', '\u23ee': 'prev', '\u25b6': 'play', '\u23f8': 'pause', '\u23ed': 'next',
+  '\ud83d\udcac': 'chat', '\u29c9': 'copy', '\ud83d\udd50': 'clock', '\u26a1': 'zap', '\ud83c\udf24': 'weather',
+  '\ud83c\udfb5': 'music', '\ud83d\udcc5': 'calendar', '\ud83d\udcca': 'chart', '\ud83d\udcdd': 'note', '\u2197': 'arrow-up-right',
+}
+function glyphIcon(glyph) {
+  const key = String(glyph == null ? '' : glyph).replace(/[\ufe0f\u200d]/g, '')
+  return svgIcon(ICON_ALIASES[key]) || String(glyph == null ? '' : glyph)
+}
+
+/** 把页面里带 data-icon 的静态占位换成线框（index.html 里的任务栏 / 滑块 / 搜索框图标） */
+function hydrateStaticIcons(root) {
+  ;(root || document).querySelectorAll('[data-icon]').forEach((node) => {
+    const svg = svgIcon(node.dataset.icon)
+    if (svg) node.innerHTML = svg
+  })
+}
+
 const state = { apps: [], categories: [], byCat: new Map(), settings: {} }
 const sys = { brightness: 50, volume: 50, muted: false }
 const PANEL_KEY = new URLSearchParams(location.search).get('panel') || ''
@@ -1768,7 +1847,7 @@ function renderQuick() {
   for (const it of items) {
     const btn = el('div', 'quick')
     if (it.id) btn.id = it.id
-    btn.appendChild(el('div', 'q-icon', it.icon))
+    btn.appendChild(el('div', 'q-icon', glyphIcon(it.icon)))
     btn.appendChild(el('div', 'q-label', it.label))
     btn.title = it.toggle ? it.label + '（真实开关）' : '打开系统「' + it.label + '」设置'
     btn.addEventListener('click', () => it.run(btn))
@@ -2827,7 +2906,7 @@ function renderQuickWidget(body) {
   for (const it of items) {
     const b = el('div', 'wg-quick-btn')
     if (it.action) b.dataset.action = it.action
-    b.appendChild(el('div', 'qi', it.icon))
+    b.appendChild(el('div', 'qi', glyphIcon(it.icon)))
     b.appendChild(el('div', null, it.label))
     b.addEventListener('click', () => it.run(b))
     grid.appendChild(b)
@@ -4597,6 +4676,8 @@ async function applyUsageLearning() {
 
 /* ── 启动 ────────────────────────────────────────────── */
 async function boot() {
+  // 静态图标占位（index.html 的 data-icon）换成统一线框
+  hydrateStaticIcons()
   const data = await window.desktop.getApps()
   state.apps = data.apps || []
   state.categories = data.categories || []
@@ -4968,6 +5049,42 @@ async function boot() {
   else if (PANEL_KEY) setTimeout(() => panel.open(PANEL_KEY), 400)
 
   setTimeout(() => toast(`已载入 ${state.apps.length} 个应用 · 滚轮放边缘可开抽屉`), 900)
+  // 首次启动入场：从屏幕中心扩散（只在数据目录首次出现时播一次）
+  playFirstLaunchIfDue().catch(() => {})
+}
+
+/* 首次启动入场动画：一圈光环从屏幕中心荡开，桌面图标 / 小组件 / Dock / 灵动岛按「离中心的距离」
+   依次显现。只动 opacity 与 filter，不动 transform——这些元素的位置本身就靠 transform 维持。
+   同一会话内渲染层重载不重播（sessionStorage 记一个标记）；系统开了「减少动效」时 CSS 段不生效 */
+async function playFirstLaunchIfDue() {
+  let info = null
+  try { info = window.desktop.bootInfo ? await window.desktop.bootInfo() : null } catch {}
+  if (!info || !info.firstLaunch) return false
+  let played = false
+  try { played = sessionStorage.getItem('shell-first-launch-played') === '1' } catch {}
+  if (played) return false
+  try { sessionStorage.setItem('shell-first-launch-played', '1') } catch {}
+  document.body.classList.add('first-launch')
+  const ripple = el('div', 'launch-ripple')
+  document.body.appendChild(ripple)
+  const cx = innerWidth / 2
+  const cy = innerHeight / 2
+  const maxDist = Math.hypot(cx, cy)
+  let count = 0
+  document.querySelectorAll('#desktop-icons > *, .home-widget, .widget, #dock, .fluid-cloud').forEach((node) => {
+    const r = node.getBoundingClientRect()
+    if (!r.width && !r.height) return
+    const dist = Math.hypot(r.left + r.width / 2 - cx, r.top + r.height / 2 - cy)
+    node.style.setProperty('--launch-delay', Math.round((dist / maxDist) * 480) + 'ms')
+    node.classList.add('launch-item')
+    count += 1
+  })
+  setTimeout(() => {
+    ripple.remove()
+    document.body.classList.remove('first-launch')
+    document.querySelectorAll('.launch-item').forEach((n) => { n.classList.remove('launch-item'); n.style.removeProperty('--launch-delay') })
+  }, 1600)
+  return count > 0
 }
 
 // 错误边界接管启动：boot 抛错 / 超时不返回时由 index.html 的内联守卫弹「可恢复」浮层；守卫缺失时按原行为直接启动
