@@ -1688,7 +1688,7 @@ body.taskbar-on.panel-open .sheet-bottom.open { bottom: 0; }
   position: fixed; left: 50%; top: 50%; z-index: 950;
   width: 40vmax; height: 40vmax; margin: -20vmax 0 0 -20vmax;
   border-radius: 50%; pointer-events: none;
-  background: radial-gradient(circle, rgba(77, 139, 255, 0) 42%, rgba(120, 170, 255, 0.22) 58%, rgba(255, 255, 255, 0.30) 64%, rgba(77, 139, 255, 0) 72%);
+  background: radial-gradient(circle, rgba(77, 139, 255, 0) 54%, rgba(120, 170, 255, 0.14) 61%, rgba(255, 255, 255, 0.20) 65%, rgba(77, 139, 255, 0) 69%);
   transform: scale(0.04); opacity: 0;
   animation: launchRipple 1.25s cubic-bezier(0.2, 0.7, 0.2, 1) forwards;
 }
