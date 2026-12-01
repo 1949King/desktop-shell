@@ -4940,4 +4940,6 @@ async function boot() {
   setTimeout(() => toast(`已载入 ${state.apps.length} 个应用 · 滚轮放边缘可开抽屉`), 900)
 }
 
-boot()
+// 错误边界接管启动：boot 抛错 / 超时不返回时由 index.html 的内联守卫弹「可恢复」浮层；守卫缺失时按原行为直接启动
+if (window.__shellGuard) window.__shellGuard.run(boot)
+else boot()
