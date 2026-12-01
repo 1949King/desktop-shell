@@ -15,7 +15,9 @@ rem  音氏強��settings.json、clipboard.json、recent-apps.json、icon-cache
 rem ============================================================
 set "DIR=%~dp0"
 set "DATA=%~2"
-if "%DATA%"=="" set "DATA=%DIR%data"
+rem 0.6.2 data dir: %LOCALAPPDATA%\DesktopShell\data (older builds kept it in %DIR%data)
+if "%DATA%"=="" set "DATA=%LOCALAPPDATA%\DesktopShell\data"
+if not exist "%DATA%\" if exist "%DIR%data\" set "DATA=%DIR%data"
 set "TOOLS=%~3"
 if "%TOOLS%"=="" set "TOOLS=%DIR%resources\app\tools"
 if not exist "%TOOLS%\shellctl.ps1" set "TOOLS=%DIR%tools"

@@ -63,13 +63,15 @@ function toolFile(name) {
   return path.join(TOOLS_DIR, name)
 }
 
-// 数据目录：打包后在 exe 同级（asar 内不可写）；开发时在项目目录。
+// 数据目录：打包后在 %LOCALAPPDATA%\DesktopShell\data；开发时在项目目录（asar 内不可写）。
+// 2026-12-02 起不再用「exe 同级 data\」：更新时 electron-builder 的卸载模板会 RMDir /r $INSTDIR，
+// 实测 0.6.0→0.6.1 把设置 / 剪贴板历史 / 图标布局整体清空（搬迁见 build/installer.nsh 与下方 migrateLegacyDataDir）。
 // 逐个候选试探，找一个真正可写的，避免 Chromium 建不了 profile 锁而直接退出。
 function pickDataDir() {
   const candidates = []
-  if (app.isPackaged) candidates.push(path.join(path.dirname(app.getPath('exe')), 'data'))
-  candidates.push(path.join(ROOT, 'data'))
-  candidates.push(path.join(process.env.LOCALAPPDATA || os.homedir(), 'DesktopShell', 'data'))
+  if (app.isPackaged) candidates.push(path.join(process.env.LOCALAPPDATA || os.homedir(), 'DesktopShell', 'data'))
+  if (!app.isPackaged) candidates.push(path.join(ROOT, 'data'))
+  if (!app.isPackaged) candidates.push(path.join(process.env.LOCALAPPDATA || os.homedir(), 'DesktopShell', 'data'))
   candidates.push(path.join(app.getPath('userData'), 'shell-data'))
   for (const dir of candidates) {
     try {
@@ -85,6 +87,43 @@ function pickDataDir() {
 }
 
 const DATA_DIR = pickDataDir()
+
+// ── 数据目录搬迁（≤0.6.1 → 0.6.2）──────────────────────────────────────────
+// 老版本把数据放在 exe 同级 data\，更新时会被旧版卸载器 RMDir /r $INSTDIR 清掉。安装器（build/installer.nsh）
+// 会在卸载旧版之前把整目录搬走；这里是第二道保险：万一安装器没搬（例如直接覆盖文件升级），
+// 新目录里还没有 settings.json 而老目录里有，就把应用状态拷过来。只拷状态，缓存 / 锁文件不带。
+const LEGACY_DATA_SKIP = [
+  'lockfile', 'DevToolsActivePort', '.write-probe',
+  'Cache', 'Code Cache', 'GPUCache', 'GPUPersistentCache', 'DawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache',
+  'GrShaderCache', 'ShaderCache', 'blob_storage', 'Network', 'Session Storage', 'Shared Dictionary', 'Dictionaries',
+]
+
+/** 把 exe 同级 data\ 里的应用状态拷到 target（仅打包态、仅新目录缺 settings.json 时）；返回拷贝的条目数，无需处理返回 -1 */
+function migrateLegacyDataDir(target) {
+  if (!app.isPackaged) return -1
+  let legacy
+  try {
+    legacy = path.join(path.dirname(app.getPath('exe')), 'data')
+    if (path.resolve(legacy) === path.resolve(target)) return -1
+    if (!fs.existsSync(path.join(legacy, 'settings.json')) || fs.existsSync(path.join(target, 'settings.json'))) return -1
+  } catch (e) {
+    bootLog('data migrate: probe failed ' + ((e && e.message) || e))
+    return -1
+  }
+  let copied = 0
+  for (const entry of fs.readdirSync(legacy, { withFileTypes: true })) {
+    if (!entry.name || LEGACY_DATA_SKIP.includes(entry.name)) continue
+    try {
+      fs.cpSync(path.join(legacy, entry.name), path.join(target, entry.name), { recursive: true })
+      copied++
+    } catch (e) {
+      bootLog('data migrate: copy failed ' + entry.name + ': ' + ((e && e.message) || e))
+    }
+  }
+  bootLog(`data migrate: ${copied} entries from ${legacy} -> ${target}`)
+  return copied
+}
+migrateLegacyDataDir(DATA_DIR)
 
 // ── 一键修复启动（--repair）：在 Chromium 初始化 profile 之前清锁文件与缓存 ──────────
 // 入口：托盘「一键修复启动」（正常退出后带 --repair 重启）或安装目录的「修复启动.bat」。
