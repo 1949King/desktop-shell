@@ -2920,6 +2920,76 @@ process.on('unhandledRejection', (err) => {
   console.error('MAIN_REJECTION ' + String(err))
 })
 
+// ── 启动自检：权限 / 磁盘 / 设置 / 安全软件 ──────────────────────────────
+// 全部只读探测，任一项失败只写日志，绝不阻塞启动。有提醒项才推给渲染层出一条可关闭的提示条；
+// 全部正常时用户无感（只在 boot log 留一行）。安全软件用 WMI SecurityCenter2 只读列出名称：
+// 不判断好坏、不劝卸载，只在真出了「图标消失 / 应用拉不起来」时告诉用户该去哪加信任。
+let selfCheckResult = null
+
+/** 已注册的安全软件名称（去重）；查询失败返回 []（未知不等于没有，也不据此告警） */
+function listSecurityProducts() {
+  return new Promise((resolve) => {
+    const ps = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; ' +
+      "try { @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop | ForEach-Object { $_.displayName }) | ConvertTo-Json -Compress } catch { '[]' }"
+    execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 10000 }, (err, stdout) => {
+      try {
+        const parsed = JSON.parse(String(stdout || '').replace(/^\uFEFF/, '').trim() || '[]')
+        const list = (Array.isArray(parsed) ? parsed : [parsed]).map((s) => String(s).trim()).filter(Boolean)
+        resolve([...new Set(list)])
+      } catch {
+        resolve([])
+      }
+    })
+  })
+}
+
+/** 把探测结果整理成提醒项（纯函数，便于测试）：level = warn 提醒 / bad 严重 / info 知会 */
+function buildSelfCheckNotes(input) {
+  const notes = []
+  if (input.admin) {
+    notes.push({ level: 'warn', title: '正以管理员身份运行', text: '从桌面打开的应用也会继承管理员权限，部分应用的拖放、输入法会异常。如非必要，请用普通权限启动。' })
+  }
+  if (input.freeMB >= 0 && input.freeMB < input.diskWarnMb) {
+    notes.push({ level: input.freeMB < 100 ? 'bad' : 'warn', title: '磁盘剩余空间不足',
+      text: '数据盘仅剩 ' + input.freeMB + 'MB（建议不低于 ' + input.diskWarnMb + 'MB），设置、剪贴板历史与图标缓存可能写入失败。' })
+  }
+  if (input.settingsCorrupt) {
+    notes.push({ level: 'warn', title: '设置文件已损坏，已恢复默认', text: '原文件已备份为数据目录内的 settings.json.corrupt-*.bak，需要时可人工找回。' })
+  }
+  if (!input.helperExe) {
+    notes.push({ level: 'warn', title: '常驻助手缺失', text: '找不到 DesktopSvc.exe，桌面图标接管与硬杀自愈改用 PowerShell 回退，部分功能会变慢。可重装或用「一键修复启动」。' })
+  }
+  const thirdParty = [...new Set(input.securityProducts || [])].filter((n) => !/defender|microsoft/i.test(n))
+  if (thirdParty.length) {
+    notes.push({ level: 'info', title: '检测到安全软件：' + thirdParty.join('、'), text: '若出现桌面图标消失、应用拉不起来或开机不自启，请把本程序加入它的信任区。' })
+  }
+  return notes
+}
+
+async function runStartupSelfCheck() {
+  const securityProducts = await listSecurityProducts()
+  // isAdmin 是同步 PowerShell（约 0.3~1s）：本函数整体延后到启动数秒后调用，避开首屏
+  const freeMB = dataDirFreeMb(DATA_DIR)
+  const input = {
+    admin: isAdmin(),
+    freeMB,
+    diskWarnMb: DISK_WARN_MB,
+    settingsCorrupt: bootPreflight.settingsCorrupt,
+    helperExe: fs.existsSync(path.join(TOOLS_DIR, 'DesktopSvc.exe')),
+    securityProducts,
+  }
+  const notes = buildSelfCheckNotes(input)
+  selfCheckResult = { at: Date.now(), freeMB, securityProducts, notes }
+  bootLog('selfcheck: admin=' + input.admin + ' free=' + freeMB + 'MB helper=' + input.helperExe +
+    ' security=[' + securityProducts.join('|') + '] notes=' + notes.length)
+  try {
+    if (notes.length && win && !win.isDestroyed()) win.webContents.send('selfcheck:notes', notes)
+  } catch (e) {
+    bootLog('selfcheck: notify renderer failed: ' + ((e && e.message) || e))
+  }
+  return selfCheckResult
+}
+
 app.whenReady().then(async () => {
   bootLog('whenReady')
   // 第二实例（已有壳在运行，只是来唤起它）：绝不建窗、不做启动对账。
@@ -3029,6 +3099,8 @@ app.whenReady().then(async () => {
   createTray()
   // 自动更新：仅打包版生效，启动 30s 后开始第一次检查
   initAutoUpdate()
+  // 启动自检（权限 / 磁盘 / 设置 / 安全软件）：延后 4s，不和首屏抢主线程；只在有提醒项时才打扰用户
+  setTimeout(() => { runStartupSelfCheck().catch((e) => bootLog('selfcheck: failed: ' + ((e && e.stack) || e))) }, 4000)
   globalShortcut.register('Control+Alt+D', toggleDesktop)
 
   // 沉浸式任务栏：Ctrl+Alt+T 切换（隐藏系统任务栏 ↔ 恢复）
@@ -3309,6 +3381,8 @@ app.whenReady().then(async () => {
   ipcMain.on('app:reportError', (_e, source, message) => {
     bootLog('renderer ' + String(source || 'error') + ': ' + String(message || '').slice(0, 300))
   })
+  // 启动自检结果：渲染层绑好监听时主动来取一次（自检可能比渲染层启动完成更早，推送会漏）
+  ipcMain.handle('selfcheck:get', () => selfCheckResult)
   // 点通知卡片跳到来源应用窗口（灵动岛 / 通知中心）
   ipcMain.handle('notify:open', (_e, target) => openNotifySource(target))
   ipcMain.handle('notify:clearOne', async (_e, id) => {

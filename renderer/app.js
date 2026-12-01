@@ -45,6 +45,31 @@ function toast(text) {
   toast._timer = setTimeout(() => t.classList.add('hidden'), 1600)
 }
 
+/* 启动自检提醒条（权限 / 磁盘 / 设置 / 安全软件）：主进程只在有提醒项时才推，
+   顶部居中出一张可关闭的卡片，25s 后自动收起；重复推送只替换内容不叠卡片 */
+function showSelfCheckNotes(notes) {
+  if (!Array.isArray(notes) || !notes.length) return
+  const box = el('div', 'selfcheck')
+  box.id = 'selfcheck'
+  box.appendChild(el('div', 'sc-head', `<span class="sc-title">启动自检 · ${notes.length} 项提醒</span>`))
+  const close = el('button', 'sc-close', '知道了')
+  close.addEventListener('click', () => box.remove())
+  box.querySelector('.sc-head').appendChild(close)
+  for (const n of notes) {
+    const row = el('div', 'sc-row' + (n.level === 'bad' ? ' bad' : n.level === 'info' ? ' info' : ''))
+    row.appendChild(el('div', 'sc-row-title', ''))
+    row.lastChild.textContent = n.title || ''
+    row.appendChild(el('div', 'sc-row-text', ''))
+    row.lastChild.textContent = n.text || ''
+    box.appendChild(row)
+  }
+  const old = $('#selfcheck')
+  if (old) old.remove()
+  document.body.appendChild(box)
+  clearTimeout(showSelfCheckNotes._timer)
+  showSelfCheckNotes._timer = setTimeout(() => { const b = $('#selfcheck'); if (b) b.remove() }, 25000)
+}
+
 /* 桥接调用兜底：window.desktop 上没有这个方法（preload 未同步）或调用抛错，
    都归一成 { ok:false, error }，调用方只看 ok，不产生未捕获的 Promise 拒绝 */
 async function desktopCall(name, ...args) {
@@ -4100,6 +4125,11 @@ function bindPalette() {
       const r = e && e.reason
       try { window.desktop.reportError('promise', r && r.message ? r.message : String(r)) } catch {}
     })
+  }
+  // 启动自检提醒：监听后续推送，并主动取一次结果（自检可能先于这里完成，只靠推送会漏）
+  if (window.desktop.onSelfCheckNotes) window.desktop.onSelfCheckNotes(showSelfCheckNotes)
+  if (window.desktop.selfCheckGet) {
+    window.desktop.selfCheckGet().then((r) => { if (r && r.notes) showSelfCheckNotes(r.notes) }).catch(() => {})
   }
 }
 

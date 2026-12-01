@@ -46,6 +46,9 @@ contextBridge.exposeInMainWorld('desktop', {
   notifyOpen: (t) => ipcRenderer.invoke('notify:open', t),
   // 渲染层未捕获异常回报主进程（写入 boot log，便于定位「没反应」类问题）
   reportError: (source, message) => ipcRenderer.send('app:reportError', String(source), String(message)),
+  // 启动自检提醒（权限 / 磁盘 / 安全软件）：主进程只在有提醒项时推送；get 用于渲染层晚绑定时不漏
+  onSelfCheckNotes: (cb) => ipcRenderer.on('selfcheck:notes', (_e, notes) => cb(notes)),
+  selfCheckGet: () => ipcRenderer.invoke('selfcheck:get'),
   lunarMonth: (y, m) => ipcRenderer.invoke('lunar:month', y, m),
   lunarDay: (y, m, d) => ipcRenderer.invoke('lunar:day', y, m, d),
   taskbarGet: () => ipcRenderer.invoke('taskbar:get'),
