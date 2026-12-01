@@ -1823,6 +1823,8 @@ let nativeFallbackActive = false
 // 兜底期间页面已在后台重载成功：用户下次唤回时不必再重载
 let nativeFallbackPageReady = false
 let nativeFallbackTimer = 0
+// 兜底期间后台重载后「既不就绪也不报错」的挂起检测（加固：原先只重载一次，之后没人管）
+let nativeFallbackCheckTimer = 0
 
 /** 兜底期间延后在后台重载一次，加载成功只标记就绪，仍保持原生桌面直到用户主动打开 */
 function scheduleFallbackRetry() {
@@ -1831,7 +1833,50 @@ function scheduleFallbackRetry() {
     if (quitting || !win || win.isDestroyed() || !nativeFallbackActive) return
     bootLog('fallback: background reload')
     try { win.reload() } catch {}
+    // 重载后一个周期内既没有 did-finish-load（会清掉本定时器）也没有崩：视为挂起，再排一次
+    clearTimeout(nativeFallbackCheckTimer)
+    nativeFallbackCheckTimer = setTimeout(() => {
+      if (quitting || !win || win.isDestroyed() || !nativeFallbackActive || nativeFallbackPageReady) return
+      bootLog('fallback: reload produced no ready page, schedule another retry')
+      scheduleFallbackRetry()
+    }, RENDER_FALLBACK_RETRY_MS)
   }, RENDER_FALLBACK_RETRY_MS)
+}
+
+// ── 看门狗：渲染层「活着但卡死」检测（加固）─────────────────────────────
+// Chromium 只在有输入挂起时才发 unresponsive，桌面壳大部分时间没有输入，卡死后会一直空着。
+// 做法：每 RENDER_PROBE_MS 往页面注入一次求值，连续 2 次超时无回应 → 强制崩溃渲染进程，
+// 交给既有的 render-process-gone 走退避重载 / 兜底流程（不新开恢复路径）。
+// 用「注入求值」而不是渲染端定时心跳：页面被遮挡 / 后台时定时器会被 Chromium 节流甚至冻结，
+// 心跳会误报；注入任务不受定时器节流影响。
+const RENDER_PROBE_MS = 20000
+const RENDER_PROBE_TIMEOUT_MS = 15000
+let renderProbing = false
+let renderProbeFail = 0
+
+/** 单次探测（由 createWindow 里的 setInterval 周期调用） */
+function probeRenderer() {
+  if (quitting || !win || win.isDestroyed() || renderProbing) return
+  // 隐藏（兜底 / 用户主动收起）或最小化时渲染层会被节流，探测没有意义
+  try { if (!win.isVisible() || win.isMinimized()) { renderProbeFail = 0; return } } catch { return }
+  renderProbing = true
+  let settled = false
+  const finish = (ok) => {
+    if (settled) return
+    settled = true
+    renderProbing = false
+    if (ok) { renderProbeFail = 0; return }
+    renderProbeFail += 1
+    bootLog('watchdog: renderer probe no answer in ' + RENDER_PROBE_TIMEOUT_MS + 'ms (fail ' + renderProbeFail + ')')
+    if (renderProbeFail < 2) return
+    renderProbeFail = 0
+    bootLog('watchdog: renderer hung, force crash to trigger reload')
+    try { win.webContents.forcefullyCrashRenderer() } catch (e) { bootLog('watchdog: crash failed: ' + ((e && e.message) || e)) }
+  }
+  setTimeout(() => finish(false), RENDER_PROBE_TIMEOUT_MS)
+  try {
+    Promise.resolve(win.webContents.executeJavaScript('1')).then(() => finish(true), () => finish(false))
+  } catch { finish(false) }
 }
 
 function enterNativeFallback(reason) {
@@ -1952,8 +1997,18 @@ function createWindow() {
   }
   win.webContents.on('unresponsive', () => {
     console.error('RENDER_UNRESPONSIVE')
+    // 加固：打包版没有控制台，原先这行只进 stderr 等于没记
+    bootLog('watchdog: renderer unresponsive, force crash + reload')
     try { win.webContents.forcefullyCrashRenderer() } catch {}
     setTimeout(() => { try { win && win.reload() } catch {} }, 600)
+  })
+  // 加固：渲染层「活着但卡死」（死循环 / 同步阻塞）时 Chromium 只在有输入挂起时才发 unresponsive，
+  // 桌面壳大部分时间没有输入，必须主动探测（见 probeRenderer）：连续 2 次求值无回应判定卡死 →
+  // 强制崩溃，交给上面的 render-process-gone 走既有的退避重载 / 兜底流程（不新开一条恢复路径）。
+  const renderWatchdog = setInterval(probeRenderer, RENDER_PROBE_MS)
+  // 子进程（GPU / 工具进程等）异常退出只留痕：Electron 会自行重启 GPU 进程，这里不额外处置
+  app.on('child-process-gone', (_e, details) => {
+    try { bootLog('watchdog: child gone ' + (details && details.type) + ' ' + (details && details.reason) + ' exit=' + (details && details.exitCode)) } catch {}
   })
   // 页面加载失败：窗口此刻是空的，直接走兜底退回原生桌面
   win.webContents.on('did-fail-load', (_e, code, desc, url, isMain) => {
@@ -1968,6 +2023,7 @@ function createWindow() {
     if (!nativeFallbackActive) return
     nativeFallbackPageReady = true
     clearTimeout(nativeFallbackTimer)
+    clearTimeout(nativeFallbackCheckTimer)
     bootLog('fallback: page reloaded in background, stay on native desktop until user opens shell')
   })
 
@@ -2949,6 +3005,8 @@ app.whenReady().then(async () => {
     clearInterval(shellWatchdog)
     clearInterval(layerGuard)
     stopForegroundWatcher()
+    clearInterval(renderWatchdog)
+    clearTimeout(nativeFallbackCheckTimer)
   })
   // 焦点/失焦/显示切换后强制刷新透明合成面，防白色残影与图标迟显
   win.on('show', nudgeComposite)
