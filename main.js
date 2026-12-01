@@ -3021,9 +3021,13 @@ function buildSelfCheckNotes(input) {
 async function runStartupSelfCheck() {
   const securityProducts = await listSecurityProducts()
   // isAdmin 是同步 PowerShell（约 0.3~1s）：本函数整体延后到启动数秒后调用，避开首屏
+  // 「以管理员身份运行」只提醒一次（负责人要求）：提醒过就记进 settings.adminNoticeShown，之后不再弹；其余检查每次照常
+  const adminRun = isAdmin()
+  const adminNoticed = !!loadSettings().adminNoticeShown
+  if (adminRun && !adminNoticed) saveSettings({ adminNoticeShown: true })
   const freeMB = dataDirFreeMb(DATA_DIR)
   const input = {
-    admin: isAdmin(),
+    admin: adminRun && !adminNoticed,
     freeMB,
     diskWarnMb: DISK_WARN_MB,
     settingsCorrupt: bootPreflight.settingsCorrupt,
@@ -3032,7 +3036,7 @@ async function runStartupSelfCheck() {
   }
   const notes = buildSelfCheckNotes(input)
   selfCheckResult = { at: Date.now(), freeMB, securityProducts, notes }
-  bootLog('selfcheck: admin=' + input.admin + ' free=' + freeMB + 'MB helper=' + input.helperExe +
+  bootLog('selfcheck: admin=' + adminRun + ' adminNoticed=' + adminNoticed + ' free=' + freeMB + 'MB helper=' + input.helperExe +
     ' security=[' + securityProducts.join('|') + '] notes=' + notes.length)
   try {
     if (notes.length && win && !win.isDestroyed()) win.webContents.send('selfcheck:notes', notes)
