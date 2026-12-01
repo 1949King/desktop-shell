@@ -85,6 +85,35 @@ function pickDataDir() {
 }
 
 const DATA_DIR = pickDataDir()
+
+// ── 一键修复启动（--repair）：在 Chromium 初始化 profile 之前清锁文件与缓存 ──────────
+// 入口：托盘「一键修复启动」（正常退出后带 --repair 重启）或安装目录的「修复启动.bat」。
+// 只清锁文件与各类缓存；设置、剪贴板历史、最近使用、图标布局一律不动。
+const REPAIR_CACHE_ENTRIES = [
+  'lockfile', 'DevToolsActivePort',
+  'Cache', 'Code Cache', 'GPUCache', 'GPUPersistentCache', 'DawnGraphiteCache', 'DawnWebGPUCache',
+  'GrShaderCache', 'ShaderCache', 'Session Storage', 'Network',
+]
+
+/** 清理数据目录里的锁文件与缓存；返回实际删掉的条目名（不存在的跳过，失败的记日志） */
+function repairDataDir(dir) {
+  const removed = []
+  for (const name of REPAIR_CACHE_ENTRIES) {
+    const target = path.join(dir, name)
+    try {
+      if (!fs.existsSync(target)) continue
+      fs.rmSync(target, { recursive: true, force: true })
+      removed.push(name)
+    } catch (e) {
+      bootLog('repair: remove failed ' + name + ': ' + ((e && e.message) || e))
+    }
+  }
+  return removed
+}
+if (process.argv.includes('--repair')) {
+  bootLog('repair: cleaning ' + DATA_DIR)
+  bootLog('repair: removed ' + (repairDataDir(DATA_DIR).join(', ') || '(nothing to remove)'))
+}
 try {
   app.setPath('userData', DATA_DIR)
 } catch (e) {
@@ -2412,6 +2441,8 @@ function buildTrayMenu() {
     // 兜底入口：界面卡住 / 出错时一键回到原生桌面（不退出壳），再点一次可叫回
     { label: '还原原生桌面（不退出）', click: () => { if (win && !win.isDestroyed() && win.isVisible()) toggleDesktop() } },
     { label: '还原原生桌面并退出', click: () => gracefulQuit() },
+    // 一键修复启动：桌面打不开 / 白屏 / 图标消失时的自助出口（清锁文件与缓存后重启）
+    { label: '一键修复启动（清锁文件 / 缓存后重启）', click: () => requestRepairRestart() },
     { type: 'separator' },
     // 方案 B 开关（实验，已知限制见 embedShellWindow）：勾选=壳挂进系统桌面层（显示桌面不闪），取消=原行为
     {
@@ -2597,6 +2628,22 @@ function requestUpdateInstall() {
   updateInstallRequested = true
   bootLog('updater: install requested by user')
   gracefulQuit()
+}
+
+/** 托盘「一键修复启动」：走统一退出流程（还原桌面、收尾助手），退出前登记带 --repair 重启 */
+let repairRestartRequested = false
+function requestRepairRestart() {
+  if (quitting) return
+  repairRestartRequested = true
+  bootLog('repair: restart requested by user')
+  gracefulQuit()
+}
+
+/** 重启参数：保留用户原有启动参数，去掉旧的 --repair 再补一个（幂等） */
+function relaunchArgsWithRepair(argv) {
+  const args = (argv || []).filter((a) => a !== '--repair')
+  args.push('--repair')
+  return args
 }
 
 /** 等文件不再被占用：运行中的 exe 无法以写方式打开，以此确认助手进程已退出；超时也放行并记日志 */
@@ -4025,6 +4072,8 @@ async function gracefulQuit() {
     try { await installDownloadedUpdate() } catch (e) { bootLog('updater: install failed: ' + ((e && e.message) || e)) }
   }
   bootLog('quit: restore done, calling app.quit()')
+  // 一键修复启动：退出后带 --repair 重启，新实例启动最早期清锁文件与缓存（见 repairDataDir）
+  if (repairRestartRequested) app.relaunch({ args: relaunchArgsWithRepair(process.argv.slice(1)) })
   app.quit()
   bootLog('quit: app.quit() returned')
 }

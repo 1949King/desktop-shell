@@ -71,8 +71,15 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "桌面外壳"
+      "shortcutName": "桌面外壳",
+      "include": "build/installer.nsh"
     },
-    "asar": false
+    "asar": false,
+    "extraFiles": [
+      {
+        "from": "tools/repair-start.bat",
+        "to": "修复启动.bat"
+      }
+    ]
   }
 }
