@@ -67,11 +67,26 @@ function toolFile(name) {
 // 2026-12-02 起不再用「exe 同级 data\」：更新时 electron-builder 的卸载模板会 RMDir /r $INSTDIR，
 // 实测 0.6.0→0.6.1 把设置 / 剪贴板历史 / 图标布局整体清空（搬迁见 build/installer.nsh 与下方 migrateLegacyDataDir）。
 // 逐个候选试探，找一个真正可写的，避免 Chromium 建不了 profile 锁而直接退出。
+// 真实安装 = 打包态且「exe 所在目录包含本文件所在目录」（resources\app 一定在安装目录里）。
+// 测试用 node_modules\electron\dist\electron.exe 直起时 isPackaged 也是 true，但本文件（项目根）不在 exe 目录下：
+// 那种情况不能碰 %LOCALAPPDATA%\DesktopShell\data —— 那是常驻壳的真实用户数据（2026-12-02 回归时实测写进去过一次）。
+function isRealInstall() {
+  try {
+    const rel = path.relative(path.dirname(app.getPath('exe')), ROOT)
+    return !!app.isPackaged && rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
+  } catch {
+    return !!app.isPackaged
+  }
+}
+
 function pickDataDir() {
   const candidates = []
-  if (app.isPackaged) candidates.push(path.join(process.env.LOCALAPPDATA || os.homedir(), 'DesktopShell', 'data'))
+  const realInstall = isRealInstall()
+  if (realInstall) candidates.push(path.join(process.env.LOCALAPPDATA || os.homedir(), 'DesktopShell', 'data'))
+  // 非真实安装（开发态 / 测试直起 electron.exe）：保持原顺序 exe 同级 data\ → 项目根 data\；
+  // 不再把 %LOCALAPPDATA%\DesktopShell\data 当候选，避免开发实例落到真实用户数据上
+  if (app.isPackaged && !realInstall) candidates.push(path.join(path.dirname(app.getPath('exe')), 'data'))
   if (!app.isPackaged) candidates.push(path.join(ROOT, 'data'))
-  if (!app.isPackaged) candidates.push(path.join(process.env.LOCALAPPDATA || os.homedir(), 'DesktopShell', 'data'))
   candidates.push(path.join(app.getPath('userData'), 'shell-data'))
   for (const dir of candidates) {
     try {
@@ -100,7 +115,7 @@ const LEGACY_DATA_SKIP = [
 
 /** 把 exe 同级 data\ 里的应用状态拷到 target（仅打包态、仅新目录缺 settings.json 时）；返回拷贝的条目数，无需处理返回 -1 */
 function migrateLegacyDataDir(target) {
-  if (!app.isPackaged) return -1
+  if (!isRealInstall()) return -1
   let legacy
   try {
     legacy = path.join(path.dirname(app.getPath('exe')), 'data')
