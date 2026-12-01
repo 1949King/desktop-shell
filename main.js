@@ -1882,6 +1882,8 @@ const RENDER_PROBE_MS = 20000
 const RENDER_PROBE_TIMEOUT_MS = 15000
 let renderProbing = false
 let renderProbeFail = 0
+// 探测定时器句柄（createWindow 里赋值，窗口 closed 时清掉）
+let renderWatchdogHandle = 0
 
 /** 单次探测（由 createWindow 里的 setInterval 周期调用） */
 function probeRenderer() {
@@ -2034,7 +2036,8 @@ function createWindow() {
   // 加固：渲染层「活着但卡死」（死循环 / 同步阻塞）时 Chromium 只在有输入挂起时才发 unresponsive，
   // 桌面壳大部分时间没有输入，必须主动探测（见 probeRenderer）：连续 2 次求值无回应判定卡死 →
   // 强制崩溃，交给上面的 render-process-gone 走既有的退避重载 / 兜底流程（不新开一条恢复路径）。
-  const renderWatchdog = setInterval(probeRenderer, RENDER_PROBE_MS)
+  // 句柄挂到模块级（renderWatchdogHandle）：窗口 closed 事件在 whenReady 里收尾，要能清掉这个定时器
+  renderWatchdogHandle = setInterval(probeRenderer, RENDER_PROBE_MS)
   // 子进程（GPU / 工具进程等）异常退出只留痕：Electron 会自行重启 GPU 进程，这里不额外处置
   app.on('child-process-gone', (_e, details) => {
     try { bootLog('watchdog: child gone ' + (details && details.type) + ' ' + (details && details.reason) + ' exit=' + (details && details.exitCode)) } catch {}
@@ -3122,7 +3125,7 @@ app.whenReady().then(async () => {
     clearInterval(shellWatchdog)
     clearInterval(layerGuard)
     stopForegroundWatcher()
-    clearInterval(renderWatchdog)
+    clearInterval(renderWatchdogHandle)
     clearTimeout(nativeFallbackCheckTimer)
   })
   // 焦点/失焦/显示切换后强制刷新透明合成面，防白色残影与图标迟显

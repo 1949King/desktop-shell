@@ -1545,6 +1545,8 @@ body.taskbar-on.panel-open .sheet-bottom.open { bottom: 0; }
   background: rgba(6, 10, 18, 0.58);
   backdrop-filter: blur(10px);
 }
+/* 本项目没有全局 .hidden 规则（各组件各自定义）：必须显式写，否则浮层会常驻并挡住整个桌面 */
+.recover.hidden { display: none; }
 .recover-card {
   width: min(420px, calc(100vw - 48px));
   padding: 26px 28px 22px;
@@ -1597,9 +1599,12 @@ body.taskbar-on.panel-open .sheet-bottom.open { bottom: 0; }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-/* ── 启动自检提醒条（顶部居中、灵动岛下方；可关闭，25s 自动收起）── */
+/* ── 启动自检提醒条（顶部居中、灵动岛下方；可关闭，25s 自动收起）──
+   z-index 压在桌面小组件之上、抽屉 / 控制中心 / Dock（60+）之下；卡片本身不拦截点击（只有「知道了」可点），
+   否则会盖住控制中心的滑块并吃掉点击 */
 .selfcheck {
-  position: fixed; top: 88px; left: 50%; z-index: 900;
+  position: fixed; top: 88px; left: 50%; z-index: 20;
+  pointer-events: none;
   transform: translateX(-50%);
   width: min(440px, calc(100vw - 360px));
   padding: 14px 16px 12px;
@@ -1613,6 +1618,7 @@ body.taskbar-on.panel-open .sheet-bottom.open { bottom: 0; }
 .sc-head { display: flex; align-items: center; justify-content: space-between; }
 .sc-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
 .sc-close {
+  pointer-events: auto;
   height: 24px; padding: 0 11px;
   border-radius: 99px; border: 1px solid var(--stroke);
   background: rgba(255, 255, 255, 0.07); color: var(--text-dim);
