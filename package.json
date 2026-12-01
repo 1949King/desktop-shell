@@ -1,6 +1,6 @@
 {
   "name": "win-desktop-shell",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "private": true,
   "description": "Windows 桌面外壳：桌面层模式 + 鸿蒙大文件夹 + Niagara 列表 + 通知中心",
   "author": "local",
