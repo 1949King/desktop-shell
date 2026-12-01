@@ -92,6 +92,90 @@ try {
 }
 bootLog(`data dir=${DATA_DIR} packaged=${app.isPackaged} userData=${app.getPath('userData')}`)
 
+// ── 启动预检 ①：数据目录体检（必须早于建窗）────────────────────────────
+// 磁盘：剩余空间过低时 Chromium 缓存 / 剪贴板历史 / 设置都可能写失败。
+// 设置：settings.json 损坏时 loadSettings 会静默当成空配置（用户表现为「设置全丢」），
+// 这里先把坏文件原样备份再继续，至少留下可人工找回的原文；结果交给启动自检做提示。
+const DISK_WARN_MB = 500
+const bootPreflight = { freeMB: -1, settingsCorrupt: false }
+
+/** 数据目录剩余空间（MB）；statfs 不可用或查询失败返回 -1（表示未知，不据此告警） */
+function dataDirFreeMb(dir) {
+  try {
+    const st = fs.statfsSync(dir)
+    return Math.floor((Number(st.bavail) * Number(st.bsize)) / (1024 * 1024))
+  } catch {
+    return -1
+  }
+}
+
+function preflightDataDir() {
+  bootPreflight.freeMB = dataDirFreeMb(DATA_DIR)
+  if (bootPreflight.freeMB >= 0 && bootPreflight.freeMB < DISK_WARN_MB) {
+    bootLog('preflight: LOW DISK ' + bootPreflight.freeMB + 'MB at ' + DATA_DIR)
+  }
+  const sf = path.join(DATA_DIR, 'settings.json')
+  try {
+    const raw = fs.readFileSync(sf, 'utf8')
+    try {
+      JSON.parse(raw)
+    } catch (e) {
+      // 只备份不删除：loadSettings 读不了会当空配置，下次保存自然写入新文件
+      const bak = sf + '.corrupt-' + new Date().toISOString().replace(/[:.]/g, '-')
+      fs.copyFileSync(sf, bak)
+      bootLog('preflight: settings.json corrupt (' + ((e && e.message) || e) + '), backup -> ' + path.basename(bak))
+      bootPreflight.settingsCorrupt = true
+    }
+  } catch {}
+  bootLog(`preflight: free=${bootPreflight.freeMB}MB settingsCorrupt=${bootPreflight.settingsCorrupt}`)
+  return bootPreflight
+}
+
+// ── 启动预检 ②：僵尸进程识别（心跳文件）───────────────────────────────
+// 常驻实例每 HEARTBEAT_MS 落一次盘；新实例拿不到单实例锁时读它：
+// 心跳正常 → 持锁实例活着，维持原行为（唤起它后自己退出）；
+// 心跳停止超过 ZOMBIE_AFTER_MS 且该 pid 仍是壳本体 → 主进程卡死，征得用户确认后结束并重启。
+// 不用心跳就不加判定：仅凭「拿不到锁」无法区分「正常运行」与「卡死」。
+const HEARTBEAT_FILE = path.join(DATA_DIR, 'heartbeat.json')
+const HEARTBEAT_MS = 5000
+const ZOMBIE_AFTER_MS = 30000
+let heartbeatTimer = 0
+
+/** 常驻实例启动心跳；只在拿到单实例锁后调用 */
+function startHeartbeat() {
+  clearInterval(heartbeatTimer)
+  const beat = () => {
+    try { fs.writeFileSync(HEARTBEAT_FILE, JSON.stringify({ pid: process.pid, at: Date.now() })) } catch {}
+  }
+  heartbeatTimer = setInterval(beat, HEARTBEAT_MS)
+  beat()
+}
+
+/** 读心跳：{ pid, ageMs }；文件缺失 / 损坏返回 null */
+function readHeartbeat(file) {
+  try {
+    const hb = JSON.parse(fs.readFileSync(file || HEARTBEAT_FILE, 'utf8'))
+    if (!hb || !Number.isInteger(hb.pid) || !hb.at) return null
+    return { pid: hb.pid, ageMs: Date.now() - Number(hb.at) }
+  } catch {
+    return null
+  }
+}
+
+/** 该 pid 是否还活着且就是壳本体（防 pid 被别的程序复用后误杀）；tasklist 输出为 CSV：["映像名","pid",...] */
+function isShellPidAlive(pid, execPath, run) {
+  const want = path.basename(execPath).toLowerCase()
+  try {
+    const out = String(run(['/FI', 'PID eq ' + pid, '/FO', 'CSV', '/NH']))
+    const first = out.split('\n').find((l) => l.includes('"'))
+    const name = first ? first.split('","')[0].replace(/^"/, '').toLowerCase() : ''
+    return name === want
+  } catch {
+    return false
+  }
+}
+preflightDataDir()
+
 // P0：常驻原生图标服务（tools/DesktopSvc.exe）；不可用时自动回退 PowerShell
 // P1：WMI/Explorer COM 拉起失败会降级为普通子进程，此时「硬杀自愈」不可用，需要明确告警
 let degradedAlertShown = false
@@ -2691,6 +2775,43 @@ async function captureAndQuit() {
 // 单实例：桌面壳只允许一个进程，重复启动时唤回已有实例
 const gotLock = app.requestSingleInstanceLock()
 bootLog(`singleInstanceLock=${gotLock}`)
+// 持锁的常驻实例开始写心跳（供之后的新实例做僵尸判定）
+if (gotLock) startHeartbeat()
+
+/** 第二实例收尾：持锁实例心跳正常 → 直接退出（原行为）；卡死 → 对话框确认后结束并重启 */
+function exitSecondaryOrReviveZombie() {
+  const hb = readHeartbeat()
+  bootLog('secondary: heartbeat=' + (hb ? hb.pid + ' age=' + hb.ageMs + 'ms' : 'none'))
+  const alive = !!(hb && isShellPidAlive(hb.pid, process.execPath, (args) => execFileSync('tasklist', args, { windowsHide: true, timeout: 8000, encoding: 'utf8' })))
+  if (hb && hb.ageMs > ZOMBIE_AFTER_MS && alive) {
+    let choice = 1
+    try {
+      choice = dialog.showMessageBoxSync({
+        type: 'warning',
+        title: '桌面外壳',
+        message: '桌面外壳没有响应',
+        detail: '它已在后台运行，但已超过 ' + Math.round(hb.ageMs / 1000) + ' 秒没有心跳，可能是卡住了。\n' +
+          '选择「结束并重启」会关闭它并重新启动，桌面图标与任务栏会在重启时自动还原。',
+        buttons: ['结束并重启', '取消'],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+      })
+    } catch (e) {
+      bootLog('secondary: zombie dialog failed: ' + ((e && e.message) || e))
+    }
+    if (choice === 0) {
+      bootLog('secondary: kill zombie pid ' + hb.pid + ' and relaunch')
+      try {
+        execFileSync('taskkill', ['/F', '/T', '/PID', String(hb.pid)], { windowsHide: true, timeout: 8000 })
+      } catch (e) {
+        bootLog('secondary: taskkill failed: ' + ((e && e.message) || e))
+      }
+      app.relaunch()
+    }
+  }
+  app.quit()
+}
 // ── 触控板三指手势：由 Windows 手势映射调用「程序 + --gesture=up|down|left」──
 function gestureFromArgv(argv) {
   const hit = (argv || []).find((a) => typeof a === 'string' && a.startsWith('--gesture='))
@@ -2715,7 +2836,8 @@ if (gestureFromArgv(process.argv)) {
 
 if (!gotLock) {
   bootLog('quit: another instance holds the lock')
-  app.quit()
+  // 原先是这里直接 app.quit()。现在改为不在这里退：等 ready 后先做僵尸判定（持锁实例卡死时弹对话框），
+  // 再由 whenReady 里的 exitSecondaryOrReviveZombie 统一退出
 } else {
   app.on('second-instance', (_e, argv) => {
     if (!win) return
@@ -2747,7 +2869,7 @@ app.whenReady().then(async () => {
   // 第二实例（已有壳在运行，只是来唤起它）：绝不建窗、不做启动对账。
   // 原先这里照常建窗 → 一块全屏壳盖在用户当前应用上面（图标 / Dock 与应用重合），
   // 退出时还会走还原流程把原生图标和任务栏还回来、关掉常驻助手。
-  if (!gotLock) { bootLog('secondary instance: skip startup, exit'); app.quit(); return }
+  if (!gotLock) { bootLog('secondary instance: skip startup, exit'); exitSecondaryOrReviveZombie(); return }
   // 崩溃遗留恢复必须先于建窗：否则渲染端穿透 hide 会先看到遗留 hidden=1
   // 按所有权规则不认领，随后恢复 show 又把图标露出 → 重合复发
   try {
