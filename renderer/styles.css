@@ -1759,3 +1759,5 @@ body.first-launch .launch-item {
 .gd-index { font-size: 12px; opacity: .7; min-width: 44px; text-align: center; }
 /* 本项目没有全局 .hidden 规则：关于面板里的「下载安装包」必须显式隐藏 */
 #ab-download.hidden { display: none; }
+/* 引导步骤文案较长时允许滚动，避免小屏溢出 */
+.gd-body { overflow-y: auto; scrollbar-width: thin; }
