@@ -1362,6 +1362,17 @@ const RUNONCE_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce
 const RUNONCE_NAME = 'DesktopShellIconRestore'
 let iconRecoverChain = Promise.resolve()
 
+// 诊断（2026-12-05）：同步读注册表里的 HideIcons（0 / 1；-1 = 读不到）。真实关机时注册表是最终真相
+function readHideIconsRegSync() {
+  try {
+    const out = execFileSync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced', '/v', 'HideIcons'], { windowsHide: true, timeout: 1500, encoding: 'utf8' })
+    const m = out.match(/HideIcons\s+REG_DWORD\s+0x([0-9a-f]+)/i)
+    return m ? Number.parseInt(m[1], 16) : 0
+  } catch {
+    return -1
+  }
+}
+
 /** 登记 / 撤销登录兜底。登记幂等；助手不存在时无法兜底，直接跳过 */
 function setIconRecoverHook(enabled) {
   const helper = path.join(TOOLS_DIR, 'DesktopSvc.exe')
@@ -3110,6 +3121,15 @@ app.whenReady().then(async () => {
   // 按所有权规则不认领，随后恢复 show 又把图标露出 → 重合复发
   try {
     const s0 = loadSettings()
+    // 诊断（2026-12-05）：开机第一现场 —— 任何还原动作之前，把遗留状态原样记下来
+    try {
+      const ro = execFileSync('reg', ['query', RUNONCE_KEY], { windowsHide: true, timeout: 1500, encoding: 'utf8' })
+      bootLog('startup: leftover regHideIcons=' + readHideIconsRegSync() + ' takeover=' + s0.takeover + ' passthrough=' + s0.passthroughIcons + ' taskbarHidden=' + s0.taskbarHidden
+        + ' helperState=' + fs.readFileSync(path.join(DATA_DIR, 'helper-state.json'), 'utf8').trim()
+        + ' runOnceHook=' + (/DesktopShellIconRestore/.test(ro) ? 'present' : 'absent'))
+    } catch (e) {
+      bootLog('startup: leftover snapshot failed: ' + ((e && e.message) || e))
+    }
     if (s0.passthroughIcons && !s0.takeover) {
       await runDesktopTool( ['-Action', 'show'])
       saveSettings({ passthroughIcons: false })
@@ -3148,10 +3168,12 @@ app.whenReady().then(async () => {
   })
   // Windows 注销 / 关机：系统会话结束时不会走完整个退出流程，必须同步兜底还原图标
   win.on('session-end', () => {
-    bootLog('session-end: restore desktop synchronously')
+    bootLog('session-end: restore desktop synchronously (regHideIcons=' + readHideIconsRegSync() + ')')
     // 会话即将结束：此时拉起安装器会被系统一并终止，留下装了一半的安装目录
     updateInstallCancelled = true
     restoreDesktopNow()
+    // 诊断（2026-12-05）：还原返回后的现场 —— 判断是「没跑到」还是「跑了但被 Explorer 回写」
+    bootLog('session-end: restore returned (regHideIcons=' + readHideIconsRegSync() + ' helperRunning=' + desktopService.isRunning() + ')')
   })
   // 系统「显示桌面」（Win+D / 三指下滑等原生手势）不会触发普通窗口事件，
   // 靠常驻前台窗口监听识别 peek 的开始/结束（见 handleForegroundClass）。
@@ -4147,6 +4169,12 @@ async function gracefulQuit() {
 
 // 退出前把系统任务栏和桌面图标都还回去，绝不把用户留在「没桌面」的状态
 function restoreDesktopNow() {
+  // 诊断（2026-12-05）：进入还原时的完整现场（退出 / 会话结束阶段只有同步日志靠得住）
+  try {
+    bootLog('quit(sync): enter done=' + desktopRestoreDone + ' gotLock=' + gotLock + ' helperEnabled=' + desktopService.isEnabled() + ' helperRunning=' + desktopService.isRunning()
+      + ' taskbarHidden=' + taskbarHidden + ' takeover=' + loadSettings().takeover + ' passthrough=' + loadSettings().passthroughIcons + ' iconsHiddenByUs=' + iconsHiddenByUs
+      + ' regHideIcons=' + readHideIconsRegSync())
+  } catch {}
   if (desktopRestoreDone) return
   // 第二实例从未接管过桌面，不能替持锁的常驻实例还原
   if (!gotLock) { desktopRestoreDone = true; return }
