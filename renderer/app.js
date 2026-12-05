@@ -4191,6 +4191,9 @@ function bindPalette() {
   if (window.desktop.onPanelOpen) {
     window.desktop.onPanelOpen((name) => {
       if (name && ['drawer', 'shade', 'niagara'].includes(name)) panel.open(name)
+      // 托盘「关于」「使用引导」（2026-12-05）
+      if (name === 'about') openAbout()
+      if (name === 'guide') openGuide()
     })
   }
   // 通知实时推送：灵动岛即时弹出，不用等打开通知中心
@@ -5051,6 +5054,9 @@ async function boot() {
   setTimeout(() => toast(`已载入 ${state.apps.length} 个应用 · 滚轮放边缘可开抽屉`), 900)
   // 首次启动入场：从屏幕中心扩散（只在数据目录首次出现时播一次）
   playFirstLaunchIfDue().catch(() => {})
+  // 关于面板 / 使用引导（2026-12-05）：绑定按钮；没看过引导且没关「自动显示」时自动弹一次
+  bindAboutGuide()
+  openGuideIfDue().catch(() => {})
 }
 
 /* 首次启动入场动画：一圈光环从屏幕中心荡开，桌面图标 / 小组件 / Dock / 灵动岛按「离中心的距离」
@@ -5085,6 +5091,169 @@ async function playFirstLaunchIfDue() {
     document.querySelectorAll('.launch-item').forEach((n) => { n.classList.remove('launch-item'); n.style.removeProperty('--launch-delay') })
   }, 1600)
   return count > 0
+}
+
+/* ── 关于面板 / 使用引导（2026-12-05）────────────────────────────
+   关于：版本、功能清单、快捷键、运行环境、更新状态与链接（GitHub 发布页 + 安装包直链）。
+   引导：没看过且没关「自动显示」时启动自动弹一次；托盘「使用引导」随时重开。 */
+const ABOUT_FEATURES = [
+  ['桌面接管', '用外壳替换 Windows 桌面：图标、程序坞、灵动岛、通知中心、卡片栏'],
+  ['壁纸穿透', '壁纸 / 动态壁纸直接透出，桌面图标仍由外壳管理'],
+  ['应用抽屉与搜索', 'Alt+1 应用抽屉、Alt+3 全部应用、Alt+Space 全局搜索（可算式）'],
+  ['中转站', '剪贴板历史 + 文件暂存，图片和文件可直接拖出'],
+  ['控制中心', '亮度 / 音量 / 快捷开关 / 通知 / 日历 / 最近使用'],
+  ['自动更新', '联网时从 GitHub Releases 检查、下载并安装新版本'],
+]
+const ABOUT_KEYS = [
+  ['Ctrl+Alt+D', '显示 / 隐藏桌面（外壳与原生桌面切换，不退出）'],
+  ['Alt+1 / Alt+2 / Alt+3', '应用抽屉 / 通知中心 / 全部应用'],
+  ['Alt+Space', '全局搜索'],
+  ['Alt+V', '中转站（剪贴板历史）'],
+  ['托盘图标右键', '还原原生桌面、一键修复启动、关于、使用引导、检查更新'],
+]
+const GUIDE_STEPS = [
+  { title: '欢迎使用桌面外壳', html: '<p>它把 Windows 桌面换成更适合触控和大屏的界面：图标、程序坞、灵动岛、通知中心都在这里。</p><p>任何时候想回到原来的桌面，都可以用 <b>Ctrl+Alt+D</b>，或在右下角托盘图标上点右键。</p>' },
+  { title: '怎么打开东西', html: '<p>双击图标打开应用；<b>Alt+1</b> 打开应用抽屉，<b>Alt+3</b> 看全部应用，<b>Alt+Space</b> 直接搜索（还能算式，比如 12*3.5）。</p><p>屏幕边缘可以滚轮或拖动：上缘是通知，下缘是应用，右缘是全部应用列表。</p>' },
+  { title: '想回到原来的桌面', html: '<p><b>Ctrl+Alt+D</b>：在「外壳桌面」和「Windows 原生桌面」之间切换，不退出。</p><p>托盘右键还有「还原原生桌面并退出」，以及「一键修复启动」——桌面打不开、图标不见时用它。</p>' },
+  { title: '更新与版本', html: '<p>联网时外壳会自动从 GitHub 检查新版本，下载完成后在托盘提示「重启并安装更新」。</p><p>想看当前版本、更新状态或手动下载：托盘右键 →「关于」。</p>' },
+  { title: '开始使用', html: '<p>就这些。可以随时在托盘右键 →「使用引导」再看一遍。</p><p>如果不想以后启动时再弹这个引导，取消勾选左下角的「以后启动时自动显示」。</p>' },
+]
+const GUIDE_DEFAULT_RELEASE_PAGE = 'https://github.com/1949King/desktop-shell/releases/latest'
+let guideIndex = 0
+
+/** 按更新状态刷新关于面板的文案、徽标与按钮（主进程推送 update:state 时也会调用） */
+function aboutRenderUpdate(u) {
+  if (!u) return
+  const badge = $('#ab-badge')
+  const line = $('#ab-update-line')
+  const dl = $('#ab-download')
+  const check = $('#ab-check')
+  const st = u.state || 'idle'
+  let text = ''
+  if (!u.packaged) { text = '开发态：不检查更新。可在发布页手动下载：' + (u.releasePage || GUIDE_DEFAULT_RELEASE_PAGE); badge.textContent = '开发态'; badge.className = 'ab-badge' }
+  else if (st === 'checking') { text = '正在检查更新…'; badge.textContent = '检查中'; badge.className = 'ab-badge' }
+  else if (st === 'downloading') { text = '发现新版本 v' + u.version + '，正在下载 ' + (u.percent || 0) + '%'; badge.textContent = '有新版本'; badge.className = 'ab-badge new' }
+  else if (st === 'downloaded') { text = '新版本 v' + u.version + ' 已下载完成：托盘右键 →「重启并安装更新」'; badge.textContent = '已下载'; badge.className = 'ab-badge new' }
+  else if (st === 'latest') { text = '当前已是最新版本'; badge.textContent = '最新'; badge.className = 'ab-badge' }
+  else if (st === 'error') { text = '上次检查失败：可能是网络不通。可以在发布页手动下载安装包'; badge.textContent = '检查失败'; badge.className = 'ab-badge' }
+  else { text = '尚未检查更新（启动 30 秒后会自动检查一次）'; badge.textContent = '未检查'; badge.className = 'ab-badge' }
+  line.textContent = text
+  if (u.downloadUrl) { dl.classList.remove('hidden'); dl.dataset.url = u.downloadUrl } else { dl.classList.add('hidden'); dl.dataset.url = '' }
+  if (check) check.disabled = !u.packaged || st === 'checking' || st === 'downloading'
+}
+
+async function openAbout() {
+  const box = $('#about-modal')
+  if (!box) return
+  box.classList.remove('hidden')
+  const ul = $('#ab-features')
+  ul.innerHTML = ''
+  ABOUT_FEATURES.forEach(([k, v]) => { const li = document.createElement('li'); li.innerHTML = '<b>' + k + '</b>：' + v; ul.appendChild(li) })
+  const kl = $('#ab-keys')
+  kl.innerHTML = ''
+  ABOUT_KEYS.forEach(([k, v]) => { const li = document.createElement('li'); li.innerHTML = '<b>' + k + '</b>：' + v; kl.appendChild(li) })
+  let info = null
+  try { info = window.desktop.appInfo ? await window.desktop.appInfo() : null } catch {}
+  if (!info) { $('#ab-update-line').textContent = '读取版本信息失败'; return }
+  $('#ab-version').textContent = 'v' + info.version
+  const env = []
+  env.push('Electron ' + info.electron + ' · Chromium ' + info.chrome + ' · Node ' + info.node)
+  env.push(info.admin ? '以管理员身份运行' : '普通用户运行')
+  if (info.helper) env.push('桌面助手：' + (info.helper.running ? '运行中' : '未运行') + (info.helper.mode ? '（' + info.helper.mode + '）' : ''))
+  env.push('更新源：GitHub Releases（1949King/desktop-shell）')
+  $('#ab-env').innerHTML = env.map((t) => '<div>' + t + '</div>').join('')
+  aboutRenderUpdate(info.update)
+  // 更新状态推送只绑一次
+  if (window.desktop.onUpdateState && !window.__aboutUpdateBound) {
+    window.__aboutUpdateBound = true
+    window.desktop.onUpdateState((u) => aboutRenderUpdate(u))
+  }
+}
+
+function closeAbout() {
+  const b = $('#about-modal')
+  if (b) b.classList.add('hidden')
+}
+
+function guideRender() {
+  const s = GUIDE_STEPS[guideIndex]
+  $('#gd-step').innerHTML = '<h3>' + s.title + '</h3>' + s.html
+  $('#gd-index').textContent = (guideIndex + 1) + ' / ' + GUIDE_STEPS.length
+  $('#gd-prev').disabled = guideIndex === 0
+  $('#gd-next').textContent = guideIndex === GUIDE_STEPS.length - 1 ? '完成' : '下一步'
+}
+
+async function openGuide() {
+  const box = $('#guide-modal')
+  if (!box) return
+  guideIndex = 0
+  guideRender()
+  box.classList.remove('hidden')
+  try {
+    const s = await window.desktop.settingsGet()
+    $('#gd-auto').checked = !!(s && s.guideAuto !== false)
+  } catch {}
+  // 打开即视为看过：之后不再自动弹（仍可从托盘重开）
+  try { await window.desktop.settingsSet({ guideSeen: true }) } catch {}
+}
+
+async function closeGuide() {
+  const box = $('#guide-modal')
+  if (!box || box.classList.contains('hidden')) return
+  box.classList.add('hidden')
+  try {
+    const patch = { guideSeen: true, guideAuto: $('#gd-auto').checked }
+    await window.desktop.settingsSet(patch)
+    state.settings = Object.assign({}, state.settings, patch)
+  } catch {}
+}
+
+/** 没看过引导、且没关「自动显示」时，启动后自动弹一次 */
+async function openGuideIfDue() {
+  let s = null
+  try { s = await window.desktop.settingsGet() } catch {}
+  if (s && (s.guideSeen === true || s.guideAuto === false)) return
+  await openGuide()
+}
+
+function bindAboutGuide() {
+  if (window.__aboutGuideBound) return
+  window.__aboutGuideBound = true
+  const on = (id, fn) => { const n = $(id); if (n) n.addEventListener('click', fn) }
+  on('#ab-close', closeAbout)
+  on('#about-modal', (e) => { if (e.target.id === 'about-modal') closeAbout() })
+  on('#ab-check', async () => {
+    const btn = $('#ab-check')
+    btn.disabled = true
+    try {
+      const r = await window.desktop.checkUpdate()
+      if (r && r.update) aboutRenderUpdate(r.update)
+      if (r && !r.ok) toast('开发态不检查更新')
+    } catch {}
+  })
+  on('#ab-release', async () => {
+    let url = GUIDE_DEFAULT_RELEASE_PAGE
+    try { const i = await window.desktop.appInfo(); if (i && i.update && i.update.releasePage) url = i.update.releasePage } catch {}
+    try { await window.desktop.openExternal(url) } catch {}
+  })
+  on('#ab-download', async () => {
+    const u = $('#ab-download').dataset.url
+    if (u) { try { await window.desktop.openExternal(u) } catch {} }
+  })
+  on('#gd-close', closeGuide)
+  on('#guide-modal', (e) => { if (e.target.id === 'guide-modal') closeGuide() })
+  on('#gd-prev', () => { if (guideIndex > 0) { guideIndex -= 1; guideRender() } })
+  on('#gd-next', () => { if (guideIndex < GUIDE_STEPS.length - 1) { guideIndex += 1; guideRender() } else closeGuide() })
+  const auto = $('#gd-auto')
+  if (auto) auto.addEventListener('change', () => { window.desktop.settingsSet({ guideAuto: auto.checked }).catch(() => {}) })
+  // Esc 关闭（面板打开时优先于其它 Esc 行为）
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return
+    const ab = $('#about-modal')
+    const gd = $('#guide-modal')
+    if (ab && !ab.classList.contains('hidden')) { e.preventDefault(); e.stopPropagation(); closeAbout(); return }
+    if (gd && !gd.classList.contains('hidden')) { e.preventDefault(); e.stopPropagation(); closeGuide() }
+  }, true)
 }
 
 // 错误边界接管启动：boot 抛错 / 超时不返回时由 index.html 的内联守卫弹「可恢复」浮层；守卫缺失时按原行为直接启动

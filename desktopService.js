@@ -446,11 +446,23 @@ function getStatus() {
   }
 }
 
+/** 关于面板用：常驻助手此刻是否真的在应答。WMI 拉起时没有子进程句柄，isRunning() 恒为 false，不代表实际 */
+async function ping(timeout) {
+  if (!isEnabled()) return false
+  try {
+    const res = await callRaw('ping', timeout || 800)
+    return !!(res && res.ok)
+  } catch {
+    return false
+  }
+}
+
 module.exports = {
   init,
   isEnabled,
   isRunning,
   getStatus,
+  ping,
   callAction,
   callOnceSync,
   subscribeForeground,

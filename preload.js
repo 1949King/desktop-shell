@@ -100,6 +100,10 @@ contextBridge.exposeInMainWorld('desktop', {
   openUri: (u) => ipcRenderer.invoke('shell:openUri', u),
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   settingsSet: (p) => ipcRenderer.invoke('settings:set', p),
+  // 关于面板 / 使用引导（2026-12-05）：版本与运行环境、更新状态与链接、手动检查更新
+  appInfo: () => ipcRenderer.invoke('app:info'),
+  checkUpdate: () => ipcRenderer.invoke('app:checkUpdate'),
+  onUpdateState: (cb) => ipcRenderer.on('update:state', (_e, s) => cb(s)),
   // 应用右键菜单：新建文件夹 / 以管理员身份运行 / 进程顶层窗口 / 结束进程（先礼貌关闭，必要时强制）
   newFolder: () => ipcRenderer.invoke('desktop:newFolder'),
   runAsAdmin: (p) => ipcRenderer.invoke('app:runAsAdmin', p),

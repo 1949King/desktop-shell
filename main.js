@@ -2493,8 +2493,22 @@ function buildTrayMenu() {
     },
     // 自动更新：文案随更新状态走（见 updateTrayItem）
     updateTrayItem(),
+    { type: 'separator' },
+    // 关于 / 使用引导：打开壳内面板（2026-12-05）
+    { label: '关于（版本 / 更新 / 功能）', click: () => openShellPanel('about') },
+    { label: '使用引导', click: () => openShellPanel('guide') },
     { label: '退出', click: () => gracefulQuit() },
   ]
+}
+
+/** 托盘 / 外部请求打开壳内某个面板：先确保壳可见再通知渲染层（与手势入口 applyGesture 同一路径） */
+function openShellPanel(name) {
+  if (!win || win.isDestroyed()) return false
+  shellHiddenByUser = false
+  win.show()
+  raiseForPanel()
+  win.webContents.send('panel:open', name)
+  return true
 }
 
 /** 按当前状态重建托盘菜单（更新状态 / 下载进度变化时调用） */
@@ -2520,6 +2534,42 @@ let updateNoticeShown = false      // 本次运行已提示过「有新版本」
 let updateInstallCancelled = false // 系统会话结束（注销 / 关机）时不安装
 let updateCheckDelayTimer = 0
 let updateCheckIntervalTimer = 0
+let updateDownloadUrl = ''        // 发现新版本时的安装包直链（关于面板用）
+const RELEASE_PAGE_URL = 'https://github.com/1949King/desktop-shell/releases/latest'
+const RELEASE_DOWNLOAD_BASE = 'https://github.com/1949King/desktop-shell/releases/download/'
+
+/** 更新状态快照（关于面板 / 渲染层推送用） */
+function updateSnapshot() {
+  return {
+    state: updateState,
+    version: updateVersion,
+    percent: updatePercent,
+    current: app.getVersion(),
+    packaged: app.isPackaged,
+    releasePage: RELEASE_PAGE_URL,
+    downloadUrl: updateDownloadUrl,
+  }
+}
+
+/** 把更新状态推给渲染层（关于面板实时刷新；窗口不存在时静默） */
+function pushUpdateState() {
+  try {
+    if (win && !win.isDestroyed()) win.webContents.send('update:state', updateSnapshot())
+  } catch {}
+}
+
+/** 从 electron-updater 的 info 里取安装包直链：files[0].url 通常是 Release 附件名，需要拼上下载基址 */
+function pickDownloadUrl(info) {
+  try {
+    const f = info && Array.isArray(info.files) ? info.files[0] : null
+    const url = f && f.url ? String(f.url) : ''
+    if (!url) return ''
+    if (/^https?:/i.test(url)) return url
+    return RELEASE_DOWNLOAD_BASE + 'v' + ((info && info.version) || updateVersion) + '/' + url.replace(/^\/+/, '')
+  } catch {
+    return ''
+  }
+}
 
 /** electron-updater 的日志参数转成一行文本（只取文本，序列化失败不抛） */
 function formatUpdaterLog(args) {
@@ -2553,17 +2603,19 @@ function loadAppUpdater() {
   return appUpdater
 }
 
-/** 更新状态变化：落日志并刷新托盘文案 */
+/** 更新状态变化：落日志、刷新托盘文案并推给渲染层（关于面板） */
 function setUpdateState(state) {
   updateState = state
   bootLog('updater: state -> ' + state + (updateVersion ? ' (v' + updateVersion + ')' : ''))
   try { refreshTrayMenu() } catch (e) { bootLog('updater: tray refresh failed: ' + ((e && e.message) || e)) }
+  pushUpdateState()
 }
 
 /** 绑定更新器事件：状态只在这里流转 */
 function setupAppUpdater(updater) {
   updater.on('update-available', (info) => {
     updateVersion = (info && info.version) || ''
+    updateDownloadUrl = pickDownloadUrl(info)
     setUpdateState('downloading')
   })
   updater.on('update-not-available', () => setUpdateState('latest'))
@@ -2573,9 +2625,11 @@ function setupAppUpdater(updater) {
     if (percent === updatePercent) return
     updatePercent = percent
     try { refreshTrayMenu() } catch {}
+    pushUpdateState()
   })
   updater.on('update-downloaded', (info) => {
     updateVersion = (info && info.version) || ''
+    updateDownloadUrl = pickDownloadUrl(info) || updateDownloadUrl
     setUpdateState('downloaded')
     noticeUpdateReady()
   })
@@ -3481,6 +3535,31 @@ app.whenReady().then(async () => {
   ipcMain.handle('selfcheck:get', () => selfCheckResult)
   // 渲染层启动信息：firstLaunch 供「首次启动入场动画」判定（见 renderer playFirstLaunchIfDue）
   ipcMain.handle('boot:info', () => ({ firstLaunch: !!bootPreflight.firstLaunch }))
+  // 关于面板（2026-12-05）：版本 / 运行环境 / 更新状态与链接
+  ipcMain.handle('app:info', async () => {
+    let helper = null
+    try {
+      helper = typeof desktopService.getStatus === 'function' ? desktopService.getStatus() : null
+      // WMI 拉起时没有子进程句柄，isRunning() 恒为 false：用一次真实 ping 判断助手是否在应答
+      if (helper && typeof desktopService.ping === 'function') helper.running = await desktopService.ping(800)
+    } catch {}
+    return {
+      version: app.getVersion(),
+      packaged: app.isPackaged,
+      electron: process.versions.electron || '',
+      chrome: process.versions.chrome || '',
+      node: process.versions.node || '',
+      admin: isAdmin(),
+      helper,
+      update: updateSnapshot(),
+    }
+  })
+  // 关于面板的「检查更新」：开发态没有更新器，如实告诉渲染层
+  ipcMain.handle('app:checkUpdate', () => {
+    if (!app.isPackaged) return { ok: false, reason: 'dev', update: updateSnapshot() }
+    runUpdateCheck(true)
+    return { ok: true, update: updateSnapshot() }
+  })
   // 首次启动只算一次：这里就把 settings.json 落盘
   if (bootPreflight.firstLaunch) saveSettings({ firstRunAt: Date.now() })
   // 点通知卡片跳到来源应用窗口（灵动岛 / 通知中心）
