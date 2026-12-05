@@ -2,6 +2,10 @@
 ; 安装目录根的 修复启动.bat 由 package.json 的 extraFiles 放入
 ; 位置与主快捷方式一致：未设菜单分类时直接在开始菜单根，设了则在分类目录下（见 electron-builder common.nsh 的 setLinkVars）
 !macro customInstall
+  ; 根治（2026-12-05）：≤0.6.3 用 0x7402 隐藏图标时，Explorer 会把 HideIcons=1 写进注册表并跨重启残留，
+  ; 实测真实关机后下次开机空桌面 30s~1min。新版本不再写它，安装时一次性清掉旧遗留与旧登录兜底登记。
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "HideIcons"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\RunOnce" "DesktopShellIconRestore"
   ; 桌面入口（负责人要求）：放快捷方式而不是复制 bat——复制件会随版本更新过期，快捷方式始终指向安装目录里最新的那份
   CreateShortCut "$DESKTOP\修复启动.lnk" "$INSTDIR\修复启动.bat" "" "$INSTDIR\DesktopShell.exe" 0 "" "" "桌面外壳一键修复启动"
   !ifdef MENU_FILENAME

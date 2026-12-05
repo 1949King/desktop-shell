@@ -13,11 +13,7 @@ function Write-Result($text) {
   Write-Output $text
 }
 
-$KEY = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
-$NAME = 'HideIcons'
-
-# 延迟编译：退出还原时先把注册表改回来，再处理桌面视图。
-# Add-Type 冷启动可能 5s+，若放在脚本顶部会拖慢退出、甚至被调用方超时杀掉导致图标没还原。
+# 2026-12-05 根治：不再读写注册表 HideIcons（0x7402 会让 Explorer 写它并跨重启残留 → 开机空桌面）
 $script:nativeReady = $false
 function Ensure-Native {
   if ($script:nativeReady) { return }
@@ -30,6 +26,8 @@ public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cla
 public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder sb, int max);
 [DllImport("user32.dll")]
 public static extern bool IsWindowVisible(IntPtr hWnd);
+[DllImport("user32.dll")]
+public static extern bool ShowWindow(IntPtr hWnd, int cmd);
 [DllImport("user32.dll")]
 public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 [DllImport("shell32.dll")]
@@ -62,43 +60,24 @@ function Find-DefView {
   return $null
 }
 
-# 桌面图标的真实可见状态（视图或注册表任一为隐藏即视为隐藏，便于自愈失步）
+# 桌面图标的真实可见状态：只看视图（2026-12-05 根治后不再读写注册表 HideIcons）
 function Get-HiddenState {
   Ensure-Native
-  $regHidden = $false
-  try {
-    $v = (Get-ItemProperty -Path $KEY -Name $NAME -ErrorAction Stop).$NAME
-    if ($null -ne $v) { $regHidden = ([int]$v -eq 1) }
-  } catch {
-    $regHidden = $false
-  }
   $pair = Find-DefView
-  if ($null -ne $pair) {
-    $viewHidden = -not [Win32.DeskCtl]::IsWindowVisible($pair.list)
-    return ($viewHidden -or $regHidden)
-  }
-  return $regHidden
+  if ($null -ne $pair) { return (-not [Win32.DeskCtl]::IsWindowVisible($pair.list)) }
+  return $false
 }
 
-# 0x7402 是系统“显示桌面图标”命令：切换视图可见性，并同步写 HideIcons。
-# 注意它不是“刷新”，重复发送会来回翻转，所以必须「读状态 → 需要时切一次 → 校验」。
+# 只动当前会话的图标视图窗口（SW_HIDE=0 / SW_SHOW=5），不发 0x7402、不写注册表：
+# 0x7402 会让 Explorer 把 HideIcons 写进注册表并跨重启残留（实测下次开机空桌面 30s~1min）。
 function Set-IconVisible([bool]$wantVisible) {
   Ensure-Native
   for ($i = 0; $i -lt 4; $i++) {
     $pair = Find-DefView
     if ($null -eq $pair) { break }
-    $visible = [Win32.DeskCtl]::IsWindowVisible($pair.list)
-    if ($visible -eq $wantVisible) { break }
-    [void][Win32.DeskCtl]::SendMessage($pair.def, 0x111, [IntPtr]0x7402, [IntPtr]::Zero)
+    if ([Win32.DeskCtl]::IsWindowVisible($pair.list) -eq $wantVisible) { break }
+    [void][Win32.DeskCtl]::ShowWindow($pair.list, $(if ($wantVisible) { 5 } else { 0 }))
     Start-Sleep -Milliseconds 350
-  }
-  # 以视图实际状态回写注册表：修复历史失步（视图已显示但 HideIcons 仍为 1，或反之）
-  $pair = Find-DefView
-  if ($null -eq $pair) {
-    Set-ItemProperty -Path $KEY -Name $NAME -Value ([int](-not $wantVisible)) -Type DWord -Force
-  } else {
-    $actualHidden = -not [Win32.DeskCtl]::IsWindowVisible($pair.list)
-    Set-ItemProperty -Path $KEY -Name $NAME -Value ([int]$actualHidden) -Type DWord -Force
   }
   # 轻量刷新，确保图标立即重绘
   [Win32.DeskCtl]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)

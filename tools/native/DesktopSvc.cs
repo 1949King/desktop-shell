@@ -1,8 +1,9 @@
 // DesktopShell 常驻图标服务（P0 骨架）
 // 职责：通过命名管道接收指令，串行地隐藏/还原原生桌面图标，并落盘状态供崩溃恢复。
 // 设计要点：
-//   1) 状态以「桌面真实视图」为准，注册表 HideIcons 只作为副产品同步；
-//   2) 0x7402 是切换命令，只在状态不符时发送一次，并轮询校验；
+//   1) 隐藏只动当前会话的视图窗口：不发 0x7402、不写注册表 —— 0x7402 会让 Explorer 把 HideIcons 写进
+//      注册表并跨重启残留（实测：真实关机时助手被系统一起杀掉，下次开机空桌面 30s~1min）；
+//   2) 本轮仍拥有隐藏时每秒巡检一次，Explorer 把图标显示回来就再藏；
 //   3) 单线程处理命令，天然串行，替代 Electron 侧的 iconOpChain 竞态处理；
 //   4) 父进程消失 / 收到 shutdown 时，只还原「自己隐藏过」的图标。
 
@@ -37,6 +38,8 @@ namespace DesktopShell
         private static readonly object _logLock = new object();
         // 上次检查 helper.log 大小的时刻（Environment.TickCount），用于日志轮转限频
         private static int _logSizeCheckTick;
+        // 图标显隐互斥：命令线程与巡检线程都动视图，必须串行，否则「显示」可能落在「巡检再藏」之后
+        private static readonly object IconLock = new object();
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
 
         private static int Main(string[] args)
@@ -77,15 +80,24 @@ namespace DesktopShell
             Log(string.Format("start pid={0} pipe={1} state={2}",
                 Process.GetCurrentProcess().Id, _pipeName, _stateDir));
 
+            // 旧版本（≤0.6.3）遗留：HideIcons=1 是跨重启的 Explorer 设置，启动时一次性清掉；
+            // 新版本不再写它，之后用户自己用 Explorer 隐藏的图标不会被碰
+            if (Icons.ReadRegistryHidden())
+            {
+                Log("legacy: clearing leftover HideIcons=1 from a previous version");
+                Icons.WriteRegistryHidden(false);
+            }
+
             // 启动对账：上次异常退出且图标是本服务隐藏的，先还原为可见（宁可见不可丢）
             StateStore.StartSession(_stateDir);
 
+            StartHideEnforcer();
             if (_parentPid > 0) StartParentWatch();
             // 事件订阅走独立线程与独立管道，保证命令服务始终可响应
             Thread eventThread = new Thread(RunEventServer) { IsBackground = true, Name = "helper-events" };
             eventThread.Start();
             RunServer();
-            StateStore.RestoreIfOwned(_stateDir);
+            lock (IconLock) { StateStore.RestoreIfOwned(_stateDir); }
             Log("exit clean");
             GC.KeepAlive(mutex);
             return 0;
@@ -153,11 +165,6 @@ namespace DesktopShell
                     break;
                 case "audio.get":
                     result = Json.Serialize(Audio.Snapshot());
-                    break;
-                case "icons.recover":
-                    // 登录兜底（RunOnce 调用）：真实关机时壳与助手被系统直接杀掉、来不及还原，
-                    // HideIcons=1 跨重启残留而壳又没自启 → 空桌面。只还「本次登录之前遗留」的隐藏。
-                    result = Json.Serialize(StateStore.RecoverAtLogon(_stateDir));
                     break;
                 case "audio.mute":
                     result = Json.Serialize(Audio.ToggleMute());
@@ -405,20 +412,26 @@ namespace DesktopShell
                         result = ShellLayer.Unembed(Convert.ToInt64(req["value"]));
                         break;
                     case "icons.hide":
-                        Icons.SetVisible(false);
-                        // 等视图重新排布后再取快照，避免 itemCount 短暂为 0
-                        Thread.Sleep(60);
-                        StateStore.SetOwned(_stateDir, true, true);
-                        result = Icons.Snapshot();
+                        lock (IconLock)
+                        {
+                            Icons.SetVisible(false);
+                            // 等视图重新排布后再取快照，避免 itemCount 短暂为 0
+                            Thread.Sleep(60);
+                            StateStore.SetOwned(_stateDir, true, true);
+                            result = Icons.Snapshot();
+                        }
                         break;
                     case "icons.show":
-                        Icons.SetVisible(true);
-                        Thread.Sleep(60);
-                        StateStore.SetOwned(_stateDir, false, false);
-                        result = Icons.Snapshot();
+                        lock (IconLock)
+                        {
+                            Icons.SetVisible(true);
+                            Thread.Sleep(60);
+                            StateStore.SetOwned(_stateDir, false, false);
+                            result = Icons.Snapshot();
+                        }
                         break;
                     case "shutdown":
-                        StateStore.RestoreIfOwned(_stateDir);
+                        lock (IconLock) { StateStore.RestoreIfOwned(_stateDir); }
                         _shutdownRequested = true;
                         result = new Dictionary<string, object> { { "bye", true } };
                         break;
@@ -523,6 +536,43 @@ namespace DesktopShell
             Log("fgwatch ended");
         }
 
+        // ── 维持隐藏：Explorer 刷新桌面 / 重建视图 / 重启 Explorer 后把图标显示回来时再藏 ──
+        // 只在「本轮仍由本服务隐藏」时生效；不写任何跨重启状态，所以重启后天然不需要还原。
+        private static void StartHideEnforcer()
+        {
+            Thread thread = new Thread(delegate()
+            {
+                int lastLogTick = 0;
+                while (!_shutdownRequested)
+                {
+                    Thread.Sleep(1000);
+                    try
+                    {
+                        lock (IconLock)
+                        {
+                            if (!StateStore.OwnsHidden(_stateDir)) continue;
+                            if (Icons.EnsureHidden())
+                            {
+                                int now = Environment.TickCount;
+                                if (unchecked((uint)(now - lastLogTick)) > 10000)
+                                {
+                                    lastLogTick = now;
+                                    Log("enforce: view was shown again, re-hid icons");
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        Log("enforce failed: " + e.Message);
+                    }
+                }
+            });
+            thread.IsBackground = true;
+            thread.Name = "helper-hide-enforcer";
+            thread.Start();
+        }
+
         // ── 父进程看护：Electron 死掉时还原图标并退出 ────────────────
         private static void StartParentWatch()
         {
@@ -538,7 +588,7 @@ namespace DesktopShell
                 {
                     Native.WaitForSingleObject(handle, Native.INFINITE);
                     Log("parent exited, restore owned icons");
-                    StateStore.RestoreIfOwned(_stateDir);
+                    lock (IconLock) { StateStore.RestoreIfOwned(_stateDir); }
                     Environment.Exit(0);
                 });
                 thread.IsBackground = true;
@@ -584,8 +634,8 @@ namespace DesktopShell
     {
         private const string RegKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
         private const string RegValueName = "HideIcons";
-        private const uint WM_COMMAND = 0x0111;
-        private const int CMD_TOGGLE_ICONS = 0x7402;
+        private const int SW_HIDE = 0;
+        private const int SW_SHOW = 5;
         private const uint LVM_GETITEMCOUNT = 0x1004;
         private const int SHCNE_ASSOCCHANGED = 0x08000000;
 
@@ -597,6 +647,9 @@ namespace DesktopShell
 
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int cmd);
 
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
@@ -640,6 +693,7 @@ namespace DesktopShell
             return true;
         }
 
+        /// <summary>读注册表里的 HideIcons（只用于清理旧版本遗留与诊断，隐藏本身不再依赖它）</summary>
         internal static bool ReadRegistryHidden()
         {
             try
@@ -658,7 +712,7 @@ namespace DesktopShell
             }
         }
 
-        private static void WriteRegistryHidden(bool hidden)
+        internal static void WriteRegistryHidden(bool hidden)
         {
             try
             {
@@ -673,31 +727,28 @@ namespace DesktopShell
             }
         }
 
-        /// <summary>按真实视图设置图标可见性；0x7402 只在需要时切换一次</summary>
+        /// <summary>只动当前会话的图标视图窗口（SW_HIDE / SW_SHOW），不发 0x7402、不写注册表</summary>
         internal static void SetVisible(bool wantVisible)
         {
             IntPtr defView, listView;
             for (int i = 0; i < 4; i++)
             {
                 if (!TryFindDefView(out defView, out listView)) break;
-                bool visible = IsWindowVisible(listView);
-                if (visible == wantVisible) break;
-                SendMessage(defView, WM_COMMAND, (IntPtr)CMD_TOGGLE_ICONS, IntPtr.Zero);
+                if (IsWindowVisible(listView) == wantVisible) break;
+                ShowWindow(listView, wantVisible ? SW_SHOW : SW_HIDE);
                 Thread.Sleep(80);
             }
-
-            // 以视图实际状态回写注册表，消除历史失步
-            bool actualHidden;
-            if (TryFindDefView(out defView, out listView))
-            {
-                actualHidden = !IsWindowVisible(listView);
-            }
-            else
-            {
-                actualHidden = !wantVisible;
-            }
-            WriteRegistryHidden(actualHidden);
             try { SHChangeNotify(SHCNE_ASSOCCHANGED, 0, IntPtr.Zero, IntPtr.Zero); } catch { }
+        }
+
+        /// <summary>视图被 Explorer 重新显示时再藏一次；返回是否真的重新隐藏了</summary>
+        internal static bool EnsureHidden()
+        {
+            IntPtr defView, listView;
+            if (!TryFindDefView(out defView, out listView)) return false;
+            if (!IsWindowVisible(listView)) return false;
+            ShowWindow(listView, SW_HIDE);
+            return true;
         }
 
         internal static Dictionary<string, object> Snapshot()
@@ -711,7 +762,8 @@ namespace DesktopShell
             {
                 try { items = (int)SendMessage(listView, LVM_GETITEMCOUNT, IntPtr.Zero, IntPtr.Zero); } catch { }
             }
-            bool hidden = hasView ? ((!viewVisible) || registryHidden) : registryHidden;
+            // 隐藏只看视图：注册表值不再参与判断（保留 registryHidden 仅供诊断）
+            bool hidden = hasView && !viewVisible;
 
             Dictionary<string, object> result = new Dictionary<string, object>();
             result["hidden"] = hidden;
@@ -1285,85 +1337,12 @@ namespace DesktopShell
             Write(dir, state);
         }
 
-        /// <summary>
-        /// 登录兜底还原：只处理「是本服务隐藏、且是本次登录之前遗留」的图标。
-        /// 判定用 helper-state.json 的 updated 对比本次登录起点（explorer 启动时间）：
-        /// 自启的壳如果已在本轮登录内重新隐藏，updated 必然晚于登录起点 → 不动，不与壳抢状态。
-        /// </summary>
-        internal static Dictionary<string, object> RecoverAtLogon(string dir)
+        /// <summary>本轮是否仍由本服务隐藏着图标（巡检线程用，只读）</summary>
+        internal static bool OwnsHidden(string dir)
         {
             SessionState state = Read(dir);
-            bool stale = IsFromPreviousLogon(state.updated);
-            // 以「此刻图标是否真的被隐藏」为准，不再只信 owned：
-            // 助手不可用时壳会退回 PowerShell 隐藏图标，那条路径不写 helper-state，
-            // 于是 owned=false / hidden=false 但注册表 HideIcons=1，只靠 owned 会漏还原（实测开机空桌面）。
-            // 本命令只由壳自己登记的 RunOnce 在登录时调用，stale 保证不会误动同一轮登录内新隐藏的状态。
-            bool hiddenNow = false;
-            try { hiddenNow = Convert.ToBoolean(Icons.Snapshot()["hidden"]); } catch { }
-            bool restored = false;
-            if (stale && hiddenNow)
-            {
-                Program.Log("recover at logon: icons left hidden by previous logon, restoring (owned=" + state.owned + ", hiddenNow=" + hiddenNow + ")");
-                Icons.SetVisible(true);
-                Thread.Sleep(60);
-                state.owned = false;
-                state.hidden = false;
-                Write(dir, state);
-                restored = true;
-            }
-            else
-            {
-                Program.Log("recover at logon: nothing to restore (stale=" + stale + ", hiddenNow=" + hiddenNow + ")");
-            }
-            Dictionary<string, object> result = new Dictionary<string, object>();
-            result["ok"] = true;
-            result["restored"] = restored;
-            result["hidden"] = Icons.Snapshot()["hidden"];
-            return result;
+            return state.owned && state.hidden;
         }
-
-        /// <summary>状态是否早于本次登录。时间戳损坏时按遗留处理（宁可见不可丢）</summary>
-        private static bool IsFromPreviousLogon(string updated)
-        {
-            DateTime written;
-            if (!DateTime.TryParseExact(updated, "yyyy-MM-ddTHH:mm:ss.fff",
-                System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.None, out written))
-            {
-                return true;
-            }
-            DateTime logonStart = LogonStartTime();
-            return logonStart == DateTime.MinValue || written < logonStart;
-        }
-
-        /// <summary>本次登录起点：取最早的 explorer 启动时间（注销重登也会更新）；取不到退回系统启动时间</summary>
-        private static DateTime LogonStartTime()
-        {
-            DateTime earliest = DateTime.MaxValue;
-            try
-            {
-                foreach (Process p in Process.GetProcessesByName("explorer"))
-                {
-                    using (p)
-                    {
-                        try
-                        {
-                            if (p.StartTime < earliest) earliest = p.StartTime;
-                        }
-                        catch { }
-                    }
-                }
-            }
-            catch { }
-            if (earliest != DateTime.MaxValue) return earliest;
-            // 没找到 explorer（极少见）：用系统运行时长推算启动时间；再失败返回 MinValue = 视为遗留
-            ulong ticks = GetTickCount64();
-            if (ticks == 0) return DateTime.MinValue;
-            return DateTime.Now - TimeSpan.FromMilliseconds(ticks);
-        }
-
-        [DllImport("kernel32")]
-        private static extern ulong GetTickCount64();
     }
 
     /// <summary>Windows 默认输出设备音量：直接走 Core Audio，不模拟多媒体键。</summary>
