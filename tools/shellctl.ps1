@@ -1,4 +1,4 @@
-﻿param(
+param(
   [string]$Action = 'list',
   [long]$Hwnd = 0,
   [long]$ShellPid = 0,
@@ -94,6 +94,8 @@ public class ShellCtl {
             d["h"] = h.ToInt64();
             d["title"] = title;
             d["pid"] = (int)pid;
+            // 进程名（不含 .exe）：Dock 用它把「运行中的窗口」对回应用图标
+            try { d["exe"] = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); } catch { d["exe"] = ""; }
             res.Add(d);
             return true;
         }, IntPtr.Zero);

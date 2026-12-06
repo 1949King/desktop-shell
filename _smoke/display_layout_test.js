@@ -26,8 +26,8 @@ function check(name, ok, detail) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-const SIG_A = { sig: '2560x1600@1.25', d: { bounds: { x: 0, y: 0, width: 2560, height: 1600 }, workArea: { x: 0, y: 0, width: 2560, height: 1540 }, scaleFactor: 1.25 } }
-const SIG_B = { sig: '1920x1080@1', d: { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 }, scaleFactor: 1 } }
+const SIG_A = { sig: '2560x1600@1.25', d: { id: 1, bounds: { x: 0, y: 0, width: 2560, height: 1600 }, workArea: { x: 0, y: 0, width: 2560, height: 1540 }, scaleFactor: 1.25 } }
+const SIG_B = { sig: '1920x1080@1', d: { id: 2, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 }, scaleFactor: 1 } }
 
 function makeWorld(initial) {
   const log = { setBounds: [], send: [], lower: [] }
@@ -41,7 +41,7 @@ function makeWorld(initial) {
   }
   const ctx = {
     win,
-    screen: { getPrimaryDisplay: () => SIG_A.d },
+    screen: { getPrimaryDisplay: () => SIG_A.d, getAllDisplays: () => [SIG_A.d] },
     taskbarHidden: false,
     loadSettings: () => JSON.parse(JSON.stringify(store)),
     saveSettings: (patch) => { store = { ...store, ...patch } },
@@ -53,9 +53,10 @@ function makeWorld(initial) {
   }
   vm.createContext(ctx)
   // 测试里用 var 声明，才能从 ctx 上读写 displaySig（产品代码里是 let）
-  vm.runInContext(grab('displaySignature') + '\nvar displaySig = ""\nvar displayRefitTimer = 0\n' +
+  vm.runInContext(grab('displaySignature') + '\n' + grab('displaysTopologySignature') + '\n' + grab('layoutKeyForDisplay') +
+    '\nvar displaySig = ""\nvar displayRefitTimer = 0\nvar displayWindows = new Map()\n' +
     grab('rememberIconPos') + '\n' + grab('scheduleDisplayRefit') + '\n' + grab('fitFullScreen'), ctx)
-  return { ctx, log, store: () => store, use: (d) => { ctx.screen.getPrimaryDisplay = () => d } }
+  return { ctx, log, store: () => store, use: (d) => { ctx.screen.getPrimaryDisplay = () => d; ctx.screen.getAllDisplays = () => [d] } }
 }
 
 async function main() {
@@ -89,10 +90,10 @@ async function main() {
     w.ctx.rememberIconPos('', { x: 1 })
     check('remember: empty sig ignored', Object.keys(w.store().layoutByDisplay).length === 1)
   }
-  // ── refit：签名没变只铺满 ──
+  // ── refit：拓扑签名没变只铺满 ──
   {
     const w = makeWorld({})
-    w.ctx.displaySig = SIG_A.sig
+    w.ctx.displaySig = '1:2560x1600@1.25'
     w.ctx.scheduleDisplayRefit()
     await sleep(450)
     check('same sig: fit once', w.log.setBounds.length === 1, w.log.setBounds)
@@ -108,48 +109,37 @@ async function main() {
     check('debounce: 5 calls -> 1 fit', w.log.setBounds.length === 1, w.log.setBounds)
     check('debounce: 1 notify', w.log.send.length === 1, w.log.send)
   }
-  // ── 新屏幕无记录 → 沿用并归档 ──
+  // ── 新拓扑：铺满 + 通知每块屏各自取布局 + 校正层级 ──
   {
     const w = makeWorld({ iconPos: { 'a.png': { x: 300, y: 400 } } })
-    w.ctx.displaySig = SIG_A.sig
+    w.ctx.displaySig = '1:2560x1600@1.25'
     w.use(SIG_B.d)
     w.ctx.scheduleDisplayRefit()
     await sleep(450)
     const p = w.log.send[0] && w.log.send[0].p
-    check('no memo: fit to new primary', w.log.setBounds[0] && w.log.setBounds[0].width === 1920, w.log.setBounds)
-    check('no memo: carried-over iconPos kept', w.store().iconPos['a.png'].x === 300, w.store().iconPos)
-    check('no memo: archived under new sig', w.store().layoutByDisplay[SIG_B.sig].iconPos['a.png'].x === 300)
-    check('no memo: restored=false', !!p && p.restored === false, p)
-    check('no memo: payload size/scale', !!p && p.width === 1920 && p.height === 1080 && p.scaleFactor === 1 && p.sig === SIG_B.sig, p)
-    check('no memo: layer fix once', w.log.lower.length === 1, w.log.lower)
-    check('no memo: displaySig updated', w.ctx.displaySig === SIG_B.sig)
+    check('new topology: fit to new primary', w.log.setBounds[0] && w.log.setBounds[0].width === 1920, w.log.setBounds)
+    check('new topology: notify with topology sig', !!p && p.sig === '2:1920x1080@1', p)
+    check('new topology: layer fix once', w.log.lower.length === 1, w.log.lower)
+    check('new topology: displaySig updated', w.ctx.displaySig === '2:1920x1080@1')
   }
-  // ── 新屏幕有记录 → 原样恢复 ──
+  // ── 布局键与拓扑签名 ──
   {
-    const w = makeWorld({ iconPos: { 'a.png': { x: 300, y: 400 } }, layoutByDisplay: { [SIG_B.sig]: { iconPos: { 'a.png': { x: 50, y: 60 } } } } })
-    w.ctx.displaySig = SIG_A.sig
-    w.use(SIG_B.d)
-    w.ctx.scheduleDisplayRefit()
-    await sleep(450)
-    const p = w.log.send[0] && w.log.send[0].p
-    check('memo: iconPos restored', w.store().iconPos['a.png'].x === 50, w.store().iconPos)
-    check('memo: restored=true', !!p && p.restored === true, p)
-    check('memo: channel display:changed', w.log.send[0] && w.log.send[0].ch === 'display:changed', w.log.send[0])
+    const w = makeWorld({})
+    check('layout key: display id + signature', w.ctx.layoutKeyForDisplay(SIG_A.d) === 'd1@2560x1600@1.25' && w.ctx.layoutKeyForDisplay(SIG_B.d) === 'd2@1920x1080@1', { a: w.ctx.layoutKeyForDisplay(SIG_A.d), b: w.ctx.layoutKeyForDisplay(SIG_B.d) })
+    check('topology signature: id + size joined', w.ctx.displaysTopologySignature() === '1:2560x1600@1.25', w.ctx.displaysTopologySignature())
   }
   // ── 往返 A -> B -> A ──
   {
-    const w = makeWorld({ iconPos: { 'a.png': { x: 10, y: 10 } } })
-    w.ctx.displaySig = SIG_A.sig
-    w.ctx.rememberIconPos(SIG_A.sig, { 'a.png': { x: 10, y: 10 } }, true)
+    const w = makeWorld({})
+    w.ctx.displaySig = '1:2560x1600@1.25'
     w.use(SIG_B.d)
     w.ctx.scheduleDisplayRefit()
     await sleep(450)
-    w.ctx.rememberIconPos(SIG_B.sig, { 'a.png': { x: 100, y: 100 } }, true)
+    const first = w.ctx.displaySig
     w.use(SIG_A.d)
     w.ctx.scheduleDisplayRefit()
     await sleep(450)
-    check('round trip: back on A -> A layout restored', w.store().iconPos['a.png'].x === 10, w.store().iconPos)
-    check('round trip: B memo preserved', !!w.store().layoutByDisplay[SIG_B.sig] && w.store().layoutByDisplay[SIG_B.sig].iconPos['a.png'].x === 100, w.store().layoutByDisplay)
+    check('topology round trip: B then A', first === '2:1920x1080@1' && w.ctx.displaySig === '1:2560x1600@1.25' && w.log.send.length === 2, { first, now: w.ctx.displaySig, sends: w.log.send.length })
   }
   // ── 窗口已销毁 → 什么都不做 ──
   {

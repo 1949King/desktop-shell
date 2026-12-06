@@ -510,6 +510,8 @@ body.shell-above #edge-right { visibility: hidden; pointer-events: none; }
 }
 .widgets::-webkit-scrollbar { width: 5px; }
 .widgets::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 99px; }
+/* 布局预设：靠左栏（与靠右栏同一纵向流，只换边） */
+.widgets.widgets-left { right: auto; left: 34px; padding: 4px 0 0 2px; }
 
 /* 卡片栏出现时，右下角大时钟让位（避免与卡片叠在一起） */
 #home:has(.widget) .home-widget { opacity: 0; pointer-events: none; }
@@ -535,7 +537,7 @@ body.shell-above #edge-right { visibility: hidden; pointer-events: none; }
   margin-bottom: 10px;
 }
 .wg-title { font-size: 11.5px; letter-spacing: .5px; color: var(--text-dim); font-weight: 600; }
-.wg-tools { display: flex; gap: 4px; opacity: 0; transition: opacity .2s var(--ease); }
+.wg-tools { display: flex; gap: 4px; opacity: .55; transition: opacity .2s var(--ease); }
 .widget:hover .wg-tools { opacity: 1; }
 .wg-tool {
   width: 20px; height: 20px; border: none; border-radius: 6px;
@@ -547,6 +549,203 @@ body.shell-above #edge-right { visibility: hidden; pointer-events: none; }
 /* 自由摆放的卡片：脱离右侧卡片栏，固定在桌面任意位置（位置由 app.js placeFreeWidget 写入） */
 .widget-free { position: fixed; width: 298px; z-index: 13; animation: none; }
 .widget-free.widget-moving { z-index: 80; opacity: .92; box-shadow: 0 22px 54px rgba(0, 0, 0, 0.45); }
+
+/* 拖动状态：整页 grabbing + 禁选中，避免拖卡片时选到文字 */
+body.widget-dragging, body.widget-dragging * { cursor: grabbing !important; user-select: none !important; }
+/* 松手会归位：右侧卡片栏高亮，给用户明确的目标区 */
+#widgets.widget-drop-target {
+  outline: 2px dashed rgba(77, 139, 255, .55);
+  outline-offset: -6px;
+  border-radius: 18px;
+  background: rgba(77, 139, 255, .06);
+}
+/* 自由卡片双击标题可收回，悬停提示可拖 */
+.wg-head { user-select: none; }
+.widget-free .wg-head { cursor: grab; }
+
+/* ── 灵动岛模式（L3 独立窗口，阶段 1b）─────────────────────────
+   同一个页面脚本，只保留流体云：其余桌面元素全部隐藏，窗口本体透明。 */
+body.island-mode { background: transparent !important; overflow: hidden; }
+body.island-mode #wallpaper,
+body.island-mode #wallpaper-scrim,
+body.island-mode #home,
+body.island-mode #statusbar,
+body.island-mode #dock,
+body.island-mode #taskbar,
+body.island-mode #widgets,
+body.island-mode #drawer,
+body.island-mode #shade,
+body.island-mode #niagara,
+body.island-mode #clip,
+body.island-mode #file-modal,
+body.island-mode #traypop,
+body.island-mode #recover,
+body.island-mode #about-modal,
+body.island-mode #guide-modal,
+body.island-mode #palette,
+body.island-mode #toast,
+body.island-mode #scrim,
+body.island-mode #edge-top,
+body.island-mode #edge-bottom,
+body.island-mode #edge-right,
+body.island-mode #cmenu,
+body.island-mode .home-widget { display: none !important; }
+body.island-mode #fluid-cloud {
+  position: fixed !important;
+  top: 6px !important;
+  left: 50% !important;
+  margin: 0 !important;
+  transform: translateX(-50%) !important;
+}
+/* 云已由独立岛承载：主壳不再显示自己的胶囊（避免两个云） */
+body.cloud-external #fluid-cloud { display: none !important; }
+
+/* ── 卡片尺寸档 s / m / l（阶段 3.5.3）──────────────────────── */
+#widgets .widget.wg-size-s { padding: 10px 12px; }
+#widgets .widget.wg-size-l { padding: 18px 20px; }
+#widgets .widget.wg-size-s .wg-stat:nth-child(n+3),
+#widgets .widget.wg-size-s .wg-world-row:nth-child(n+3),
+#widgets .widget.wg-size-s .wg-station-item:nth-child(n+3),
+#widgets .widget.wg-size-s .wg-proc:nth-child(n+4) { display: none; }
+#widgets .widget.wg-size-s .wg-clock-time { font-size: 22px; }
+#widgets .widget.wg-size-l .wg-clock-time { font-size: 40px; }
+/* 自由摆放时宽度随尺寸档变化 */
+.widget-free.wg-size-s { width: 220px; }
+.widget-free.wg-size-m { width: 298px; }
+.widget-free.wg-size-l { width: 380px; }
+
+/* 世界时钟卡片 */
+.wg-world-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; }
+.wg-world-city { color: var(--text-dim); font-size: 11px; }
+.wg-world-time { font-variant-numeric: tabular-nums; font-size: 13px; }
+
+/* 中转站卡片 */
+.wg-station-item { display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 8px; cursor: pointer; }
+.wg-station-item:hover { background: rgba(255, 255, 255, 0.06); }
+.wg-station-kind {
+  width: 20px; height: 20px; flex: 0 0 auto; border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1); color: var(--text-dim);
+  display: flex; align-items: center; justify-content: center; font-size: 10px;
+}
+.wg-station-main { min-width: 0; flex: 1 1 auto; }
+.wg-station-text { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wg-station-sub { font-size: 10px; color: var(--text-dim); }
+
+/* ── 副屏桌面层（多屏）：只保留壁纸 + 桌面图标 ───────────── */
+body.secondary-display #statusbar,
+body.secondary-display #dock,
+body.secondary-display #taskbar,
+body.secondary-display #widgets,
+body.secondary-display #drawer,
+body.secondary-display #shade,
+body.secondary-display #niagara,
+body.secondary-display #clip,
+body.secondary-display #fluid-cloud,
+body.secondary-display #home .home-widget,
+body.secondary-display #edge-top,
+body.secondary-display #edge-bottom,
+body.secondary-display #edge-right,
+body.secondary-display #scrim,
+body.secondary-display #palette,
+body.secondary-display #traypop,
+body.secondary-display #toast,
+body.secondary-display #recover,
+body.secondary-display #about-modal,
+body.secondary-display #guide-modal,
+body.secondary-display #file-modal,
+body.secondary-display #cmenu,
+body.secondary-display #desk-menu { display: none !important; }
+body.secondary-display #home { top: 0 !important; height: 100% !important; padding-top: 24px !important; }
+
+/* ── 主题包（阶段 4）：四套内置配色 + 组件级覆盖 ───────────── */
+body[data-theme="minimal"] {
+  --accent: #9aa3b2;
+  --accent-soft: rgba(154, 163, 178, 0.2);
+  --surface: rgba(22, 24, 28, 0.92);
+  --stroke: rgba(255, 255, 255, 0.1);
+  --card: rgba(255, 255, 255, 0.04);
+  --radius: 16px;
+  --shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+}
+body[data-theme="minimal"] .widget,
+body[data-theme="minimal"] .sheet,
+body[data-theme="minimal"] #dock { border-radius: 14px !important; background: rgba(22, 24, 28, 0.92) !important; }
+
+body[data-theme="warm"] {
+  --accent: #e8a87c;
+  --accent-soft: rgba(232, 168, 124, 0.22);
+  --surface: rgba(42, 32, 26, 0.9);
+  --stroke: rgba(255, 220, 190, 0.16);
+  --card: rgba(255, 235, 215, 0.06);
+}
+body[data-theme="warm"] .widget,
+body[data-theme="warm"] .sheet,
+body[data-theme="warm"] #dock { background: rgba(42, 32, 26, 0.92) !important; border-color: rgba(255, 220, 190, 0.16) !important; }
+
+body[data-theme="contrast"] {
+  --accent: #ffd54a;
+  --accent-soft: rgba(255, 213, 74, 0.24);
+  --surface: rgba(6, 8, 12, 0.97);
+  --stroke: rgba(255, 255, 255, 0.45);
+  --stroke-strong: rgba(255, 255, 255, 0.7);
+  --text: #ffffff;
+  --text-dim: rgba(255, 255, 255, 0.84);
+  --text-faint: rgba(255, 255, 255, 0.55);
+  --radius: 12px;
+}
+body[data-theme="contrast"] .widget,
+body[data-theme="contrast"] .sheet,
+body[data-theme="contrast"] #dock { background: rgba(6, 8, 12, 0.97) !important; border-color: rgba(255, 255, 255, 0.5) !important; }
+body[data-theme="contrast"] .widget,
+body[data-theme="contrast"] #dock { backdrop-filter: none !important; }
+
+/* ── 性能档（阶段 4）：动画期间 / 省电档关掉毛玻璃 ───────────── */
+body.animating:not([data-perf-tier="high"]) .sheet,
+body.animating:not([data-perf-tier="high"]) .sheet *,
+body.animating:not([data-perf-tier="high"]) .fluid-cloud,
+body.animating:not([data-perf-tier="high"]) .fluid-cloud *,
+body.animating:not([data-perf-tier="high"]) #dock,
+body.animating:not([data-perf-tier="high"]) #dock * { backdrop-filter: none !important; }
+/* 省电档：全程无毛玻璃、停掉装饰动画 */
+body[data-perf-tier="low"] * { backdrop-filter: none !important; }
+body[data-perf-tier="low"] .widget,
+body[data-perf-tier="low"] .fc-wave i { animation: none !important; }
+
+/* Dock 运行态小圆点 + 悬停缩略图 */
+.dock-item { position: relative; }
+.dock-item.dock-running::after {
+  content: '';
+  position: absolute; bottom: -7px; left: 50%;
+  width: 4px; height: 4px; margin-left: -2px; border-radius: 50%;
+  background: #4d8bff; box-shadow: 0 0 6px rgba(77, 139, 255, .9);
+}
+.dock-thumb {
+  position: fixed; z-index: 95;
+  width: 340px; padding: 8px;
+  border-radius: 14px;
+  background: rgba(14, 19, 30, .94);
+  border: 1px solid rgba(255, 255, 255, .12);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, .5);
+  pointer-events: none;
+}
+.dock-thumb img { width: 100%; border-radius: 8px; display: block; }
+.dt-title { font-size: 11px; color: var(--text-dim); padding: 2px 4px 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dt-loading { font-size: 11px; color: var(--text-dim); padding: 18px 4px; text-align: center; }
+
+/* 多选拖出（阶段 3b）：Ctrl+点击选中的条目高亮 */
+.fc-shelf-item.selected { outline: 2px solid #4d8bff; outline-offset: 1px; }
+.clip-item.selected { background: rgba(77, 139, 255, 0.16); }
+
+/* 自定义组件卡片（iframe 沙箱，阶段 4） */
+.wg-custom { padding: 12px 12px 10px; }
+.wg-custom .wg-body { padding: 0; }
+.wg-frame {
+  width: 100%;
+  display: block;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+}
 
 /* 全屏休眠（前台应用整屏盖住桌面）：暂停常驻动画，省 GPU；离开全屏自动恢复 */
 body.shell-sleeping .fluid-cloud,
@@ -804,6 +1003,8 @@ body[data-widget-theme="clear"] .widget { background: rgba(255, 255, 255, 0.04);
   overflow: hidden;
 }
 .sheet.open { transform: translate(0, 0) !important; }
+/* 跟手期间由 JS 直接写 transform，禁止 CSS 过渡抢帧（阶段 2.5） */
+body.gesture-tracking .sheet { transition: none !important; }
 
 /* ── 中转站（左侧抽屉）：剪贴板历史 + 文件暂存 ─────────── */
 .sheet-left {

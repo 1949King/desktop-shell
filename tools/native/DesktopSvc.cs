@@ -163,6 +163,9 @@ namespace DesktopShell
                 case "taskbar.state":
                     result = Json.Serialize(Taskbar.Snapshot());
                     break;
+                case "state.notification":
+                    result = Json.Serialize(UserNotificationState.Snapshot());
+                    break;
                 case "audio.get":
                     result = Json.Serialize(Audio.Snapshot());
                     break;
@@ -387,6 +390,9 @@ namespace DesktopShell
                     case "fg":
                         result = Foreground.Snapshot();
                         break;
+                    case "state.notification":
+                        result = UserNotificationState.Snapshot();
+                        break;
                     case "clip.seq":
                         result = new Dictionary<string, object> { { "seq", Foreground.ClipSequence() } };
                         break;
@@ -560,6 +566,23 @@ namespace DesktopShell
                         {
                             { "event", "gesture" },
                             { "zone", gestures[gi] }
+                        }));
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                }
+                // 跟手进度：滚轮累积位移（0..1），渲染层据此实时位移面板（阶段 2.5）
+                Dictionary<string, object>[] progresses = Gesture.DrainProgress();
+                for (int pi = 0; pi < progresses.Length; pi++)
+                {
+                    try
+                    {
+                        writer.WriteLine(Json.Serialize(new Dictionary<string, object>
+                        {
+                            { "event", "gestureProgress" },
+                            { "data", progresses[pi] }
                         }));
                     }
                     catch
@@ -856,6 +879,34 @@ namespace DesktopShell
     }
 
     // ── 前台窗口类名（识别 Progman / WorkerW = 系统显示桌面） ──────────
+    /// <summary>系统通知状态：用来区分「无边框全屏」和「独占全屏」。
+    /// 独占全屏（D3D fullscreen）下任何顶层窗口都盖不上去，灵动岛必须避让而不是硬弹。</summary>
+    internal static class UserNotificationState
+    {
+        private const int QUNS_RUNNING_D3D_FULL_SCREEN = 3;
+        private const int QUNS_PRESENTATION_MODE = 4;
+
+        [DllImport("shell32.dll")]
+        private static extern int SHQueryUserNotificationState(out int state);
+
+        internal static Dictionary<string, object> Snapshot()
+        {
+            int st = 0;
+            try
+            {
+                // 返回值是 HRESULT：S_OK(0) 时 state 有效
+                if (SHQueryUserNotificationState(out st) != 0) st = 0;
+            }
+            catch { st = 0; }
+            return new Dictionary<string, object>
+            {
+                { "state", st },
+                { "d3dFullscreen", st == QUNS_RUNNING_D3D_FULL_SCREEN },
+                { "presentation", st == QUNS_PRESENTATION_MODE }
+            };
+        }
+    }
+
     internal static class Foreground
     {
         [DllImport("user32.dll")]
@@ -1416,6 +1467,11 @@ namespace DesktopShell
         private static int _dragZone;
         private static int _dragStartX;
         private static int _dragStartY;
+        // 边缘手势跟手进度（阶段 2.5）：滚轮位移累积成 0..1，渲染层据此实时位移面板
+        private static int _progZone;
+        private static int _progAccum;
+        private static int _progLastAt;
+        private static readonly List<Dictionary<string, object>> _progQueue = new List<Dictionary<string, object>>();
         // 记录上次触发时间而非「绝对截止时间」：TickCount 连续运行约 49.7 天后会变负，
         // 用无符号差值计算经过时间，首次触发与跨回绕后的冷却都保持正确
         private static int _lastFireAt;
@@ -1441,6 +1497,13 @@ namespace DesktopShell
         private static int _rawSwipeStartAt;
         // 一次双指接触只允许触发一次；手指全部离开（Contact Count < 2）后才解锁
         private static bool _rawSwipeLatched;
+        // 多指连续流（阶段 2.1–2.4）：是否支持多指坐标、当前双指质心、活动窗口、进度累积
+        private static bool _rawMultiCaps;
+        private static double _hidLastX = double.NaN;
+        private static double _hidLastY = double.NaN;
+        private static int _hidActiveUntil;
+        private static int _hidZone;
+        private static double _hidAccum;
 
         /// <summary>返回真实输入能力；检测失败时 known=false、touchpad=false，调用方保留鼠标兼容路径。</summary>
         internal static Dictionary<string, object> InputCapabilities()
@@ -1448,7 +1511,15 @@ namespace DesktopShell
             bool present = TouchpadPresent();
             lock (_capsLock)
             {
-                return new Dictionary<string, object> { { "touchpad", present }, { "known", _touchpadKnown } };
+                return new Dictionary<string, object>
+                {
+                    { "touchpad", present },
+                    { "known", _touchpadKnown },
+                    // 多指能力探测（阶段 2.6）：HID 是否同时暴露接触数与 X/Y 坐标
+                    { "multi", _rawMultiCaps },
+                    { "contacts", _rawMultiCaps },
+                    { "axes", _rawMultiCaps ? "xy" : "y" }
+                };
             }
         }
 
@@ -1596,8 +1667,22 @@ namespace DesktopShell
             _rawPreparsed = candidate;
             _rawDevice = device;
             _rawValueCaps = valueCaps;
-            Program.Log("gesture: touchpad hid ready values=" + length);
+            _rawMultiCaps = HasMultiTouchCaps(valueCaps);
+            Program.Log("gesture: touchpad hid ready values=" + length + " multi=" + (_rawMultiCaps ? 1 : 0));
             return true;
+        }
+
+        /// <summary>HID 描述符里是否同时暴露 X / Y 坐标（多指跟手的前提）；不支持就退回旧的双指滑动阈值逻辑。</summary>
+        private static bool HasMultiTouchCaps(HIDP_VALUE_CAPS[] caps)
+        {
+            bool x = false, y = false, contact = false;
+            for (int i = 0; i < caps.Length; i++)
+            {
+                if (caps[i].UsagePage == 0x0D && caps[i].Range.UsageMin == 0x54) contact = true;
+                else if (caps[i].UsagePage == 0x01 && caps[i].Range.UsageMin == 0x30) x = true;
+                else if (caps[i].UsagePage == 0x01 && caps[i].Range.UsageMin == 0x31) y = true;
+            }
+            return contact && x && y;
         }
 
         /// <summary>读取一帧触控板报告；仅在双指同时向下滑过阈值时通知手势队列。</summary>
@@ -1632,6 +1717,116 @@ namespace DesktopShell
         }
 
         private static void ObserveRawReport(IntPtr report, uint reportSize)
+        {
+            if (_rawMultiCaps) { ObserveRawMulti(report, reportSize); return; }
+            ObserveRawSwipeLegacy(report, reportSize);
+        }
+
+        /// <summary>多指连续流（2.1–2.4）：按 LinkCollection 解出两根手指坐标，取质心位移做 progress。
+        /// 覆盖范围与滚轮跟手一致：顶边仅全屏应用、底边仅壳自己的桌面。</summary>
+        private static void ObserveRawMulti(IntPtr report, uint reportSize)
+        {
+            GPOINT pt;
+            if (!GetCursorPos(out pt)) return;
+            int now = Environment.TickCount;
+
+            uint contactCount = 0;
+            Dictionary<ushort, double[]> links = new Dictionary<ushort, double[]>();
+            for (int i = 0; i < _rawValueCaps.Length; i++)
+            {
+                HIDP_VALUE_CAPS cap = _rawValueCaps[i];
+                uint value;
+                if (cap.UsagePage == 0x0D && cap.Range.UsageMin == 0x54)
+                {
+                    if (ReadHidValue(cap, 0x54, report, reportSize, out value)) contactCount = value;
+                    continue;
+                }
+                if (cap.UsagePage != 0x01) continue;
+                ushort usage = cap.Range.UsageMin;
+                if (usage != 0x30 && usage != 0x31) continue;
+                if (!ReadHidValue(cap, usage, report, reportSize, out value)) continue;
+                if (!links.ContainsKey(cap.LinkCollection)) links[cap.LinkCollection] = new double[] { double.NaN, double.NaN };
+                links[cap.LinkCollection][usage == 0x30 ? 0 : 1] = value;
+            }
+
+            // 手指数变化：结束当前手势（提交 / 取消都交给 EndProgress）
+            if (contactCount != 2) { EndHidProgress(now); return; }
+
+            double sumX = 0, sumY = 0;
+            int n = 0;
+            foreach (KeyValuePair<ushort, double[]> kv in links)
+            {
+                double x = kv.Value[0], y = kv.Value[1];
+                if (double.IsNaN(x) || double.IsNaN(y)) continue;
+                sumX += x; sumY += y; n++;
+            }
+            if (n < 2) { EndHidProgress(now); return; }
+            double cx = sumX / n;
+            double cy = sumY / n;
+
+            if (double.IsNaN(_hidLastY))
+            {
+                int zone = HidableZoneAt(pt);
+                if (zone == 0) return;
+                _hidZone = zone;
+                _hidAccum = 0;
+                _hidLastX = cx;
+                _hidLastY = cy;
+                _hidActiveUntil = now + 300;
+                QueueProgress("begin", zone, 0, false);
+                return;
+            }
+
+            double dx = cx - _hidLastX;
+            double dy = cy - _hidLastY;
+            _hidLastX = cx;
+            _hidLastY = cy;
+            _hidActiveUntil = now + 300; // 所有权：HID 手势期间合成滚轮不再累积
+
+            // 顶边：Y 增大 = 向下滑 = 向内；底边：Y 减小 = 向上滑 = 向内
+            double inward = _hidZone == 2 ? -dy : dy;
+            if (Math.Abs(dx) > Math.Abs(dy) * 1.8) inward = 0; // 横向占优不算垂直手势
+            _hidAccum += inward * 3.3; // 设备坐标 → 统一的 500 分制（约 150 单位 = 一次完整滑动）
+            if (_hidAccum < 0) _hidAccum = 0;
+            if (_hidAccum > 500) _hidAccum = 500;
+            if (_hidAccum > 0)
+            {
+                _progZone = _hidZone;
+                _progAccum = (int)_hidAccum;
+                _progLastAt = now;
+                QueueProgress("move", _hidZone, _hidAccum / 500.0, false);
+            }
+        }
+
+        /// <summary>双指抬起：结束进度并决定提交（与滚轮跟手共用同一套提交逻辑）</summary>
+        private static void EndHidProgress(int now)
+        {
+            if (double.IsNaN(_hidLastY)) return;
+            _hidLastX = double.NaN;
+            _hidLastY = double.NaN;
+            int zone = _hidZone;
+            int accum = (int)_hidAccum;
+            _hidZone = 0;
+            _hidAccum = 0;
+            if (zone == 0) return;
+            _progZone = zone;
+            _progAccum = accum;
+            _progLastAt = now;
+            EndProgress(now);
+        }
+
+        /// <summary>可跟手的边缘：顶边要全屏应用（中段=云，两侧=控制中心），底边要壳自己的桌面。</summary>
+        private static int HidableZoneAt(GPOINT pt)
+        {
+            int zone = EdgeAt(pt);
+            if (zone == 0) return 0;
+            if (zone == 1 || zone == 5) return FullscreenAppAt(pt) == IntPtr.Zero ? 0 : zone;
+            if (zone == 2 && ShouldIgnore(pt)) return 2;
+            return 0;
+        }
+
+        /// <summary>旧路径：HID 不支持多指坐标时的双指滑动阈值逻辑（一次触发）。</summary>
+        private static void ObserveRawSwipeLegacy(IntPtr report, uint reportSize)
         {
             GPOINT pt;
             if (!GetCursorPos(out pt)) return;
@@ -1705,6 +1900,12 @@ namespace DesktopShell
             _rawPreparsed = IntPtr.Zero;
             _rawDevice = IntPtr.Zero;
             _rawSwipeLatched = false;
+            _rawMultiCaps = false;
+            _hidLastX = double.NaN;
+            _hidLastY = double.NaN;
+            _hidZone = 0;
+            _hidAccum = 0;
+            _hidActiveUntil = 0;
             ResetRawSwipe();
         }
 
@@ -1736,6 +1937,98 @@ namespace DesktopShell
                 _events.Clear();
                 return all;
             }
+        }
+
+        // ── 边缘手势跟手（阶段 2.5）────────────────────────────────
+        private static string ZoneNameOf(int zone)
+        {
+            return zone == 1 ? "shade" : zone == 2 ? "drawer" : zone == 3 ? "clip" : zone == 5 ? "cloud" : "niagara";
+        }
+
+        private static void QueueProgress(string phase, int zone, double progress, bool committed)
+        {
+            lock (_eventLock)
+            {
+                if (_progQueue.Count > 64) _progQueue.RemoveRange(0, _progQueue.Count - 64);
+                _progQueue.Add(new Dictionary<string, object>
+                {
+                    { "phase", phase },
+                    { "zone", ZoneNameOf(zone) },
+                    { "progress", Math.Round(progress, 3) },
+                    { "committed", committed ? 1 : 0 }
+                });
+            }
+        }
+
+        /// <summary>累积一次边缘滚轮：progress = 位移 / 500（约半屏）。顶边只有全屏应用才跟手。</summary>
+        private static void TrackProgress(int zone, int step, int now, GPOINT pt)
+        {
+            // 所有权令牌（阶段 2.4）：HID 双指手势期间，合成滚轮不再重复累积进度
+            if (_hidActiveUntil != 0 && unchecked((uint)(now - _hidActiveUntil)) < 300) return;
+            bool fullscreen = FullscreenAppAt(pt) != IntPtr.Zero;
+            bool shellSurface = ShouldIgnore(pt); // 光标在壳自己的桌面 / 任务栏上
+            if (zone == 1 || zone == 5)
+            {
+                if (!fullscreen)
+                {
+                    // 桌面态顶边保持旧行为：一次向下滚动即开控制中心，不做跟手
+                    if (step > 0) TryFire(zone == 5 ? 5 : 1, pt, now);
+                    return;
+                }
+            }
+            else if (zone == 2)
+            {
+                // 底边只在「壳自己的桌面」或全屏应用上跟手：普通应用里滚到底部边缘照旧是应用滚动
+                if (!shellSurface && !fullscreen) return;
+            }
+            if (_progZone != zone)
+            {
+                if (_progZone != 0) QueueProgress("end", _progZone, Math.Min(1.0, _progAccum / 500.0), false);
+                _progZone = zone;
+                _progAccum = 0;
+                QueueProgress("begin", zone, 0, false);
+            }
+            _progAccum += step;
+            if (_progAccum < 0) _progAccum = 0;
+            if (_progAccum > 500) _progAccum = 500;
+            _progLastAt = now;
+            QueueProgress("move", zone, _progAccum / 500.0, false);
+        }
+
+        /// <summary>结束一次跟手：位移够就提交（发一次区域事件打开面板），否则取消。</summary>
+        private static void EndProgress(int now)
+        {
+            if (_progZone == 0) return;
+            int z = _progZone;
+            double p = Math.Min(1.0, _progAccum / 500.0);
+            bool commit = p >= 0.45;
+            _progZone = 0;
+            _progAccum = 0;
+            QueueProgress("end", z, p, commit);
+            if (commit && !(_hasFired && unchecked((uint)(now - _lastFireAt)) < COOLDOWN_MS))
+            {
+                _lastFireAt = now;
+                _hasFired = true;
+                lock (_eventLock) { _events.Enqueue(ZoneNameOf(z)); }
+                Program.Log("gesture: " + ZoneNameOf(z) + " (follow commit p=" + Math.Round(p, 2) + ")");
+            }
+        }
+
+        /// <summary>取走跟手事件；同时负责「停止滚动 240ms 即结束」的判定（由服务的 15ms 循环驱动）。</summary>
+        internal static Dictionary<string, object>[] DrainProgress()
+        {
+            int now = Environment.TickCount;
+            if (_progZone != 0 && unchecked((uint)(now - _progLastAt)) > 240) EndProgress(now);
+            List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
+            lock (_eventLock)
+            {
+                if (_progQueue.Count > 0)
+                {
+                    list.AddRange(_progQueue);
+                    _progQueue.Clear();
+                }
+            }
+            return list.ToArray();
         }
 
         private static void HookThread()
@@ -1827,15 +2120,19 @@ namespace DesktopShell
 
             int delta = (short)((data.mouseData >> 16) & 0xFFFF);
             int zone = EdgeAt(pt);
-            if (zone == 0 || delta == 0) return;
-            if (msg == WM_MOUSEWHEEL)
+            if (zone == 0 || delta == 0)
             {
-                // 第三方应用里的垂直滚动始终保留 Windows 原生行为；只在全屏应用顶边把向下滚动识别为下拉面板。
-                // 一次向下脉冲即可触发，不再要求悬停；中段开流体云，两侧开控制中心，消息仍原样放行。
-                if (delta < 0 && IsTopEdge(pt) && FullscreenAppAt(pt) != IntPtr.Zero)
-                    TryFire(zone == 5 ? 5 : 1, pt, now);
+                if (zone == 0 && _progZone != 0) EndProgress(now);
                 return;
             }
+            // 垂直边缘（顶 / 底）：改为「跟手」——累积滚轮位移做 progress，停止滚动 240ms 后提交或取消
+            if (msg == WM_MOUSEWHEEL && (zone == 1 || zone == 2 || zone == 5))
+            {
+                bool inward = zone == 2 ? delta > 0 : delta < 0; // 底边向上、顶边向下 = 向内
+                TrackProgress(zone, inward ? Math.Abs(delta) : -Math.Abs(delta), now, pt);
+                return;
+            }
+            if (msg == WM_MOUSEWHEEL) return;
             int dir = Math.Sign(delta);
             if (zone == 4 && dir < 0) { if (WheelIntent(dir, now)) TryFire(4, pt, now); }  // 右缘向左 → 应用列表
             else if (zone == 3 && dir > 0) { if (WheelIntent(dir, now)) TryFire(3, pt, now); } // 左缘向右 → 中转站

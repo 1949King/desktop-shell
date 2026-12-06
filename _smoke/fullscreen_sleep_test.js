@@ -31,6 +31,9 @@ const ctx = {
   bootLog: (m) => { log.boot = (log.boot || []).concat(m) },
   // 醒来时会补发攒下的更新提示（自动更新模块，行为在 auto_update_test 里测）
   flushPendingUpdateNotice: () => { log.flushed = (log.flushed || 0) + 1 },
+  // 全屏联动新增的灵动岛钩子：与本测试关注的状态机无关，置空即可
+  refreshExclusiveFullscreen: () => {},
+  syncIslandVisibility: () => {},
   console, JSON, Object, Math,
 }
 vm.createContext(ctx)

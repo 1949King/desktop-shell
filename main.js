@@ -760,6 +760,14 @@ function updateFullscreenSleep(cls, hwnd, info) {
   shellSleeping = covered
   bootLog('fullscreen sleep: ' + (covered ? 'on' : 'off') + ' (fg=' + cls + ')')
   try { if (win && !win.isDestroyed()) win.webContents.send('shell:sleep', covered) } catch {}
+  // 灵动岛跟随全屏状态避让：全屏应用时不常驻（手势唤出除外），独占全屏则完全不显示
+  if (covered) {
+    refreshExclusiveFullscreen()
+    syncIslandVisibility('fullscreen on')
+  } else {
+    islandSuppressed = false
+    syncIslandVisibility('fullscreen off')
+  }
   // 自动更新：全屏休眠期间攒下的新版本提示，醒来后补发
   if (!covered) flushPendingUpdateNotice()
 }
@@ -937,7 +945,10 @@ function startForegroundWatcher() {
       handleForegroundClass(cls, hwnd, info)
       // 前台窗口变了 → 壳与应用的上下关系可能变了，重新判一次「只留流体云」模式
       refreshShellAbove()
-    }, shellHwndForHelper(), handleGestureEvent)
+    }, shellHwndForHelper(), handleGestureEvent, (ev) => {
+      // 跟手进度只给主壳渲染层（岛不需要），全屏休眠时渲染层自己会忽略
+      try { if (win && !win.isDestroyed()) win.webContents.send('shell:gestureProgress', ev) } catch {}
+    })
     bootLog('fgwatch: subscribed via helper')
     // helper 订阅迟迟没有首帧时回退 PowerShell，保证「显示桌面」识别不失效
     setTimeout(() => {
@@ -1194,6 +1205,32 @@ function displaySignature(d) {
   return d.bounds.width + 'x' + d.bounds.height + '@' + d.scaleFactor
 }
 
+/* ── 桌面布局按显示器独立保存（阶段 4 多屏）──────────────
+   旧版只有一个全局 iconPos（主屏）；现在 key = 显示器 id + 分辨率签名，
+   主屏 / 每块副屏各存各的，互不影响。 */
+function layoutKeyForDisplay(d) {
+  return 'd' + d.id + '@' + displaySignature(d)
+}
+
+function saveLayoutMemo(d, iconPos) {
+  const memo = Object.assign({}, loadSettings().layoutByDisplay || {})
+  memo[layoutKeyForDisplay(d)] = { iconPos: iconPos || {}, sig: displaySignature(d), at: Date.now() }
+  saveSettings({ layoutByDisplay: memo })
+}
+
+/** 这个 webContents 属于哪块屏（主窗口 = 主屏，副屏窗口 = 对应屏） */
+function displayForSender(sender) {
+  try {
+    if (win && !win.isDestroyed() && sender === win.webContents) return screen.getPrimaryDisplay()
+    for (const [id, w] of displayWindows) {
+      if (w && !w.isDestroyed() && sender === w.webContents) {
+        return screen.getAllDisplays().find((d) => d.id === id) || screen.getPrimaryDisplay()
+      }
+    }
+  } catch {}
+  return screen.getPrimaryDisplay()
+}
+
 /** 把 iconPos 记到指定屏幕名下（该屏幕已有记录时不覆盖，除非 force） */
 function rememberIconPos(sig, iconPos, force) {
   if (!sig || !iconPos || typeof iconPos !== 'object') return
@@ -1211,30 +1248,33 @@ function scheduleDisplayRefit() {
     displayRefitTimer = 0
     if (!win || win.isDestroyed()) return
     fitFullScreen()
-    const d = screen.getPrimaryDisplay()
-    const sig = displaySignature(d)
-    // 尺寸没变（任务栏 / DPI 微调等）只铺满即可，不动布局
+    // 拓扑签名包含全部显示器：副屏改分辨率也要让副屏窗口重取布局（原来只看主屏，副屏变化被漏掉）
+    const sig = displaysTopologySignature()
     if (sig === displaySig) return
-    const s = loadSettings()
-    const memo = s.layoutByDisplay && s.layoutByDisplay[sig]
-    // 新屏幕有记录 → 原样恢复；没有 → 沿用当前 iconPos，渲染层夹回屏内后再存一份
-    if (memo && memo.iconPos) saveSettings({ iconPos: memo.iconPos })
-    else if (s.iconPos) rememberIconPos(sig, s.iconPos)
     displaySig = sig
-    bootLog('display: ' + sig + (memo && memo.iconPos ? ' (layout restored)' : ' (layout carried over)'))
+    bootLog('display topology: ' + sig)
     // 拓扑变化后系统可能重排 Z 序，补一次层级校正
-    ensureAboveDesktop('display ' + sig)
-    try {
-      win.webContents.send('display:changed', {
-        sig,
-        width: d.bounds.width,
-        height: d.bounds.height,
-        scaleFactor: d.scaleFactor,
-        restored: !!(memo && memo.iconPos),
-      })
-    } catch {}
+    ensureAboveDesktop('display topology')
+    // 每块屏各自用 layout:get 取回自己的布局（桌面图标位置按显示器独立保存）
+    const payload = { sig }
+    try { win.webContents.send('display:changed', payload) } catch {}
+    for (const w of displayWindows.values()) {
+      try { if (w && !w.isDestroyed()) w.webContents.send('display:changed', payload) } catch {}
+    }
     nudgeComposite()
   }, 300)
+}
+
+/** 全部显示器 id + 分辨率 + 缩放的合并签名 */
+function displaysTopologySignature() {
+  try {
+    return screen.getAllDisplays()
+      .map((d) => d.id + ':' + displaySignature(d))
+      .sort()
+      .join('|')
+  } catch {
+    return ''
+  }
 }
 
 // 检测第三方动态壁纸进程（Wallpaper Engine / Lively）是否在运行
@@ -1297,7 +1337,7 @@ async function listWindows() {
       .filter((w) => w && w.title && !WINDOW_BLACKLIST.test(w.title))
       .filter((w) => w.pid !== process.pid)
       .slice(0, 16)
-      .map((w) => ({ h: String(w.h), title: w.title, pid: w.pid }))
+      .map((w) => ({ h: String(w.h), title: w.title, pid: w.pid, exe: String(w.exe || '').toLowerCase() }))
   } catch {
     return []
   }
@@ -2005,6 +2045,8 @@ function enterNativeFallback(reason) {
   commitShellLayer('peek', false)
   peekShellRepaired = false
   peekDesktopLowered = false
+  // 兜底回原生桌面：副屏桌面层也要一起藏起来，避免只有主屏还原、副屏还挂着壳
+  try { setDisplayWindowsVisible(false) } catch {}
   try {
     if (win && !win.isDestroyed()) {
       win.setAlwaysOnTop(false)
@@ -2038,8 +2080,7 @@ function createWindow() {
   const display = screen.getPrimaryDisplay()
   const { x, y, width, height } = display.bounds
   // 多屏布局记忆：记下启动时主屏的签名，并把现有 iconPos 归到它名下（旧配置无缝接上）
-  displaySig = displaySignature(display)
-  rememberIconPos(displaySig, loadSettings().iconPos)
+  displaySig = displaysTopologySignature()
 
   win = new BrowserWindow({
     x, y, width, height,
@@ -2314,8 +2355,55 @@ function clipPublic(it) {
 
 function clipStart() {
   loadClipboardHistory()
+  stationMigrateShelf()
   clearInterval(clipPollTimer)
   clipPollTimer = setInterval(clipPoll, 500)
+}
+
+/* ── 中转站统一（阶段 1.5）──────────────────────────────────
+   旧的「文件暂存架」是 settings.shelf 里的另一套数据；现在合并进剪贴板历史：
+   统一成 station item（kind: text|image|file，staged 标记是否在暂存架视图里），
+   面板与岛内暂存架都从同一份数据投影出来。 */
+function stationUpsertFile(p, opts = {}) {
+  if (!p || !fs.existsSync(p)) return null
+  const hit = clip.items.find((x) => (x.kind === 'file' && x.path === p) || (x.paths && x.paths.includes(p)))
+  if (hit) {
+    if (opts.staged) hit.staged = 1
+    return hit
+  }
+  const it = {
+    id: clipNewId(),
+    kind: 'file',
+    path: p,
+    paths: [p],
+    name: opts.name || path.basename(p),
+    size: opts.size || 0,
+    staged: opts.staged ? 1 : 0,
+    time: Date.now(),
+  }
+  clip.items.unshift(it)
+  return it
+}
+
+/** 一次性把旧 settings.shelf 迁进统一模型，然后清空旧字段 */
+function stationMigrateShelf() {
+  try {
+    const settings = loadSettings()
+    const shelf = Array.isArray(settings.shelf) ? settings.shelf : []
+    if (!shelf.length) return
+    let added = 0
+    for (const s of shelf) {
+      if (!s || !s.path) continue
+      const before = clip.items.length
+      const it = stationUpsertFile(s.path, { name: s.name, size: s.size, staged: true })
+      if (it && clip.items.length > before) added++
+    }
+    saveClipboardHistorySoon()
+    saveSettings({ shelf: [] })
+    bootLog('station: migrated legacy shelf entries=' + added + '/' + shelf.length)
+  } catch (e) {
+    bootLog('station: migrate failed ' + ((e && e.message) || e))
+  }
 }
 
 // 面板打开时临时置顶，关闭后回到普通层级
@@ -2733,6 +2821,12 @@ function scheduleIdleResink() {
 function handleGestureEvent(zone) {
   if (quitting || nativeFallbackActive) return
   if (!['shade', 'drawer', 'niagara', 'clip', 'cloud'].includes(zone)) return
+  // 流体云统一由独立岛窗口承载：桌面态 / 全屏态都是同一朵云，不再抬整壳、不抢焦点
+  if (zone === 'cloud') {
+    bootLog('gesture: cloud → island')
+    summonIsland()
+    return
+  }
   // 全屏休眠只应暂停动画，不应让手势落空：先唤醒渲染层，否则面板动画仍处于 paused（阶段 0.2）
   const fromSleep = shellSleeping
   if (fromSleep) {
@@ -2749,6 +2843,8 @@ function toggleDesktop() {
   if (win.isVisible() && !panelOpen) {
     shellHiddenByUser = true
     win.hide()
+    hideIsland('shell hidden') // 壳隐藏时岛一起收起，避免留下一个孤立的胶囊
+    setDisplayWindowsVisible(false) // 副屏桌面层一起隐藏，回到原生桌面
   } else {
     shellHiddenByUser = false
     // 从崩溃兜底态回来：页面没就绪就先重载；兜底期间还回去的系统任务栏按设置重新隐藏
@@ -2762,6 +2858,9 @@ function toggleDesktop() {
     win.setAlwaysOnTop(false)
     sendToBottom()
     win.focus()
+    if (!nativeFallbackActive) setTimeout(() => { islandIntent = 'idle'; syncIslandVisibility('shell shown') }, 400)
+    // 副屏桌面层重新出现（窗口还在、只是被隐藏了）
+    setTimeout(() => { try { syncDisplayWindows(); setDisplayWindowsVisible(true) } catch {} }, 500)
     // 壳已回到前台：解除兜底门禁，让渲染层重新接管图标穿透
     if (fromFallback) {
       nativeFallbackActive = false
@@ -3339,6 +3438,326 @@ async function captureAndQuit() {
 
 // ── 全面自检（--probe）：把 UI 各子系统的真实状态打成 JSON，跑完即退出 ──
 // 覆盖：主进程层级/焦点/休眠状态、图标与 Dock 数量、五个面板能否打开、流体云展开收起、命中测试。
+// ── 灵动岛（L3 独立窗口）────────────────────────────────────────
+// 独立小窗口：尺寸 = 内容尺寸、always-on-top、focusable:false（不抢前台）。
+// 全屏应用盖住桌面时主壳休眠，但岛仍然可以被手势唤出——这是「全屏中唤出流体云」的地基。
+const ISLAND_BASE_W = 320
+const ISLAND_BASE_H = 52
+let island = null
+let islandHostReady = false
+// 多屏（阶段 4）：岛跟随「光标所在显示器」；显示器插拔后回落到主屏
+let islandDisplay = null
+
+function islandTargetDisplay() {
+  try {
+    const cur = screen.getCursorScreenPoint()
+    const d = screen.getDisplayNearestPoint(cur)
+    if (d && d.workArea) return d
+  } catch {}
+  return screen.getPrimaryDisplay()
+}
+
+function islandRectFor(w, h) {
+  const area = (islandDisplay && islandDisplay.workArea) ? islandDisplay.workArea : screen.getPrimaryDisplay().workArea
+  const W = Math.max(200, Math.min(900, Math.round(w)))
+  const H = Math.max(44, Math.min(520, Math.round(h)))
+  return { x: Math.round(area.x + (area.width - W) / 2), y: area.y + 6, width: W, height: H }
+}
+
+function createIslandWindow() {
+  if (island && !island.isDestroyed()) return island
+  const r = islandRectFor(ISLAND_BASE_W, ISLAND_BASE_H)
+  island = new BrowserWindow({
+    ...r,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    hasShadow: false,
+    alwaysOnTop: true,
+    focusable: false, // 关键：唤出时不激活、不抢前台
+    show: false,
+    webPreferences: {
+      preload: path.join(ROOT, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+  island.setAlwaysOnTop(true, 'screen-saver')
+  // 复用主壳页面：?island=1 时渲染层只跑「云」那部分（阶段 1b）
+  island.loadFile(path.join(ROOT, 'renderer', 'index.html'), { query: { island: '1' } })
+  island.on('closed', () => { island = null; islandHostReady = false })
+  island.webContents.on('did-finish-load', () => {
+    islandHostReady = true
+    // 通知主壳：云已由岛承载，隐藏它自己的胶囊
+    try { if (win && !win.isDestroyed()) win.webContents.send('shell:cloudExternal') } catch {}
+    bootLog('island: host ready')
+  })
+  island.webContents.on('render-process-gone', (_e, d) => bootLog('island: render gone ' + (d && d.reason)))
+  bootLog('island: created ' + JSON.stringify(r))
+  return island
+}
+
+function showIsland(open = true) {
+  islandDisplay = islandTargetDisplay() // 多屏：唤出到光标所在屏
+  const w = createIslandWindow()
+  if (!w || w.isDestroyed()) return false
+  try {
+    w.setAlwaysOnTop(true, 'screen-saver')
+    // 每次唤出都重新对齐到当前显示器（插拔 / 光标换屏后不会留在旧屏）
+    const b = w.getBounds()
+    const r = islandRectFor(b.width, b.height)
+    if (b.x !== r.x || b.y !== r.y || b.width !== r.width || b.height !== r.height) w.setBounds(r)
+    w.showInactive() // 不抢前台：全屏视频不暂停、游戏不失焦
+    if (open) w.webContents.send('island:open')
+    bootLog('island: shown' + (open ? ' (open)' : '') + ' display=' + (islandDisplay && islandDisplay.id))
+    return true
+  } catch (e) {
+    bootLog('island: show failed ' + ((e && e.message) || e))
+    return false
+  }
+}
+
+function hideIsland(reason) {
+  if (!island || island.isDestroyed()) return
+  try { island.hide() } catch {}
+  bootLog('island: hidden' + (reason ? ' (' + reason + ')' : ''))
+}
+
+/** 渲染层按内容尺寸申请调整：保持顶部居中，宽度/高度各自夹到合理范围 */
+function resizeIsland(w, h) {
+  if (!island || island.isDestroyed()) return
+  const r = islandRectFor(Number(w) || ISLAND_BASE_W, Number(h) || ISLAND_BASE_H)
+  try { island.setBounds(r) } catch {}
+}
+
+/* ── 岛的显示策略（阶段 1c）─────────────────────────────────
+   idle：桌面态常驻胶囊；全屏应用（视频/游戏）时不常驻，避免挡视线
+   summoned：手势 / 快捷键唤出后 12 秒内保持显示，超时回到策略
+   suppressed：独占全屏（D3D fullscreen）任何顶层窗口都盖不上去，完全不显示 */
+let islandIntent = 'idle'
+let islandSuppressed = false
+let islandAutoTimer = 0
+
+/** 独占全屏判定：优先问原生助手（毫秒级）；助手不可用时退回 PowerShell（约 300ms，只在切换时跑） */
+async function queryNotificationState() {
+  if (desktopService.isEnabled()) {
+    try {
+      const r = await desktopService.callAction('state.notification')
+      const st = r && typeof r.state === 'number' ? r.state : 0
+      if (st > 0) return st
+    } catch {}
+  }
+  try {
+    const out = await runPsFile(toolFile('notifstate.ps1'))
+    const n = parseInt(String(out || '').trim(), 10)
+    return Number.isFinite(n) ? n : 0
+  } catch {
+    return 0
+  }
+}
+
+async function refreshExclusiveFullscreen() {
+  const st = await queryNotificationState()
+  const next = st === 3 // QUNS_RUNNING_D3D_FULL_SCREEN
+  if (next !== islandSuppressed) bootLog('island: exclusive fullscreen ' + (next ? 'on' : 'off') + ' (quns=' + st + ')')
+  islandSuppressed = next
+  if (next) hideIsland('exclusive fullscreen')
+}
+
+function syncIslandVisibility(reason) {
+  if (quitting || nativeFallbackActive) return
+  if (shellHiddenByUser) { hideIsland('shell hidden'); return }
+  if (islandSuppressed) { hideIsland('exclusive fullscreen'); return }
+  if (islandIntent === 'summoned') { showIsland(false); return }
+  if (shellSleeping) { hideIsland('idle in fullscreen (' + reason + ')'); return }
+  showIsland(false)
+}
+
+/** 手势 / 快捷键唤出：独占全屏下不硬弹；其余情况 12 秒后交还给显示策略 */
+function summonIsland() {
+  if (quitting || nativeFallbackActive) return false
+  if (islandSuppressed) {
+    bootLog('island: summon ignored (exclusive fullscreen)')
+    return false
+  }
+  islandIntent = 'summoned'
+  clearTimeout(islandAutoTimer)
+  islandAutoTimer = setTimeout(() => {
+    islandIntent = 'idle'
+    syncIslandVisibility('summon timeout')
+  }, 12000)
+  return showIsland(true)
+}
+
+// ── 多屏桌面层（阶段 4）────────────────────────────────────────
+// 每块非主屏一个透明桌面窗口：只渲染壁纸 + 桌面图标。Dock / 面板 / 岛仍在主屏。
+const displayWindows = new Map() // displayId -> BrowserWindow
+
+function createDisplayWindow(display) {
+  const area = display.bounds
+  const w = new BrowserWindow({
+    x: area.x,
+    y: area.y,
+    width: area.width,
+    height: area.height,
+    frame: false,
+    resizable: false,
+    movable: false,
+    skipTaskbar: true,
+    hasShadow: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    show: false,
+    webPreferences: {
+      preload: path.join(ROOT, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  })
+  w.loadFile(path.join(ROOT, 'renderer', 'index.html'), { query: { display: String(display.id) } })
+  w.on('closed', () => { displayWindows.delete(display.id) })
+  w.webContents.on('render-process-gone', (_e, d) => bootLog('display ' + display.id + ': render gone ' + (d && d.reason)))
+  w.webContents.on('did-finish-load', () => bootLog('display ' + display.id + ': desktop loaded'))
+  w.once('ready-to-show', () => {
+    try { w.showInactive() } catch {}
+    sinkDisplayWindow(w)
+    setTimeout(() => sinkDisplayWindow(w), 2500) // 助手就绪晚于窗口时补一次沉层
+  })
+  return w
+}
+
+/** 把副屏桌面窗口沉到应用之下（复用助手 shell.sink，按窗口句柄逐个处理） */
+function sinkDisplayWindow(w) {
+  if (!w || w.isDestroyed()) return
+  try {
+    const hwnd = Number(w.getNativeWindowHandle().readBigInt64LE(0))
+    if (desktopService.isEnabled()) {
+      desktopService.callAction('sink', { hwnd, pid: process.pid }).catch(() => {})
+    } else {
+      // 助手不可用：退回 shellctl.ps1（约 300ms，只在建窗 / 显示器变化时跑）
+      runPsFile(toolFile('shellctl.ps1'), ['-Action', 'sink', '-Hwnd', String(hwnd), '-ShellPid', String(process.pid)]).catch(() => {})
+    }
+  } catch {}
+}
+
+function sinkAllDisplayWindows() {
+  for (const w of displayWindows.values()) sinkDisplayWindow(w)
+}
+
+/** 与当前显示器布局对齐：缺的补、多的删、位置尺寸变了的跟着改 */
+function syncDisplayWindows() {
+  if (quitting) return
+  try {
+    const primary = screen.getPrimaryDisplay()
+    const wanted = new Map()
+    for (const d of screen.getAllDisplays()) if (d.id !== primary.id) wanted.set(d.id, d)
+    for (const [id, w] of Array.from(displayWindows)) {
+      if (!wanted.has(id) || w.isDestroyed()) {
+        try { if (!w.isDestroyed()) w.destroy() } catch {}
+        displayWindows.delete(id)
+        bootLog('display ' + id + ': desktop window removed')
+      }
+    }
+    for (const [id, d] of wanted) {
+      const exists = displayWindows.get(id)
+      if (exists && !exists.isDestroyed()) {
+        const b = exists.getBounds()
+        if (b.x !== d.bounds.x || b.y !== d.bounds.y || b.width !== d.bounds.width || b.height !== d.bounds.height) {
+          try { exists.setBounds(d.bounds) } catch {}
+        }
+        sinkDisplayWindow(exists)
+        continue
+      }
+      const w = createDisplayWindow(d)
+      displayWindows.set(id, w)
+      bootLog('display ' + id + ': desktop window created ' + JSON.stringify(d.bounds))
+    }
+  } catch (e) {
+    bootLog('display: sync failed ' + ((e && e.stack) || e))
+  }
+}
+
+function setDisplayWindowsVisible(show) {
+  for (const w of displayWindows.values()) {
+    if (!w || w.isDestroyed()) continue
+    try {
+      if (show) { w.showInactive(); sinkDisplayWindow(w) } else w.hide()
+    } catch {}
+  }
+}
+
+/* ── 自定义组件（沙箱，阶段 4）────────────────────────────
+   用户在 data/widgets/<id>/ 放 manifest.json + index.html，就能得到一个 iframe 沙箱组件；
+   组件只能通过 postMessage 拿数据（时间 / 系统状态），不能访问壳的 DOM 与 preload。 */
+function customWidgetsDir() {
+  const dir = path.join(DATA_DIR, 'widgets')
+  try { fs.mkdirSync(dir, { recursive: true }) } catch {}
+  return dir
+}
+
+const CUSTOM_WIDGET_EXAMPLE = `<!doctype html>
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;background:transparent;color:#e8eefc;font-family:"Microsoft YaHei UI","Segoe UI",sans-serif;display:grid;place-items:center;overflow:hidden}
+.t{font-size:30px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:1px}
+.s{margin-top:4px;font-size:11px;color:rgba(232,238,252,.55);text-align:center}
+</style></head><body>
+<div><div class="t" id="t">--:--</div><div class="s" id="s">组件沙箱示例 · postMessage 数据总线</div></div>
+<script>
+function paint(v){document.getElementById('t').textContent=new Date(v).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})}
+paint(Date.now());
+window.addEventListener('message',function(e){var m=e.data||{};if(m.type==='tick'&&m.time)paint(m.time);if(m.type==='stats'&&m.stats)document.getElementById('s').textContent='CPU '+m.stats.cpu+'% · 内存 '+m.stats.memPct+'%'});
+</script></body></html>`
+
+/** 首次运行放一个示例组件，示范 manifest 与数据总线用法 */
+function ensureExampleWidget() {
+  try {
+    const base = path.join(customWidgetsDir(), 'example-clock')
+    if (fs.existsSync(base)) return
+    fs.mkdirSync(base, { recursive: true })
+    fs.writeFileSync(path.join(base, 'manifest.json'),
+      JSON.stringify({ name: '示例 · 时钟', icon: '⏱', height: 110, version: 1 }, null, 2), 'utf8')
+    fs.writeFileSync(path.join(base, 'index.html'), CUSTOM_WIDGET_EXAMPLE, 'utf8')
+    bootLog('custom: example widget created')
+  } catch (e) {
+    bootLog('custom: example widget failed ' + ((e && e.message) || e))
+  }
+}
+
+function discoverCustomWidgets() {
+  const dir = customWidgetsDir()
+  const out = []
+  let entries = []
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return out }
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue
+    const id = ent.name
+    if (!/^[a-z0-9_-]{1,40}$/i.test(id)) continue
+    const base = path.join(dir, id)
+    const indexPath = path.join(base, 'index.html')
+    if (!fs.existsSync(indexPath)) continue
+    let manifest = {}
+    try {
+      manifest = JSON.parse(fs.readFileSync(path.join(base, 'manifest.json'), 'utf8').replace(/^\uFEFF/, ''))
+    } catch {}
+    out.push({
+      id,
+      name: String(manifest.name || id).slice(0, 40),
+      icon: String(manifest.icon || '🧩').slice(0, 4),
+      height: Math.max(60, Math.min(420, Number(manifest.height) || 130)),
+      version: String(manifest.version || '1').slice(0, 12),
+      url: url.pathToFileURL(indexPath).href,
+    })
+  }
+  out.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+  return out
+}
+
 async function probeFeatureReport() {
   const mainState = {
     packaged: app.isPackaged,
@@ -3362,6 +3781,110 @@ async function probeFeatureReport() {
     console.log('PROBE_UI ' + raw)
   } catch (e) {
     console.log('PROBE_UI_ERR ' + ((e && e.message) || e))
+  }
+  // 灵动岛：创建 → 显示 → 量属性 → 截图 → 隐藏（验证 L3 独立窗口可用）
+  try {
+    createIslandWindow()
+    await new Promise((res) => {
+      if (!island || island.isDestroyed() || !island.webContents.isLoading()) return res()
+      const t = setTimeout(res, 4000)
+      island.webContents.once('did-finish-load', () => setTimeout(() => { clearTimeout(t); res() }, 700))
+    })
+    showIsland()
+    await new Promise((r) => setTimeout(r, 2600))
+    const islandInfo = {
+      visible: island.isVisible(),
+      alwaysOnTop: island.isAlwaysOnTop(),
+      focusable: island.isFocusable(),
+      bounds: island.getBounds(),
+      opacity: island.getOpacity(),
+    }
+    try {
+      islandInfo.cloudExternal = await win.webContents.executeJavaScript(
+        "document.body.classList.contains('cloud-external') && getComputedStyle(document.getElementById('fluid-cloud')).display === 'none'"
+      )
+    } catch (e) { islandInfo.cloudExternal = 'ERR ' + ((e && e.message) || e) }
+    try { islandInfo.notif = await queryNotificationState() } catch { islandInfo.notif = 'ERR' }
+    islandInfo.suppressed = islandSuppressed
+    try {
+      islandInfo.displays = screen.getAllDisplays().length
+      islandInfo.islandDisplay = islandDisplay ? islandDisplay.id : null
+      islandInfo.primaryDisplay = screen.getPrimaryDisplay().id
+    } catch {}
+    // 是否抢了前台：唤出前后检查前台窗口句柄是否变化
+    try {
+      const fg = await desktopService.callAction('fg')
+      islandInfo.fg = fg && (fg.hwnd || (fg.foreground && fg.foreground.hwnd)) || null
+    } catch {}
+    try {
+      const img = await island.capturePage()
+      fs.writeFileSync(path.join(ROOT, 'shot-island.png'), img.toPNG())
+    } catch {}
+    console.log('PROBE_ISLAND ' + JSON.stringify(islandInfo))
+    hideIsland('probe')
+  } catch (e) {
+    console.log('PROBE_ISLAND_ERR ' + ((e && e.message) || e))
+  }
+  // 中转站统一（1.5）：文件条目可入站、staged 标记生效、旧 settings.shelf 已清空
+  try {
+    const tmp = path.join(ROOT, '_smoke', 'station-test.txt')
+    fs.mkdirSync(path.dirname(tmp), { recursive: true })
+    fs.writeFileSync(tmp, 'station test')
+    const before = clip.items.length
+    const it = stationUpsertFile(tmp, { staged: true })
+    const result = {
+      added: clip.items.length === before + 1,
+      staged: it && it.staged === 1,
+      kind: it && it.kind,
+      legacyShelf: Array.isArray(loadSettings().shelf) ? loadSettings().shelf.length : -1,
+    }
+    clip.items = clip.items.filter((x) => x !== it)
+    saveClipboardHistorySoon()
+    try { fs.rmSync(tmp, { force: true }) } catch {}
+    console.log('PROBE_STATION ' + JSON.stringify(result))
+  } catch (e) {
+    console.log('PROBE_STATION_ERR ' + ((e && e.message) || e))
+  }
+  // 多屏桌面层：对齐一次 + 用一个临时小窗口验证副屏渲染分支
+  try {
+    syncDisplayWindows()
+    const info = { displays: screen.getAllDisplays().length, windows: displayWindows.size }
+    const testW = new BrowserWindow({
+      width: 360, height: 240, show: false, frame: false, transparent: true, skipTaskbar: true,
+      webPreferences: { preload: path.join(ROOT, 'preload.js'), contextIsolation: true, nodeIntegration: false },
+    })
+    testW.loadFile(path.join(ROOT, 'renderer', 'index.html'), { query: { display: 'probe' } })
+    await new Promise((res) => {
+      let done = false
+      const t = setTimeout(() => { done = true; res() }, 6000)
+      testW.webContents.once('did-finish-load', () => setTimeout(() => { if (!done) { clearTimeout(t); res() } }, 1800))
+    })
+    info.testBody = await testW.webContents.executeJavaScript('document.body.className').catch(() => 'ERR')
+    info.testIcons = await testW.webContents.executeJavaScript("document.querySelectorAll('#desktop-icons .dk-item').length").catch(() => -1)
+    info.testDockVisible = await testW.webContents.executeJavaScript("(() => { const d = document.getElementById('dock'); return d ? getComputedStyle(d).display : 'missing' })()").catch(() => 'ERR')
+    try { testW.destroy() } catch {}
+    console.log('PROBE_DISPLAY ' + JSON.stringify(info))
+  } catch (e) {
+    console.log('PROBE_DISPLAY_ERR ' + ((e && e.message) || e))
+  }
+  // 多屏独立图标布局：按显示器键读写
+  try {
+    const d = screen.getPrimaryDisplay()
+    const key = layoutKeyForDisplay(d)
+    const before = (loadSettings().layoutByDisplay || {})[key]
+    saveLayoutMemo(d, { __probe__: { x: 12, y: 34 } })
+    const after = (loadSettings().layoutByDisplay || {})[key]
+    const all = Object.assign({}, loadSettings().layoutByDisplay || {})
+    if (before) all[key] = before
+    else delete all[key]
+    saveSettings({ layoutByDisplay: all })
+    console.log('PROBE_LAYOUT ' + JSON.stringify({
+      key,
+      okSave: !!(after && after.iconPos && after.iconPos.__probe__),
+      displays: screen.getAllDisplays().length,
+    }))
+  } catch (e) {
+    console.log('PROBE_LAYOUT_ERR ' + ((e && e.message) || e))
   }
   console.log('PROBE_DONE')
   setTimeout(() => app.quit(), 300)
@@ -3575,6 +4098,10 @@ app.whenReady().then(async () => {
   // 建窗失败不能连带让托盘也建不出来：否则进程常驻却没有窗口也没有托盘，用户既看不到也退不掉
   try { createWindow() } catch (e) { bootLog('createWindow failed: ' + ((e && e.stack) || e)) }
   bootLog('window created')
+  // 灵动岛：桌面启动后常驻顶部胶囊（云已由岛承载，主壳不再显示自己的胶囊）
+  setTimeout(() => { if (!quitting && !nativeFallbackActive) syncIslandVisibility('startup') }, 2200)
+  // 多屏：为主屏之外的每块显示器建一个桌面层窗口（延迟到首屏稳定后，避免抢启动资源）
+  setTimeout(() => { if (!quitting) syncDisplayWindows() }, 3000)
   // 外壳隐藏（Ctrl+Alt+D / 托盘）时还回原生图标；重新显示再隐藏，避免两层桌面重合
   win.on('hide', showNativeIconsWhileShellHidden)
   win.on('show', () => {
@@ -3640,9 +4167,24 @@ app.whenReady().then(async () => {
   })
   // 分辨率/缩放/任务栏变化后重新铺满，防底缝复发
   // 多屏布局记忆：三类事件合并到同一个去抖里，插拔时不再连发多次 setBounds
-  screen.on('display-metrics-changed', scheduleDisplayRefit)
-  screen.on('display-added', scheduleDisplayRefit)
-  screen.on('display-removed', scheduleDisplayRefit)
+  const onDisplayChanged = () => {
+    scheduleDisplayRefit()
+    // 多屏：显示器布局变了 → 副屏桌面窗口跟着增删 / 改尺寸
+    try { syncDisplayWindows() } catch {}
+    // 岛：记录所在屏被拔掉 → 回到主屏；仍在则按新工作区重排
+    try {
+      if (islandDisplay && !screen.getAllDisplays().some((d) => d.id === islandDisplay.id)) islandDisplay = null
+      if (island && !island.isDestroyed()) {
+        const b = island.getBounds()
+        resizeIsland(b.width, b.height)
+      }
+    } catch (e) {
+      bootLog('island: display change failed ' + ((e && e.message) || e))
+    }
+  }
+  screen.on('display-metrics-changed', onDisplayChanged)
+  screen.on('display-added', onDisplayChanged)
+  screen.on('display-removed', onDisplayChanged)
   createTray()
   // 自动更新：仅打包版生效，启动 30s 后开始第一次检查
   initAutoUpdate()
@@ -3678,6 +4220,13 @@ app.whenReady().then(async () => {
     globalShortcut.register('Control+Alt+Shift+R', () => safeResetShell('hotkey'))
   } catch (e) {
     bootLog('safe reset: hotkey register failed: ' + ((e && e.message) || e))
+  }
+
+  // 灵动岛手动测试 / 快捷唤出（全屏时也可用；独占全屏会自动忽略）
+  try {
+    globalShortcut.register('Control+Alt+I', () => summonIsland())
+  } catch (e) {
+    bootLog('island: hotkey register failed: ' + ((e && e.message) || e))
   }
 
   // 恢复上次的任务栏状态
@@ -3954,6 +4503,7 @@ app.whenReady().then(async () => {
       chrome: process.versions.chrome || '',
       node: process.versions.node || '',
       admin: isAdmin(),
+      displays: screen.getAllDisplays().length,
       helper,
       update: updateSnapshot(),
     }
@@ -3963,6 +4513,82 @@ app.whenReady().then(async () => {
     if (!app.isPackaged) return { ok: false, reason: 'dev', update: updateSnapshot() }
     runUpdateCheck(true)
     return { ok: true, update: updateSnapshot() }
+  })
+  // 主题包导出 / 导入（阶段 4）：只是一个 JSON，包含配色、卡片主题、性能档、布局、外观微调
+  // 自定义组件（沙箱）：扫描 / 打开目录
+  ipcMain.handle('custom:widgets', () => {
+    ensureExampleWidget()
+    return discoverCustomWidgets()
+  })
+  ipcMain.handle('custom:openDir', async () => {
+    try {
+      const { shell } = require('electron')
+      const r = await shell.openPath(customWidgetsDir())
+      return { ok: !r, error: r || '' }
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) }
+    }
+  })
+  ipcMain.handle('layout:get', (e) => {
+    const d = displayForSender(e.sender)
+    const key = layoutKeyForDisplay(d)
+    const memo = (loadSettings().layoutByDisplay || {})[key]
+    let iconPos = memo && memo.iconPos && typeof memo.iconPos === 'object' ? memo.iconPos : null
+    // 兼容旧版：主屏第一次取布局时沿用旧的全局 iconPos，并把它迁到独立记录里
+    if (!iconPos && d.id === screen.getPrimaryDisplay().id) {
+      const legacy = loadSettings().iconPos
+      if (legacy && typeof legacy === 'object' && Object.keys(legacy).length) {
+        iconPos = legacy
+        saveLayoutMemo(d, legacy)
+        bootLog('layout: migrated legacy iconPos to display ' + d.id)
+      }
+    }
+    return {
+      ok: true,
+      key,
+      displayId: d.id,
+      width: d.bounds.width,
+      height: d.bounds.height,
+      scaleFactor: d.scaleFactor,
+      iconPos: iconPos || {},
+    }
+  })
+  ipcMain.handle('layout:save', (e, iconPos) => {
+    const d = displayForSender(e.sender)
+    saveLayoutMemo(d, iconPos && typeof iconPos === 'object' ? iconPos : {})
+    return { ok: true }
+  })
+  ipcMain.handle('theme:export', async (_e, json) => {
+    try {
+      const { dialog } = require('electron')
+      const r = await dialog.showSaveDialog(win, {
+        title: '导出主题包',
+        defaultPath: 'desktop-shell-theme.json',
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      })
+      if (r.canceled || !r.filePath) return { ok: false, canceled: true }
+      fs.writeFileSync(r.filePath, String(json || ''), 'utf8')
+      bootLog('theme: exported ' + r.filePath)
+      return { ok: true, path: r.filePath }
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) }
+    }
+  })
+  ipcMain.handle('theme:import', async () => {
+    try {
+      const { dialog } = require('electron')
+      const r = await dialog.showOpenDialog(win, {
+        title: '导入主题包',
+        properties: ['openFile'],
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      })
+      if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true }
+      const text = fs.readFileSync(r.filePaths[0], 'utf8')
+      bootLog('theme: import ' + r.filePaths[0])
+      return { ok: true, path: r.filePaths[0], text: text.slice(0, 20000) }
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) }
+    }
   })
   // 首次启动只算一次：这里就把 settings.json 落盘
   if (bootPreflight.firstLaunch) saveSettings({ firstRunAt: Date.now() })
@@ -4009,6 +4635,24 @@ app.whenReady().then(async () => {
   ipcMain.handle('windows:activate', async (_e, h) => {
     await runShellCtl(['-Action', 'activate', '-Hwnd', String(h)])
     return { ok: true }
+  })
+  // Dock 悬停缩略图：用 desktopCapturer 抓一次窗口图（渲染层按 hwnd 缓存 20s，避免频繁抓）
+  ipcMain.handle('windows:thumb', async (_e, hwnd) => {
+    try {
+      const { desktopCapturer } = require('electron')
+      const sources = await desktopCapturer.getSources({
+        types: ['window'],
+        thumbnailSize: { width: 320, height: 180 },
+        fetchWindowIcons: false,
+      })
+      const id = String(hwnd || '')
+      if (!id) return { ok: false }
+      const hit = sources.find((s) => s.id.includes('window:' + id + ':'))
+      if (!hit || hit.thumbnail.isEmpty()) return { ok: false }
+      return { ok: true, dataUrl: hit.thumbnail.toDataURL() }
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) }
+    }
   })
   ipcMain.handle('taskbar:toggle', async () => {
     await setTaskbarHidden(!taskbarHidden)
@@ -4152,33 +4796,161 @@ app.whenReady().then(async () => {
     return { ok: true }
   })
   // 在资源管理器里复制过的文件：一键加入文件暂存架（只记路径）
+  // 暂存 = 打 staged 标记（统一模型）；多文件条目拆成多条，便于逐条拖拽 / 移除
   ipcMain.handle('clip:toShelf', (_e, id) => {
     const it = clip.items.find((x) => x.id === String(id || ''))
-    if (!it || it.kind !== 'file') return { ok: false, error: 'file missing' }
-    // 复制多个文件时一次全部加入；已经不存在的跳过
-    const shelf = (loadSettings().shelf || []).filter((x) => x && !(it.paths || [it.path]).includes(x.path))
+    if (!it) return { ok: false, error: 'not found' }
+    if (it.kind !== 'file') {
+      it.staged = 1
+      saveClipboardHistorySoon()
+      return { ok: true, added: 1 }
+    }
     let added = 0
     for (const p of (it.paths || [it.path])) {
-      if (!fs.existsSync(p)) continue
-      let size = 0
-      try { size = fs.statSync(p).size } catch {}
-      shelf.push({ path: p, name: path.basename(p), size })
-      added++
+      if (!p || !fs.existsSync(p)) continue
+      if (p === it.path) { it.staged = 1; added++ }
+      else {
+        const before = clip.items.length
+        stationUpsertFile(p, { staged: true })
+        if (clip.items.length > before) added++
+      }
     }
-    saveSettings({ shelf })
+    saveClipboardHistorySoon()
     return { ok: added > 0, added }
+  })
+
+  // 中转站统一（1.5）：拖入岛 / 面板的文件、以及暂存开关
+  ipcMain.handle('station:addPaths', (_e, paths) => {
+    const list = Array.isArray(paths) ? paths : []
+    let added = 0
+    for (const p of list) {
+      const before = clip.items.length
+      stationUpsertFile(String(p || ''), { staged: true })
+      if (clip.items.length > before) added++
+    }
+    if (added) saveClipboardHistorySoon()
+    return { ok: true, added }
+  })
+  ipcMain.handle('clip:stage', (_e, id, on) => {
+    const it = clip.items.find((x) => x.id === String(id || ''))
+    if (!it) return { ok: false }
+    it.staged = on ? 1 : 0
+    saveClipboardHistorySoon()
+    return { ok: true }
   })
   clipStart()
 
+  // ── 跨应用拖出（阶段 3）────────────────────────────────────
+  const dragStamp = () => {
+    const d = new Date()
+    const p = (n) => String(n).padStart(2, '0')
+    return '' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds())
+  }
+  const dragTempDir = () => {
+    const dir = path.join(app.getPath('temp'), 'desktop-shell', 'drag')
+    try { fs.mkdirSync(dir, { recursive: true }) } catch {}
+    return dir
+  }
+  /** 剪贴板图片存在 userData/clipboard/<id>.png，拖出前复制成「截图_日期.png」，
+      文件名对目标程序（微信 / 邮件）更友好；临时文件只保留最近 200 个 */
+  function materializeDragFile(file, base) {
+    try {
+      const isClipImage = path.dirname(file).toLowerCase() === clipDir().toLowerCase() && /\.png$/i.test(file)
+      if (!isClipImage) return file
+      const dir = dragTempDir()
+      const name = base || ('截图_' + dragStamp())
+      let out = path.join(dir, name + '.png')
+      let i = 1
+      while (fs.existsSync(out)) out = path.join(dir, name + '_' + (++i) + '.png')
+      fs.copyFileSync(file, out)
+      try {
+        const list = fs.readdirSync(dir)
+          .filter((n) => /\.(png|txt)$/i.test(n))
+          .map((n) => ({ n, t: fs.statSync(path.join(dir, n)).mtimeMs }))
+          .sort((a, b) => b.t - a.t)
+        for (const old of list.slice(200)) fs.rmSync(path.join(dir, old.n), { force: true })
+      } catch {}
+      return out
+    } catch {
+      return file
+    }
+  }
+
   // 注意：startDrag 必须在 dragstart 同步链路里调用，故用 on/send 而非 handle/invoke
+  // 多选批量拖出（阶段 3b）：Electron startDrag 只支持单文件，多文件走 PowerShell + WinForms 的 OLE 拖拽
+  function performMultiDrag(e, files) {
+    const fromIsland = !!(island && !island.isDestroyed() && e.sender === island.webContents)
+    let hiddenForDrag = false
+    if (!fromIsland) {
+      commitShellLayer('dragout', true)
+      try {
+        if (win && !win.isDestroyed() && win.isVisible()) { win.hide(); hiddenForDrag = true }
+      } catch (err) { bootLog('dragMulti: hide failed ' + String((err && err.message) || err)) }
+    }
+    const dir = path.join(app.getPath('temp'), 'desktop-shell', 'drag')
+    try { fs.mkdirSync(dir, { recursive: true }) } catch {}
+    const listFile = path.join(dir, 'multi-' + Date.now() + '.json')
+    try {
+      fs.writeFileSync(listFile, JSON.stringify(files), 'utf8')
+    } catch (err) {
+      bootLog('dragMulti: write list failed ' + String((err && err.message) || err))
+    }
+    bootLog('dragMulti: start n=' + files.length + (fromIsland ? ' (island)' : ' (main)'))
+    execFile('powershell',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', toolFile('dragmulti.ps1'), '-ListFile', listFile],
+      { windowsHide: true, timeout: 300000 },
+      (err, stdout) => {
+        bootLog('dragMulti: done ' + (err ? 'err ' + String(err.message || err) : String(stdout || '').slice(0, 80)))
+        try { fs.rmSync(listFile, { force: true }) } catch {}
+        if (hiddenForDrag) {
+          try { win.show() } catch {}
+          try { if (panelOpen) raiseForPanel(); else sinkBelowApps() } catch {}
+          commitShellLayer('passthrough', false)
+        }
+        commitShellLayer('dragout', false)
+        refreshShellAbove()
+      })
+  }
+
   ipcMain.on('shelf:dragOut', (e, p) => {
-    const file = String(p || '')
+    // 单文件仍是原路径（Electron 原生 startDrag）；数组 = 多选批量（走 performMultiDrag）
+    const files = (Array.isArray(p) ? p : [p]).map((x) => String(x || '')).filter(Boolean)
+    if (!files.length) return
+    if (files.length > 1) { performMultiDrag(e, files); return }
+    let file = files[0]
     const exists = !!file && fs.existsSync(file)
     bootLog('shelf: dragOut ' + (file || '(空)') + ' exists=' + exists)
     if (!exists) return
+    file = materializeDragFile(file)
+    const fromIsland = !!(island && !island.isDestroyed() && e.sender === island.webContents)
+    // 岛是独立小窗口（320~530px），拖出去光标离开岛就落到下面的第三方应用：
+    // 不需要隐藏任何窗口，桌面也不会闪（阶段 0.3）。
+    if (fromIsland) {
+      // 岛平时是 WS_EX_NOACTIVATE；OLE 拖拽源在个别目标上要求可激活窗口，拖拽期间临时放行，松手后立刻收回
+      let refocus = false
+      try {
+        if (!island.isFocusable()) { island.setFocusable(true); refocus = true }
+      } catch {}
+      try {
+        const { nativeImage } = require('electron')
+        let icon = nativeImage.createFromPath(file)
+        if (icon.isEmpty()) icon = nativeImage.createFromDataURL(SHELF_DRAG_ICON)
+        bootLog('shelf: island dragOut start')
+        e.sender.startDrag({ file, icon }) // OLE 拖拽循环，松手才返回
+        bootLog('shelf: island dragOut ok')
+      } catch (err) {
+        bootLog('shelf: island dragOut failed: ' + String((err && err.message) || err))
+      } finally {
+        if (refocus) {
+          try { island.setFocusable(false) } catch {}
+          try { island.setAlwaysOnTop(true, 'screen-saver') } catch {}
+        }
+      }
+      return
+    }
     const wasPanelOpen = panelOpen
-    // 拖出期间把壳整个隐藏：OLE 落点看「光标下最上层窗口」，壳只要还可见（哪怕穿透 / 沉层）
-    // 就可能接住 drop，或把图标 / 组件露出来盖住应用；隐藏后落点一定是下面的第三方应用。
+    // 主壳里的拖出（中转站面板等）仍然需要临时隐藏整壳：OLE 落点看「光标下最上层窗口」，
+    // 壳只要还可见就可能接住 drop，或把图标 / 组件露出来盖住应用。
     let hiddenForDrag = false
     commitShellLayer('dragout', true)
     try {
@@ -4205,6 +4977,25 @@ app.whenReady().then(async () => {
     }
     commitShellLayer('dragout', false)
     refreshShellAbove()
+  })
+
+  // 中转站条目拖出：文本落成 .txt；截图走 friendly 文件名；文件用原路径。
+  // 复用上面同一套拖拽实现（直接触发 ipcMain 上已注册的 shelf:dragOut 监听）。
+  ipcMain.on('clip:dragOut', (e, id) => {
+    const it = clip.items.find((x) => x.id === id)
+    if (!it) return
+    let file = ''
+    if (it.kind === 'image') {
+      file = materializeDragFile(it.file, '截图_' + dragStamp())
+    } else if (it.kind === 'file') {
+      file = it.path
+    } else if (it.kind === 'text') {
+      const base = (String(it.text || '').trim().slice(0, 16).replace(/[\\/:*?"<>|\r\n\t\s]+/g, '_') || '文本') + '_' + dragStamp()
+      file = path.join(dragTempDir(), base + '.txt')
+      try { fs.writeFileSync(file, it.text || '', 'utf8') } catch { file = '' }
+    }
+    if (!file) return
+    ipcMain.emit('shelf:dragOut', e, file)
   })
 
   // ── 进程任务（Top N，按内存/CPU）───────────────────────────
@@ -4560,6 +5351,10 @@ app.whenReady().then(async () => {
   })
 
   ipcMain.handle('shell:hide', () => { bootLog('shell: hide requested'); if (win) { shellHiddenByUser = true; win.setAlwaysOnTop(false); win.hide() } })
+  // 灵动岛：渲染层按内容尺寸调整窗口 / 请求隐藏
+  ipcMain.on('island:resize', (_e, w, h) => resizeIsland(w, h))
+  ipcMain.on('island:hide', () => hideIsland('requested'))
+  ipcMain.handle('island:inUse', () => !!(island && !island.isDestroyed() && islandHostReady))
   ipcMain.handle('shell:quit', () => gracefulQuit())
 
   if (SHOT_MODE) {

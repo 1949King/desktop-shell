@@ -70,6 +70,7 @@ contextBridge.exposeInMainWorld('desktop', {
   onTaskbarState: (cb) => ipcRenderer.on('taskbar:state', (_e, hidden) => cb(hidden)),
   windowsList: () => ipcRenderer.invoke('windows:list'),
   windowsActivate: (h) => ipcRenderer.invoke('windows:activate', h),
+  windowsThumb: (h) => ipcRenderer.invoke('windows:thumb', h),
   trayList: () => ipcRenderer.invoke('tray:list'),
   trayClick: (t) => ipcRenderer.invoke('tray:click', t),
   paletteQuery: (q) => ipcRenderer.invoke('palette:query', q),
@@ -87,6 +88,8 @@ contextBridge.exposeInMainWorld('desktop', {
   launchMediaSource: (s) => ipcRenderer.invoke('media:launchSource', s),
   mediaLyrics: (t, a) => ipcRenderer.invoke('media:lyrics', t, a),
   shelfDragOut: (p) => ipcRenderer.send('shelf:dragOut', p),
+  // 中转站条目拖出（截图 → 临时 PNG，文本 → 临时 .txt，文件 → 原路径）
+  clipDragOut: (id) => ipcRenderer.send('clip:dragOut', id),
   // 中转站 · 剪贴板历史（全部本地存储）
   clipList: () => ipcRenderer.invoke('clip:list'),
   clipCopy: (id) => ipcRenderer.invoke('clip:copy', id),
@@ -94,6 +97,9 @@ contextBridge.exposeInMainWorld('desktop', {
   clipRemove: (id) => ipcRenderer.invoke('clip:remove', id),
   clipClear: () => ipcRenderer.invoke('clip:clear'),
   clipToShelf: (id) => ipcRenderer.invoke('clip:toShelf', id),
+  // 中转站统一模型：拖入文件 / 暂存开关
+  stationAddPaths: (paths) => ipcRenderer.invoke('station:addPaths', paths),
+  clipStage: (id, on) => ipcRenderer.invoke('clip:stage', id, !!on),
   // 灵动岛快捷回复：写入一段文本到剪贴板
   clipWriteText: (text) => ipcRenderer.invoke('clip:writeText', text),
   onClipOpen: (cb) => ipcRenderer.on('clip:open', () => cb()),
@@ -101,8 +107,17 @@ contextBridge.exposeInMainWorld('desktop', {
   onDisplayChanged: (cb) => ipcRenderer.on('display:changed', (_e, info) => cb(info)),
   // 全屏休眠：前台应用整屏盖住桌面时主进程下发 true，离开时 false
   onShellSleep: (cb) => ipcRenderer.on('shell:sleep', (_e, on) => cb(on)),
+  // 边缘手势跟手进度：{phase:begin|move|end, zone, progress, committed}
+  onGestureProgress: (cb) => ipcRenderer.on('shell:gestureProgress', (_e, ev) => cb(ev)),
   // 安全复位：主进程把层级 / 穿透拉回默认后通知渲染层，同步关面板、清休眠类
   onSafeReset: (cb) => ipcRenderer.on('shell:safeReset', () => cb()),
+  // 灵动岛（L3 独立窗口）：按内容尺寸调整窗口、请求隐藏、被手势唤出
+  islandResize: (w, h) => ipcRenderer.send('island:resize', w, h),
+  islandHide: () => ipcRenderer.send('island:hide'),
+  onIslandOpen: (cb) => ipcRenderer.on('island:open', () => cb()),
+  // 云已交给独立岛窗口：主壳隐藏自己的胶囊，避免出现两个云
+  islandInUse: () => ipcRenderer.invoke('island:inUse'),
+  onCloudExternal: (cb) => ipcRenderer.on('shell:cloudExternal', () => cb()),
   // 拖拽进来的文件取真实路径（Electron 32+ 移除了 File.path）
   pathForFile: (file) => { try { return webUtils.getPathForFile(file) || '' } catch { return '' } },
   procTop: (n) => ipcRenderer.invoke('proc:top', n),
@@ -112,6 +127,15 @@ contextBridge.exposeInMainWorld('desktop', {
   openUri: (u) => ipcRenderer.invoke('shell:openUri', u),
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   settingsSet: (p) => ipcRenderer.invoke('settings:set', p),
+  // 主题包导出 / 导入（JSON，包含配色 / 卡片主题 / 性能档 / 布局 / 外观微调）
+  themeExport: (json) => ipcRenderer.invoke('theme:export', json),
+  themeImport: () => ipcRenderer.invoke('theme:import'),
+  // 图标布局按显示器独立保存（多屏）：主进程按窗口所属屏返回 / 写入
+  layoutGet: () => ipcRenderer.invoke('layout:get'),
+  layoutSave: (iconPos) => ipcRenderer.invoke('layout:save', iconPos),
+  // 自定义组件（沙箱）：扫描 data/widgets、打开组件目录
+  customWidgets: () => ipcRenderer.invoke('custom:widgets'),
+  customOpenDir: () => ipcRenderer.invoke('custom:openDir'),
   // 关于面板 / 使用引导（2026-12-05）：版本与运行环境、更新状态与链接、手动检查更新
   appInfo: () => ipcRenderer.invoke('app:info'),
   checkUpdate: () => ipcRenderer.invoke('app:checkUpdate'),

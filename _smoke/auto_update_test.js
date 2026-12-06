@@ -136,6 +136,9 @@ function makeCtx(opts) {
     win: { isDestroyed: () => false, webContents: { send: (ch, on) => { (log.send = log.send || []).push(on) } } },
     DESKTOP_PEEK_CLASSES: ['Progman', 'WorkerW'],
     isShellForeground: () => false,
+    // updateFullscreenSleep 里联动灵动岛的钩子：本测试只关心休眠与提示补发
+    refreshExclusiveFullscreen: () => {},
+    syncIslandVisibility: () => {},
     toggleDesktop: () => {}, showDesktop: () => {}, setDesktopEmbed: async () => {},
   }
   log.order = []

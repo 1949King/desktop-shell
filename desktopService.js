@@ -39,6 +39,8 @@ const ACTION_TO_CMD = {
   wallProbe: 'wall.probe',
   // 剪贴板序号（轻量监听：序号没变就不读剪贴板内容）
   clipSeq: 'clip.seq',
+  // 系统通知状态：区分无边框全屏 / 独占全屏（D3D fullscreen），灵动岛据此避让
+  'state.notification': 'state.notification',
 }
 
 let exePath = ''
@@ -323,7 +325,7 @@ function callOnceSync(action, outFile) {
 }
 
 /** 订阅前台窗口类名变化（替代 shellctl.ps1 fgwatch，省掉一个常驻 PowerShell） */
-function subscribeForeground(onChange, shellHwnd, onGesture) {
+function subscribeForeground(onChange, shellHwnd, onGesture, onProgress) {
   fgListener = onChange
   const connect = () => {
     if (!enabled || fgSocket) return
@@ -356,6 +358,11 @@ function subscribeForeground(onChange, shellHwnd, onGesture) {
           // 边缘手势：助手钩子识别到后推来的面板名（shade / drawer / niagara / clip）
           if (msg.event === 'gesture' && typeof msg.zone === 'string' && onGesture) {
             try { onGesture(msg.zone) } catch {}
+            continue
+          }
+          // 边缘手势跟手进度（阶段 2.5）：{phase, zone, progress, committed}
+          if (msg.event === 'gestureProgress' && msg.data && onProgress) {
+            try { onProgress(msg.data) } catch {}
             continue
           }
           if (msg.event === 'foreground' && typeof msg.cls === 'string' && fgListener) {
