@@ -1,6 +1,6 @@
 {
   "name": "win-desktop-shell",
-  "version": "0.6.6",
+  "version": "0.6.7",
   "private": true,
   "description": "Windows 桌面外壳：桌面层模式 + 鸿蒙大文件夹 + Niagara 列表 + 通知中心",
   "author": "local",
@@ -33,6 +33,7 @@
       "build/icon.ico",
       "desktopService.js",
       "preload.js",
+      "shellMode.js",
       "renderer/**/*",
       "tools/**/*",
       "package.json",
