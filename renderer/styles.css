@@ -424,6 +424,25 @@ body.wall-transparent * { backdrop-filter: none !important; }
 .fc-shelf-ops { position: absolute; right: 4px; top: 4px; display: none; gap: 2px; }
 .fc-shelf-item:hover .fc-shelf-ops { display: flex; }
 .fc-shelf-ops .fc-btn { width: 18px; height: 18px; font-size: 9px; }
+/* 展开态的 `.fluid-cloud[data-expanded='true'] .fc-btn`（30px）优先级更高，会把暂存架按钮撑大压住文件名，这里锁回 18px */
+.fluid-cloud[data-expanded='true'] .fc-shelf-ops .fc-btn { width: 18px; height: 18px; font-size: 9px; }
+/* 悬停出按钮时给文件名留出右侧空间（4 个 18px 按钮 + 间距），文字改用省略号而不是被按钮盖住 */
+.fc-shelf-item:hover .fc-shelf-meta { padding-right: 76px; }
+
+/* 壳浮在第三方应用之上时（OPPO 流体云式体验）：只保留流体云，其余桌面元素全部让位，
+   鼠标点击穿透到下面的应用（穿透由渲染层按指针位置动态开关）。面板 / 浮层 / 弹窗不受影响。 */
+/* 壁纸是不透明层：只留流体云时必须一起藏掉，否则下面的应用全被壁纸盖住，看起来像「空白桌面」 */
+body.shell-above #wallpaper,
+body.shell-above #wallpaper-scrim,
+body.shell-above #statusbar,
+body.shell-above #desktop-icons,
+body.shell-above #widgets,
+body.shell-above #widget-add,
+body.shell-above .home-widget,
+body.shell-above #dock,
+body.shell-above #edge-top,
+body.shell-above #edge-bottom,
+body.shell-above #edge-right { visibility: hidden; pointer-events: none; }
 
 /* 拖入投放态：白色细线 + 内侧淡光（参考 fly-island 拖入覆盖层最终配色） */
 .fluid-cloud[data-state="drop"] .fc-inner {

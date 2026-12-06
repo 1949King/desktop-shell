@@ -1,4 +1,4 @@
-// 退出还原测试：调用渲染端退出（与右键菜单同一条 IPC），由外部校验 HideIcons
+// 退出还原测试：调用渲染端退出（与右键菜单同一条 IPC），由外部校验图标视图可见性
 // 用法：node quit_test.js [port]
 const port = process.argv[2] || '9223'
 

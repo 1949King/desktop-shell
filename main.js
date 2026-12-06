@@ -37,6 +37,7 @@ const url = require('node:url')
 const clipboard = require('electron').clipboard
 const ClipboardItem = require('electron').ClipboardItem
 const desktopService = require('./desktopService')
+const shellMode = require('./shellMode')
 
 // 这台机器上 Chromium 沙箱会导致启动失败，必须在 Chromium 初始化前关掉
 try { app.commandLine.appendSwitch('no-sandbox') } catch {}
@@ -282,6 +283,8 @@ function onHelperDegraded(mode) {
 desktopService.init({ appRoot: ROOT, dataDir: DATA_DIR, log: bootLog, onDegraded: onHelperDegraded })
 
 const SHOT_MODE = process.argv.includes('--screenshot')
+// 全面自检：启动后跑一遍 UI 探针（图标 / Dock / 五个面板 / 流体云 / 命中测试）并退出，供回归使用
+const PROBE_MODE = process.argv.includes('--probe')
 const IS_DEV = process.argv.includes('--dev')
 
 // ── 壁纸设置（持久化）────────────────────────────────────────────────
@@ -771,6 +774,10 @@ function shellHwndForHelper() {
 
 /** 前台窗口类名变化：识别系统「显示桌面」的开始与结束 */
 function handleForegroundClass(cls, hwnd, info) {
+  // 输入法 / 系统浮层（Microsoft Text Input Application 等）拿到前台不算「应用回到前台」
+  if (cls === 'Windows.UI.Core.CoreWindow') return
+  // 拖出文件期间壳是刻意隐藏的，前台事件不能再去动层级 / 原生图标，否则会闪出系统桌面、甚至把壳又抬回来接住 drop
+  if (dragOutActive) return
   if (quitting) return
   updateFullscreenSleep(cls, hwnd, info)
   // 崩溃兜底态：壳是主动退回后台的，前台窗口变化（包括桌面窗口）不能再触发任何抬升 / 重建
@@ -786,7 +793,7 @@ function handleForegroundClass(cls, hwnd, info) {
     return
   }
   if (!desktopPeekActive) return
-  desktopPeekActive = false
+  commitShellLayer('peek', false)
   // 本轮 peek 没做过「最小化→还原」且壳可见：只是桌面窗口(WorkerW)曾压在壳上面，系统已把它沉回去。
   // 不必再重建合成面（重建会把壳抬到应用上面闪一下、还抢走焦点），只校正层级、重分配合成面即可。
   const layerOnly = !peekShellRepaired && !!win && !win.isDestroyed() && win.isVisible() && !win.isMinimized()
@@ -816,8 +823,10 @@ function handleForegroundClass(cls, hwnd, info) {
 function enterDesktopPeek(source) {
   if (quitting) return
   if (nativeFallbackActive) return
+  if (dragOutActive) return // 拖出期间不动桌面层，避免闪出系统桌面
   if (desktopPeekActive) return
-  desktopPeekActive = true
+  // 进入桌面态 = 用户要看桌面：退出「只留流体云」，图标 / 程序坞恢复
+  commitShellLayer('peek', true)
   peekShellRepaired = false
   peekDesktopLowered = false
   if (!win || win.isDestroyed()) {
@@ -926,7 +935,9 @@ function startForegroundWatcher() {
       if (!gotClass) bootLog('fgwatch: first event cls=' + cls + ' hwnd=' + hwnd)
       gotClass = true
       handleForegroundClass(cls, hwnd, info)
-    }, shellHwndForHelper())
+      // 前台窗口变了 → 壳与应用的上下关系可能变了，重新判一次「只留流体云」模式
+      refreshShellAbove()
+    }, shellHwndForHelper(), handleGestureEvent)
     bootLog('fgwatch: subscribed via helper')
     // helper 订阅迟迟没有首帧时回退 PowerShell，保证「显示桌面」识别不失效
     setTimeout(() => {
@@ -1653,21 +1664,56 @@ function iconCacheKey(file) {
   }
 }
 
+// PNG 文件头固定为 89 50 4E 47 0D 0A 1A 0A；缓存必须通过签名校验才能进入渲染层
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+let invalidIconCacheDrops = 0
+
+/** 判断缓冲区是否为完整 PNG，防止全零 / 半写缓存被转成无效 dataURL。 */
+function isPngBuffer(value) {
+  return Buffer.isBuffer(value) && value.length >= PNG_SIGNATURE.length && value.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
+}
+
 function readIconCache(key) {
+  const cacheFile = path.join(iconCacheDir(), key + '.png')
   try {
-    const p = path.join(iconCacheDir(), key + '.png')
-    if (!fs.existsSync(p)) return ''
-    return 'data:image/png;base64,' + fs.readFileSync(p).toString('base64')
+    if (!fs.existsSync(cacheFile)) return ''
+    const png = fs.readFileSync(cacheFile)
+    if (!isPngBuffer(png)) {
+      // 损坏缓存只影响图标，可安全删除后重新提取；不触碰用户文件与设置
+      try { fs.unlinkSync(cacheFile) } catch {}
+      invalidIconCacheDrops += 1
+      if (invalidIconCacheDrops === 1 || invalidIconCacheDrops % 50 === 0) bootLog('icon cache: dropped invalid entries=' + invalidIconCacheDrops)
+      return ''
+    }
+    return 'data:image/png;base64,' + png.toString('base64')
   } catch {
     return ''
   }
 }
 
+/** 校验后原子写入图标缓存，避免进程中断留下半写文件。 */
 function writeIconCache(key, png) {
+  const cacheFile = path.join(iconCacheDir(), key + '.png')
+  const tempFile = cacheFile + '.tmp'
   try {
+    if (!isPngBuffer(png)) {
+      bootLog('icon cache: refused invalid png')
+      return false
+    }
     fs.mkdirSync(iconCacheDir(), { recursive: true })
-    fs.writeFileSync(path.join(iconCacheDir(), key + '.png'), png)
-  } catch {}
+    fs.writeFileSync(tempFile, png)
+    try {
+      fs.renameSync(tempFile, cacheFile)
+    } catch {
+      // Windows 目标已存在时先移除旧缓存再改名；缺失缓存只会触发重新提取
+      fs.rmSync(cacheFile, { force: true })
+      fs.renameSync(tempFile, cacheFile)
+    }
+    return true
+  } catch {
+    try { fs.rmSync(tempFile, { force: true }) } catch {}
+    return false
+  }
 }
 
 // ICO 内嵌图像提取：SHGetFileInfo / nativeImage 只给文件类型图标，故走 ExtractIconEx
@@ -1686,15 +1732,18 @@ async function iconOfPath(target) {
   // .ico 走 ExtractIconEx 取内嵌图像（索引0大图），失败回退 getFileIcon
   if (target.toLowerCase().endsWith('.ico')) {
     const b64 = await runPs(icoExtractScript(target))
-    if (b64) {
-      if (key) writeIconCache(key, Buffer.from(b64, 'base64'))
-      return 'data:image/png;base64,' + b64
+    const png = b64 ? Buffer.from(b64, 'base64') : null
+    // PowerShell 提取结果也必须通过 PNG 签名校验，失败时继续走系统图标兜底
+    if (isPngBuffer(png)) {
+      if (key) writeIconCache(key, png)
+      return 'data:image/png;base64,' + png.toString('base64')
     }
   }
   try {
     const img = await app.getFileIcon(target, { size: 'large' })
     if (img.isEmpty()) return ''
     const png = img.toPNG()
+    if (!isPngBuffer(png)) return ''
     if (key) writeIconCache(key, png)
     return 'data:image/png;base64,' + png.toString('base64')
   } catch {
@@ -1953,7 +2002,7 @@ function enterNativeFallback(reason) {
   const wasVisible = !!(win && !win.isDestroyed() && win.isVisible())
   bootLog('fallback: enter native desktop (' + reason + ', visible=' + wasVisible + ')')
   // 兜底期间把「显示桌面」识别状态清零：否则前台窗口监听会把刚隐藏的壳又拉回来
-  desktopPeekActive = false
+  commitShellLayer('peek', false)
   peekShellRepaired = false
   peekDesktopLowered = false
   try {
@@ -2058,7 +2107,7 @@ function createWindow() {
     }, delay)
   })
   // 截图/调试模式下把渲染层 console 转发到主进程，便于定位前端错误
-  if (SHOT_MODE) {
+  if (SHOT_MODE || PROBE_MODE) {
     win.webContents.on('console-message', (_e, level, message) => {
       console.log('RENDERER[' + level + '] ' + message)
     })
@@ -2306,18 +2355,52 @@ function nudgeComposite() {
   }, 60)
 }
 
-function raiseForPanel() {
+function raiseForPanel(opts = {}) {
   if (!win || win.isDestroyed()) return
-  win.show()
-  win.setAlwaysOnTop(true, 'screen-saver')
-  win.focus()
+  // focus:false —— 全屏应用之上唤出面板时不抢前台，避免视频暂停 / 游戏失焦（阶段 0.1）
+  const takeFocus = opts.focus !== false
+  bootLog('raise for panel (topmost' + (takeFocus ? ' + focus' : ', no focus') + ')')
+  // 面板/托盘只抬窗，不切换「只留流体云」：保持进入前的背景，图标和组件才不会闪回
+  if (!win.isVisible() || win.isMinimized()) {
+    if (takeFocus) win.show()
+    else win.showInactive()
+  }
+  commitShellLayer('zorder', 'top')
+  if (takeFocus && !win.isFocused()) win.focus()
+  refreshShellAbove()
 }
 
 function dropFromPanel() {
   if (!win || win.isDestroyed()) return
-  win.setAlwaysOnTop(false)
-  sendToBottom()
-  sinkBelowApps()
+  commitShellLayer('epoch') // 沉层后，此前发出的层级查询即使稍后返回也不能再把图标藏起来
+  commitShellLayer('zorder', 'sink')
+  // 关闭面板不等于回到纯桌面：还有可见应用时继续保持只留流体云，避免图标先闪出再隐藏
+  pushShellAbove(shouldKeepCloudOnly(layerAbove, layerBelow))
+}
+
+/** 点击壳（流体云 / 程序坞 / 图标 / 卡片）时把壳抬到应用之上。
+ *  只靠系统激活不够：第三方「小窗」常是置顶窗口，激活也抬不过它，流体云会被一直盖住、文件拖不出来。
+ *  抬起后由渲染层按指针位置决定点击穿透（空白处穿到应用，可交互元素接管），闲置再沉回去。 */
+function raiseForClick() {
+  if (!win || win.isDestroyed()) return
+  if (quitting || nativeFallbackActive || shellHiddenByUser || desktopPeekActive) return
+  if (panelOpen) return // 面板/托盘浮层已经由 raiseForPanel 抬起，内部每次点击无需再切一次层级
+  // 已确认所有应用都最小化/关闭：点流体云只做展开，不再「置顶→立即撤销」切换桌面层级
+  if (layerAbove === 0 && layerBelow === 0) {
+    pushShellAbove(false)
+    if (!panelOpen && win.isAlwaysOnTop()) dropFromPanel()
+    return
+  }
+  // 有应用位于壳下面时先乐观进「只留流体云」，避免等异步查询时图标/组件在应用上闪一下
+  pushShellAbove(true)
+  try {
+    if (win.isAlwaysOnTop()) { refreshShellAbove(); return }
+    commitShellLayer('zorder', 'top')
+    bootLog('raise for click (topmost)')
+  } catch (e) {
+    bootLog('raise for click failed: ' + String((e && e.message) || e))
+  }
+  refreshShellAbove()
 }
 
 /** 方案 B（默认关）：把壳窗口挂进系统桌面层，从根上消除「显示桌面」时壳的闪动。
@@ -2373,15 +2456,20 @@ async function setDesktopEmbed(enabled) {
 // 合并：关面板 / 回桌面时常连续触发 2~3 次，在途期间的新请求合并成结束后补一次。
 let sinkInFlight = false
 let sinkPending = false
+let sinkCurrent = Promise.resolve()
 function sinkBelowApps() {
-  if (!win || win.isDestroyed()) return
+  if (!win || win.isDestroyed()) return Promise.resolve()
   // 桌面层挂载态：壳是桌面层的子窗口，层级本来就固定，沉层没有意义（子窗口只跟兄弟窗口排 Z 序）
-  if (shellEmbedded) return
-  if (sinkInFlight) { sinkPending = true; return }
+  if (shellEmbedded) return Promise.resolve()
+  if (sinkInFlight) { sinkPending = true; return sinkCurrent }
   sinkInFlight = true
   const hwnd = Number(win.getNativeWindowHandle().readBigInt64LE(0))
   const finish = () => {
     sinkInFlight = false
+    // 沉到应用之下后不需要点击穿透：穿透开着会让桌面图标 / 右键菜单全部丢失
+    setShellPassThrough(false)
+    // 沉层只改变 Z 序，不改变「有应用时只留流体云」的显示规则
+    pushShellAbove(shouldKeepCloudOnly(layerAbove, layerBelow))
     if (sinkPending) { sinkPending = false; sinkBelowApps() }
   }
   const viaPowerShell = () => new Promise((resolve) => {
@@ -2398,7 +2486,262 @@ function sinkBelowApps() {
       return viaPowerShell()
     })
     : viaPowerShell()
-  job.then(finish, finish)
+  const done = job.then(finish, finish)
+  sinkCurrent = done
+  return done
+}
+
+// ── 壳层级状态机 ──────────────────────────────────────────────
+// 视觉（shell:above）和穿透只从 commitShellLayer 写出去。判定表在 shellMode.js。
+//
+//   dragout  拖出文件，壳隐藏。前台监听 / 显示桌面停手，穿透关掉。
+//   peek     系统显示桌面。视觉回到完整桌面。
+//   panel    面板抬起。视觉保持进入前，穿透关掉。
+//   cloud    还有可见应用。只留流体云；穿透由渲染层请求，这里按计数裁决。
+//   desktop  没有可见应用。完整桌面，不穿透。
+//
+// shellHiddenByUser / shellEmbedded / nativeFallbackActive / quitting 是正交门禁，不占 mode。
+let passThroughOn = false
+let layerAbove = -1 // 上次问助手的结果（壳之上有几个应用窗口）；-1 = 还没问过
+let layerBelow = -1 // 壳之下有几个应用窗口
+let shellLayerEpoch = 0 // 新查询或主动改层级都会作废旧查询，防止乱序响应覆盖最新状态
+let shellAbove = false
+let aboveGuardTimer = 0
+let dragOutActive = false // 拖出文件期间：壳刻意隐藏，禁止前台监听 / peek 动层级
+
+function shellModeSnapshot() {
+  return { dragOut: dragOutActive, peek: desktopPeekActive, panel: panelOpen, cloudOnly: shellAbove }
+}
+
+/** 有可见应用且不在系统桌面态时，只显示流体云；-1 的未知结果不能误判成有应用 */
+function shouldKeepCloudOnly(above, below) {
+  return shellMode.cloudOnlyFromCounts(above, below, desktopPeekActive)
+}
+
+/** 视觉变了才推给渲染层，并作废还在飞的层级查询。只由 commitShellLayer 调用。 */
+function emitCloudOnly(on) {
+  const next = !!on
+  if (shellAbove === next) return
+  shellAbove = next
+  shellLayerEpoch++
+  bootLog('shell above apps: ' + next)
+  try { if (win && !win.isDestroyed()) win.webContents.send('shell:above', next) } catch {}
+  // 「只留流体云」期间每秒复查一次层级：前台事件可能漏（最小化 / 助手查询失败），
+  // 不能让用户停在「图标全隐藏」的空白桌面上；回到普通桌面后自动停表
+  if (next) {
+    if (!aboveGuardTimer) aboveGuardTimer = setInterval(() => { refreshShellAbove() }, 1000)
+  } else if (aboveGuardTimer) {
+    clearInterval(aboveGuardTimer)
+    aboveGuardTimer = 0
+  }
+}
+
+/** 穿透开关。只由 commitShellLayer 调用。 */
+function emitPassThrough(on) {
+  if (!win || win.isDestroyed()) return passThroughOn
+  const next = !!on
+  if (next === passThroughOn) return passThroughOn
+  passThroughOn = next
+  try { win.setIgnoreMouseEvents(next, { forward: true }) } catch (e) { bootLog('passThrough failed: ' + String((e && e.message) || e)) }
+  bootLog('passThrough ' + (next ? 'on' : 'off'))
+  // 主进程也会主动改穿透（沉层 / 助手修正），必须通知渲染层，否则它以为还开着、不会重新申请
+  try { win.webContents.send('shell:passThrough', next) } catch {}
+  return passThroughOn
+}
+
+/**
+ * 层级状态的唯一写入点。
+ * event: peek | panel | dragout | cloud-only | passthrough | counts | epoch | zorder
+ */
+function commitShellLayer(event, value) {
+  const before = shellMode.modeName(shellModeSnapshot())
+  switch (event) {
+    case 'peek':
+      desktopPeekActive = !!value
+      if (desktopPeekActive) emitCloudOnly(false)
+      break
+    case 'panel':
+      panelOpen = !!value
+      // 穿透仍由随后的 refreshShellAbove 关掉（要等这次层级查询回来），避免和原来的时序分叉
+      break
+    case 'dragout':
+      dragOutActive = !!value
+      if (dragOutActive) emitPassThrough(false)
+      break
+    case 'cloud-only':
+      emitCloudOnly(value)
+      break
+    case 'passthrough':
+      emitPassThrough(value)
+      break
+    case 'counts':
+      if (value && typeof value.above === 'number') layerAbove = value.above
+      if (value && typeof value.below === 'number') layerBelow = value.below
+      break
+    case 'epoch':
+      shellLayerEpoch++
+      break
+    case 'zorder':
+      applyShellZOrder(value === 'top' ? 'top' : 'sink')
+      break
+    default:
+      break
+  }
+  const after = shellMode.modeName(shellModeSnapshot())
+  if (after !== before) bootLog('shell mode: ' + before + ' -> ' + after)
+  return shellLayerEpoch
+}
+
+/** 实际改窗口 Z 序的唯一实现。置顶只管置顶；显示 / 聚焦 / 隐藏由调用方决定，语义不混在一起。 */
+function applyShellZOrder(where) {
+  if (!win || win.isDestroyed()) return
+  if (where === 'top') {
+    if (!win.isAlwaysOnTop()) {
+      win.setAlwaysOnTop(true, 'screen-saver')
+    }
+    return
+  }
+  // 沉层：先撤置顶再交给 sinkBelowApps 沉到应用之下（并发请求由它自己合并）
+  win.setAlwaysOnTop(false)
+  sendToBottom()
+  sinkBelowApps()
+}
+
+function pushShellAbove(on) {
+  commitShellLayer('cloud-only', on)
+}
+function setShellPassThrough(on) {
+  commitShellLayer('passthrough', on)
+  return passThroughOn
+}
+
+/** 安全复位（Ctrl+Alt+Shift+R）：把壳从「只留流体云 / 点击穿透 / 面板未关 / 失焦」里拉回来。
+ *  只重置瞬态状态，不动设置与用户数据；面板/图标由随后的 refreshShellAbove 按真实层级重算。 */
+function safeResetShell(reason) {
+  bootLog('safe reset: ' + (reason || 'manual'))
+  try { commitShellLayer('panel', false) } catch {}
+  try { commitShellLayer('cloud-only', false) } catch {}
+  try { commitShellLayer('dragout', false) } catch {}
+  try { commitShellLayer('peek', false) } catch {}
+  try { shellSleeping = false } catch {}
+  try { setShellPassThrough(false) } catch {}
+  try { if (win && !win.isDestroyed()) win.webContents.send('shell:safeReset') } catch {}
+  try {
+    if (win && !win.isDestroyed()) {
+      if (!win.isVisible()) win.showInactive()
+      win.setAlwaysOnTop(false)
+      sendToBottom()
+      refreshShellAbove()
+    }
+  } catch (e) {
+    bootLog('safe reset: z-order restore failed: ' + ((e && e.message) || e))
+  }
+}
+
+/** 问助手：壳之上 / 之下各有几个可见应用窗口。known=false 表示助手答不上来（管道不可用 / 旧版助手） */
+async function queryShellLayer() {
+  if (!win || win.isDestroyed()) return { above: 0, below: 0, known: false, stale: false }
+  const epoch = commitShellLayer('epoch')
+  try {
+    if (!desktopService.isEnabled()) return { above: Math.max(layerAbove, 0), below: Math.max(layerBelow, 0), known: false, stale: false }
+    const hwnd = Number(win.getNativeWindowHandle().readBigInt64LE(0))
+    const res = await desktopService.callAction('layer-above', { hwnd, pid: process.pid })
+    // 只让最后一次查询更新缓存；拖出/沉层期间发出的旧查询直接丢弃
+    if (epoch !== shellLayerEpoch) return { above: Math.max(layerAbove, 0), below: Math.max(layerBelow, 0), known: false, stale: true }
+    // 壳被 SetParent 成桌面层子窗口（desktopEmbed）后，EnumWindows 枚举不到它，
+    // above/below 失去「壳在哪」这个参照，助手只能回 shellSeen=false。
+    // 此时 all apps 会被硬算成「壳之上」，导致穿透被永久拒绝；按未知处理，沿用上次计数。
+    if (res && res.shellSeen === false) {
+      return { above: Math.max(layerAbove, 0), below: Math.max(layerBelow, 0), known: false, stale: false }
+    }
+    commitShellLayer('counts', {
+      above: res && typeof res.above === 'number' ? res.above : undefined,
+      below: res && typeof res.below === 'number' ? res.below : undefined,
+    })
+    return { above: Math.max(layerAbove, 0), below: Math.max(layerBelow, 0), known: true, stale: false }
+  } catch (e) {
+    return { above: Math.max(layerAbove, 0), below: Math.max(layerBelow, 0), known: false, stale: epoch !== shellLayerEpoch }
+  }
+}
+/** 渲染层请求穿透：只有「壳确实压在应用上面」时才允许。
+ *  用上次问助手的结果**同步**判断（不能等：点应用那一下会被壳吃掉），结果随后由 verifyShellLayer 异步修正。
+ *  注意不能只看「是否置顶」：壳可能排在应用上面但并非置顶（启动沉层失败 / 被系统激活），那时同样需要穿透。 */
+function requestPassThrough(on) {
+  if (!on) { setShellPassThrough(false); return { ok: true, on: false } }
+  if (quitting || nativeFallbackActive || shellHiddenByUser) return { ok: false, on: passThroughOn }
+  // 桌面层挂载态：壳是桌面宿主的子窗口，下面没有可穿的目标，穿透只会把图标点击放走
+  if (shellEmbedded) { setShellPassThrough(false); return { ok: false, on: false } }
+  if (shellMode.rejectPassThrough(layerAbove, layerBelow)) { setShellPassThrough(false); return { ok: false, on: false } }
+  setShellPassThrough(true)
+  verifyShellLayer()
+  return { ok: true, on: true }
+}
+/** 异步用助手结果修正穿透：壳其实在应用下面、或壳就是最上层桌面（下面没有应用）时关掉穿透 */
+async function verifyShellLayer() {
+  const layer = await queryShellLayer()
+  if (layer.stale || !layer.known) return
+  if (shellMode.rejectPassThrough(layer.above, layer.below)) setShellPassThrough(false)
+  pushShellAbove(shouldKeepCloudOnly(layer.above, layer.below))
+}
+
+/** 抬壳后问一次助手：壳是不是真的压在应用上面（助手答不上来时沿用当前状态） */
+async function refreshShellAbove() {
+  if (!win || win.isDestroyed()) return
+  const layer = await queryShellLayer()
+  if (layer.stale) return
+  // 面板/托盘打开期间保持进入前的背景状态；只负责禁止空白处穿透，不再切换图标/组件
+  if (panelOpen) { setShellPassThrough(false); return }
+  if (!layer.known) {
+    // 查询失败不能拿 topmost 猜「下面有应用」：面板刚刚置顶时这个条件恒真，会误藏图标。
+    // 有历史结果就沿用历史层级；从未问成功则回到安全的普通桌面态。
+    // 判定统一走 shellMode.cloudOnlyFromCache，避免这里再写一份和纯函数表漂移的副本。
+    const cachedKnown = shellMode.countsKnown(layerAbove, layerBelow)
+    pushShellAbove(shellMode.cloudOnlyFromCache(layerAbove, layerBelow, desktopPeekActive))
+    if (!panelOpen && win.isAlwaysOnTop() && (!cachedKnown || (layerAbove === 0 && layerBelow === 0))) dropFromPanel()
+    return
+  }
+  // 回到桌面（应用最小化 / Win+D）时不再停在「只留流体云」，否则图标会被一直藏掉
+  if (desktopPeekActive) { pushShellAbove(false); return }
+  // 应用盖在壳上面时也要隐藏窗外桌面内容；不能再只在 above=0 时隐藏
+  pushShellAbove(shouldKeepCloudOnly(layer.above, layer.below))
+  // 层级变了，穿透状态也要跟着修正（壳沉到应用下面 / 变成最上层桌面时关掉穿透）
+  if (layer.above > 0 || layer.below <= 0) setShellPassThrough(false)
+  // 应用全都最小化 / 关掉了：壳不该再停在「置顶 + 只留流体云」，回到普通桌面层，图标 / 程序坞恢复
+  if (layer.above === 0 && layer.below === 0 && !panelOpen && win.isAlwaysOnTop()) {
+    bootLog('no app windows left: drop shell back to desktop layer')
+    dropFromPanel()
+  }
+}
+
+/** 壳被点击激活（点流体云 / 程序坞 / 图标）后会停在应用之上；没有面板打开时属于「意外浮起」。
+ *  渲染层会在闲置时请求沉回（shell:sink），这里再兜一层：60 秒后仍无面板就沉回去，避免壳永久浮在最上层。 */
+let idleResinkTimer = 0
+function scheduleIdleResink() {
+  clearTimeout(idleResinkTimer)
+  idleResinkTimer = setTimeout(() => {
+    if (quitting || nativeFallbackActive || shellEmbedded || shellHiddenByUser || desktopPeekActive) return
+    if (panelOpen) return
+    if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized() || !win.isFocused()) return
+    bootLog('idle re-sink: shell above apps without panel')
+    setShellPassThrough(false)
+    dropFromPanel()
+  }, 60000)
+}
+
+/** 助手钩子识别到边缘手势：抬壳并打开对应面板（上缘 shade / 下缘 drawer / 右缘 niagara / 左缘 clip）；
+ *  cloud = 上缘中间：只唤醒壳并展开流体云暂存架（不开面板，方便把里面的文件拖到第三方应用） */
+function handleGestureEvent(zone) {
+  if (quitting || nativeFallbackActive) return
+  if (!['shade', 'drawer', 'niagara', 'clip', 'cloud'].includes(zone)) return
+  // 全屏休眠只应暂停动画，不应让手势落空：先唤醒渲染层，否则面板动画仍处于 paused（阶段 0.2）
+  const fromSleep = shellSleeping
+  if (fromSleep) {
+    shellSleeping = false
+    try { if (win && !win.isDestroyed()) win.webContents.send('shell:sleep', false) } catch {}
+  }
+  bootLog('gesture: ' + zone + (fromSleep ? ' (wake from fullscreen sleep)' : ''))
+  // 全屏应用之上唤出：不抢前台（视频不暂停、游戏不失焦）；普通桌面照常聚焦，键盘 Esc / 输入可用
+  openShellPanel(zone, { focus: !fromSleep })
 }
 
 function toggleDesktop() {
@@ -2502,11 +2845,10 @@ function buildTrayMenu() {
 }
 
 /** 托盘 / 外部请求打开壳内某个面板：先确保壳可见再通知渲染层（与手势入口 applyGesture 同一路径） */
-function openShellPanel(name) {
+function openShellPanel(name, opts = {}) {
   if (!win || win.isDestroyed()) return false
   shellHiddenByUser = false
-  win.show()
-  raiseForPanel()
+  raiseForPanel(opts)
   win.webContents.send('panel:open', name)
   return true
 }
@@ -2969,6 +3311,36 @@ async function captureAndQuit() {
   setTimeout(() => app.quit(), 300)
 }
 
+// ── 全面自检（--probe）：把 UI 各子系统的真实状态打成 JSON，跑完即退出 ──
+// 覆盖：主进程层级/焦点/休眠状态、图标与 Dock 数量、五个面板能否打开、流体云展开收起、命中测试。
+async function probeFeatureReport() {
+  const mainState = {
+    packaged: app.isPackaged,
+    visible: !!(win && win.isVisible()),
+    focused: !!(win && win.isFocused()),
+    alwaysOnTop: !!(win && win.isAlwaysOnTop()),
+    bounds: win ? win.getBounds() : null,
+    shellAbove: !!shellAbove,
+    panelOpen: !!panelOpen,
+    shellSleeping: !!shellSleeping,
+    nativeFallback: !!nativeFallbackActive,
+    taskbarHidden: !!taskbarHidden,
+    shellEmbedded: !!shellEmbedded,
+    layerAbove,
+    layerBelow,
+  }
+  console.log('PROBE_MAIN ' + JSON.stringify(mainState))
+  try {
+    const body = fs.readFileSync(toolFile('probe-body.js'), 'utf8')
+    const raw = await win.webContents.executeJavaScript(body, true)
+    console.log('PROBE_UI ' + raw)
+  } catch (e) {
+    console.log('PROBE_UI_ERR ' + ((e && e.message) || e))
+  }
+  console.log('PROBE_DONE')
+  setTimeout(() => app.quit(), 300)
+}
+
 // 单实例：桌面壳只允许一个进程，重复启动时唤回已有实例
 const gotLock = app.requestSingleInstanceLock()
 bootLog(`singleInstanceLock=${gotLock}`)
@@ -3021,7 +3393,7 @@ function applyGesture(g) {
   bootLog('gesture=' + g + ' → ' + (name || 'none'))
   if (!name || !win || win.isDestroyed()) return false
   shellHiddenByUser = false
-  win.show()
+  if (!win.isVisible() || win.isMinimized()) win.show()
   raiseForPanel()
   win.webContents.send('panel:open', name)
   return true
@@ -3206,7 +3578,7 @@ app.whenReady().then(async () => {
     // 「显示桌面」手势期间壳会被我们/系统还原出来重建合成面，
     // 此时前台仍是 Progman/WorkerW，不能误判成 peek 已结束
     if (desktopPeekActive && !DESKTOP_PEEK_CLASSES.includes(lastForegroundClass)) {
-      desktopPeekActive = false
+      commitShellLayer('peek', false)
       bootLog('desktop peek end: shell restored by system')
     }
     rehideNativeIconsWhenShellBack()
@@ -3228,18 +3600,17 @@ app.whenReady().then(async () => {
     clearInterval(renderWatchdogHandle)
     clearTimeout(nativeFallbackCheckTimer)
   })
-  // 焦点/失焦/显示切换后强制刷新透明合成面，防白色残影与图标迟显
+  // 只有重新显示时刷新透明合成面；普通点击带来的 focus/blur 不再做 1px 尺寸抖动，避免图标和组件晃动
   win.on('show', nudgeComposite)
-  win.on('focus', nudgeComposite)
+  win.on('focus', scheduleIdleResink)
   // 面板展开时壳被抬到 screen-saver 级置顶，清除只依赖渲染端主动发 layer:panelClose。
   // 用户直接点别的应用时渲染端可能来不及发，壳就会一直压在应用窗口之上 → 这里兜底撤顶。
   win.on('blur', () => {
     if (panelOpen) {
-      panelOpen = false
+      commitShellLayer('panel', false)
       bootLog('panel: blur while open, drop topmost')
       dropFromPanel()
     }
-    nudgeComposite()
   })
   // 分辨率/缩放/任务栏变化后重新铺满，防底缝复发
   // 多屏布局记忆：三类事件合并到同一个去抖里，插拔时不再连发多次 setBounds
@@ -3263,7 +3634,7 @@ app.whenReady().then(async () => {
   // 全局搜索：Alt+Space（启动器核心交互）
   globalShortcut.register('Alt+Space', () => {
     if (!win || win.isDestroyed()) return
-    panelOpen = true
+    commitShellLayer('panel', true)
     raiseForPanel()
     win.webContents.send('palette:open')
   })
@@ -3271,10 +3642,17 @@ app.whenReady().then(async () => {
   // 中转站：Alt+V 呼出剪贴板历史（与 Alt+Space 同一套置顶 / 沉层机制）
   globalShortcut.register('Alt+V', () => {
     if (!win || win.isDestroyed() || nativeFallbackActive) return
-    panelOpen = true
+    commitShellLayer('panel', true)
     raiseForPanel()
     win.webContents.send('clip:open')
   })
+
+  // 安全复位：卡在「只留流体云 / 点击穿透 / 面板开一半」时一键恢复（不重启、不动设置）
+  try {
+    globalShortcut.register('Control+Alt+Shift+R', () => safeResetShell('hotkey'))
+  } catch (e) {
+    bootLog('safe reset: hotkey register failed: ' + ((e && e.message) || e))
+  }
 
   // 恢复上次的任务栏状态
   try {
@@ -3709,6 +4087,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('clip:copy', async (_e, id) => {
     const it = clip.items.find((x) => x.id === String(id || ''))
     if (!it) return { ok: false, error: 'not found' }
+    bootLog('clip: copy kind=' + it.kind)
     if (it.kind === 'text') clipboard.writeText(it.text)
     else if (it.kind === 'image') {
       const data = fs.existsSync(it.file) ? fs.readFileSync(it.file) : null
@@ -3768,15 +4147,38 @@ app.whenReady().then(async () => {
   // 注意：startDrag 必须在 dragstart 同步链路里调用，故用 on/send 而非 handle/invoke
   ipcMain.on('shelf:dragOut', (e, p) => {
     const file = String(p || '')
-    if (!file || !fs.existsSync(file)) return
+    const exists = !!file && fs.existsSync(file)
+    bootLog('shelf: dragOut ' + (file || '(空)') + ' exists=' + exists)
+    if (!exists) return
+    const wasPanelOpen = panelOpen
+    // 拖出期间把壳整个隐藏：OLE 落点看「光标下最上层窗口」，壳只要还可见（哪怕穿透 / 沉层）
+    // 就可能接住 drop，或把图标 / 组件露出来盖住应用；隐藏后落点一定是下面的第三方应用。
+    let hiddenForDrag = false
+    commitShellLayer('dragout', true)
+    try {
+      if (win && !win.isDestroyed() && win.isVisible()) { win.hide(); hiddenForDrag = true }
+    } catch (err) { bootLog('shelf: hide for drag failed: ' + String((err && err.message) || err)) }
     try {
       const { nativeImage } = require('electron')
       let icon = nativeImage.createFromPath(file) // 图片等可直接取缩略图
       if (icon.isEmpty()) icon = nativeImage.createFromDataURL(SHELF_DRAG_ICON)
-      e.sender.startDrag({ file, icon })
+      e.sender.startDrag({ file, icon }) // OLE 拖拽循环，松手才返回
+      bootLog('shelf: startDrag ok')
     } catch (err) {
-      console.error('shelf dragOut failed:', err && err.message)
+      bootLog('shelf: dragOut failed: ' + String((err && err.message) || err))
     }
+    // 拖完恢复：不主动抬回「只留流体云」（用户实测拖完后图标全被藏掉），
+    // 原本开着面板就回面板，否则沉回应用之下；最小化应用回桌面时图标自然恢复
+    if (hiddenForDrag) {
+      try { win.show() } catch {}
+      try {
+        if (wasPanelOpen) raiseForPanel()
+        else sinkBelowApps()
+      } catch {}
+      commitShellLayer('passthrough', false)
+    }
+    commitShellLayer('dragout', false)
+    refreshShellAbove()
   })
 
   // ── 进程任务（Top N，按内存/CPU）───────────────────────────
@@ -3856,7 +4258,7 @@ app.whenReady().then(async () => {
     return { files: searchFiles(text), calc: safeCalc(text) }
   })
   ipcMain.handle('palette:close', () => {
-    panelOpen = false
+    commitShellLayer('panel', false)
     dropFromPanel()
     return { ok: true }
   })
@@ -4088,8 +4490,20 @@ app.whenReady().then(async () => {
   })
 
   // 桌面层模式的层级控制
-  ipcMain.handle('layer:panelOpen', () => { panelOpen = true; raiseForPanel(); return { ok: true } })
-  ipcMain.handle('layer:panelClose', () => { panelOpen = false; dropFromPanel(); return { ok: true } })
+  ipcMain.handle('layer:panelOpen', (_e, name) => { bootLog('panel open: ' + (name || 'unknown')); commitShellLayer('panel', true); raiseForPanel(); return { ok: true } })
+  ipcMain.handle('layer:panelClose', () => { bootLog('panel close'); commitShellLayer('panel', false); dropFromPanel(); return { ok: true } })
+  // 点击穿透：渲染层按指针下的元素决定是否让点击穿到下面的应用（护栏在 requestPassThrough）
+  ipcMain.handle('shell:passThrough', (_e, on) => requestPassThrough(!!on))
+  // 渲染层闲置时请求把壳沉回应用之下（面板 / 浮层都收起、指针离开可交互元素后）
+  ipcMain.handle('shell:sink', () => {
+    if (quitting || nativeFallbackActive || shellEmbedded || shellHiddenByUser || desktopPeekActive) return { ok: false }
+    if (panelOpen) return { ok: false }
+    setShellPassThrough(false)
+    dropFromPanel() // 同时撤掉点击时抬起的置顶，否则沉不下去
+    return { ok: true }
+  })
+  // 渲染层在点击壳的可交互元素时请求抬起（置顶小窗盖住流体云时必须显式抬到最上层）
+  ipcMain.handle('shell:raise', () => { raiseForClick(); return { ok: true } })
   ipcMain.handle('layer:showDesktop', async () => { await showDesktop(); return { ok: true } })
   ipcMain.handle('layer:toBottom', () => { sendToBottom(); return { ok: true } })
 
@@ -4119,11 +4533,14 @@ app.whenReady().then(async () => {
     }
   })
 
-  ipcMain.handle('shell:hide', () => { if (win) { shellHiddenByUser = true; win.setAlwaysOnTop(false); win.hide() } })
+  ipcMain.handle('shell:hide', () => { bootLog('shell: hide requested'); if (win) { shellHiddenByUser = true; win.setAlwaysOnTop(false); win.hide() } })
   ipcMain.handle('shell:quit', () => gracefulQuit())
 
   if (SHOT_MODE) {
     win.webContents.once('did-finish-load', () => setTimeout(captureAndQuit, 15000))
+  }
+  if (PROBE_MODE) {
+    win.webContents.once('did-finish-load', () => setTimeout(probeFeatureReport, 12000))
   }
 })
 

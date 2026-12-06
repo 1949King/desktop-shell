@@ -169,6 +169,9 @@ namespace DesktopShell
                 case "audio.mute":
                     result = Json.Serialize(Audio.ToggleMute());
                     break;
+                case "input.caps":
+                    result = Json.Serialize(Gesture.InputCapabilities());
+                    break;
                 default:
                     // 单次模式供独立回归与诊断使用；正式调用走下方命名管道。
                     if (_onceCmd.StartsWith("audio.set:", StringComparison.Ordinal))
@@ -400,6 +403,15 @@ namespace DesktopShell
                         if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
                         result = ShellLayer.Sink(req["value"]);
                         break;
+                    case "layer.above":
+                        // value = { hwnd, pid }：壳之上还有几个可见应用窗口（决定能否开点击穿透）
+                        if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
+                        result = Gesture.CountAppsAbove(req["value"]);
+                        break;
+                    case "input.caps":
+                        // WinRT HID：真实触控板检测，触摸屏 / 鼠标名称不作为依据
+                        result = Gesture.InputCapabilities();
+                        break;
                     case "wall.probe":
                         result = ShellLayer.WallProbe();
                         break;
@@ -432,6 +444,7 @@ namespace DesktopShell
                         break;
                     case "shutdown":
                         lock (IconLock) { StateStore.RestoreIfOwned(_stateDir); }
+                        Gesture.Stop();
                         _shutdownRequested = true;
                         result = new Dictionary<string, object> { { "bye", true } };
                         break;
@@ -472,11 +485,16 @@ namespace DesktopShell
             int id = 0;
             // shell：壳窗口句柄（可选）。带上后助手会标出「前台窗口和壳是否在同一块显示器」
             long shellHwnd = 0;
+            // pid：壳主进程 pid（手势钩子用它排除「光标在壳自己身上」）；gesture：是否要装手势钩子
+            long shellPid = 0;
+            bool wantGesture = false;
             try
             {
                 Dictionary<string, object> req = Json.Deserialize<Dictionary<string, object>>(line);
                 if (req != null && req.ContainsKey("id") && req["id"] != null) id = Convert.ToInt32(req["id"]);
                 if (req != null && req.ContainsKey("shell") && req["shell"] != null) shellHwnd = Convert.ToInt64(req["shell"]);
+                if (req != null && req.ContainsKey("pid") && req["pid"] != null) shellPid = Convert.ToInt64(req["pid"]);
+                if (req != null && req.ContainsKey("gesture") && req["gesture"] != null) wantGesture = Convert.ToBoolean(req["gesture"]);
             }
             catch { }
             Log("fgwatch subscribed");
@@ -493,6 +511,9 @@ namespace DesktopShell
             {
                 return;
             }
+
+            // 手势钩子：只有订阅方明确要（gesture:true）才装，旧主进程不带该字段 → 天然不装
+            if (wantGesture) Gesture.Start(shellPid, shellHwnd);
 
             // 前台句柄与类名一起比较：壳和 Electron / Chrome 类应用同为 Chrome_WidgetWin_1，
             // 只比类名会漏掉「壳自己 → 同类应用」的切换，「显示桌面」的结束就识别不到。
@@ -529,10 +550,28 @@ namespace DesktopShell
                         break;
                     }
                 }
+                // 手势事件：钩子识别到的边缘手势（面板名），随同一连接推给主进程
+                string[] gestures = Gesture.Drain();
+                for (int gi = 0; gi < gestures.Length; gi++)
+                {
+                    try
+                    {
+                        writer.WriteLine(Json.Serialize(new Dictionary<string, object>
+                        {
+                            { "event", "gesture" },
+                            { "zone", gestures[gi] }
+                        }));
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                }
                 // 15ms 轮询：400ms 会让「进入桌面」的识别本身先慢半拍，120ms 仍让裸壁纸最多露 7 帧（60Hz）。
                 // 单次采样只有两个 user32 调用（微秒级），加密到 15ms 后裸壁纸最多露 1~2 帧
                 Thread.Sleep(15);
             }
+            Gesture.Stop();
             Log("fgwatch ended");
         }
 
@@ -1020,19 +1059,11 @@ namespace DesktopShell
             EnumWindows(delegate(IntPtr h, IntPtr l)
             {
                 if (h == shell) return true;
-                if (!IsWindowVisible(h)) return true;
-                // 最小化窗口仍带 WS_VISIBLE 但不在屏幕上，「显示桌面」后它们会沉到桌面层之下；
-                // 拿它们当参考窗会把壳压到壁纸下面（空白桌面 + 前台监听反复修复的振荡）。
-                if (IsIconic(h)) return true;
                 uint pid;
                 GetWindowThreadProcessId(h, out pid);
                 if ((long)pid == shellPid || pid == selfPid) return true;
-                StringBuilder sb = new StringBuilder(64);
-                GetClassName(h, sb, 64);
-                string cls = sb.ToString();
-                // 桌面层 / 任务栏不是参考窗
-                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return true;
-                if (GetWindowTextLength(h) == 0) return true;
+                // 与层级计数共用同一份「真实应用窗口」判定：工具窗 / 零尺寸 / 输入法 / cloaked 都不当参考窗
+                if (!Gesture.IsRealAppWindow(h)) return true;
                 bottom = h; // EnumWindows 自上而下，最后一个 = 最下面的应用窗口
                 return true;
             }, IntPtr.Zero);
@@ -1236,6 +1267,745 @@ namespace DesktopShell
         // 任务栏是否由本服务隐藏（硬杀自愈时一并还原）
         public bool taskbarOwned { get; set; }
         public string updated { get; set; }
+    }
+
+    // ── 全局边缘手势（2026-12-05）──────────────────────────────────
+    /// <summary>只观察、不吞事件的低层鼠标钩子：光标贴在屏幕边缘 10px 内滚轮 / 从边缘向内拖拽时，
+    /// 把「想唤醒哪个面板」推给主进程（主进程再抬壳并打开面板）。
+    /// 壳沉在应用之下时渲染层收不到鼠标事件，手势只能由助手在后台看。
+    /// 钩子回调一律 CallNextHookEx 原样放行，绝不影响系统输入；回调内不抛异常。</summary>
+    internal static class Gesture
+    {
+        private const int WH_MOUSE_LL = 14;
+        private const int WM_MOUSEMOVE = 0x0200;
+        private const int WM_LBUTTONDOWN = 0x0201;
+        private const int WM_LBUTTONUP = 0x0202;
+        private const int WM_MOUSEWHEEL = 0x020A;
+        private const int WM_MOUSEHWHEEL = 0x020E;
+        private const int WM_QUIT = 0x0012;
+        private const uint MONITOR_DEFAULTTONEAREST = 2;
+        // 贴边判定带宽：负责人选定「只认贴边 10 像素」，应用里正常滚动不会误触
+        private const int EDGE_PX = 10;
+        // 从边缘向内拖过这么多像素才算手势（与应用内滚动 / 拖窗口区分）
+        private const int DRAG_PX = 60;
+        // 触发后冷却，防连发
+        private const int COOLDOWN_MS = 800;
+        // 右 / 左缘水平滚轮：窗口内同向 ≥2 次才算意图（单次不触发，与渲染层一致）
+        private const int WHEEL_WINDOW_MS = 400;
+        // 上缘中间这一段（灵动岛所在位置）单独成一个区：唤醒壳并展开流体云暂存架，不开控制中心
+        private const int CLOUD_BAND_PX = 360;
+        // 精密触控板的双指滚动走 Digitizer HID，不经过低层鼠标滚轮钩子；Raw Input 只旁路观察
+        private const uint WM_INPUT = 0x00FF;
+        private const uint RID_INPUT = 0x10000003;
+        private const uint RIDI_PREPARSEDDATA = 0x20000005;
+        private const uint RIDEV_INPUTSINK = 0x00000100;
+        private const int HIDP_STATUS_SUCCESS = 0x00110000;
+        private const int GWLP_WNDPROC = -4;
+        // 两根手指都向使用者方向移动超过该逻辑坐标，才认定一次完整下滑，避免单指移动误触
+        private const int TOUCHPAD_SWIPE_PX = 60;
+        private const int TOUCHPAD_SWIPE_MS = 800;
+
+        [StructLayout(LayoutKind.Sequential)] private struct GPOINT { public int X; public int Y; }
+        [StructLayout(LayoutKind.Sequential)] private struct GRECT { public int L; public int T; public int R; public int B; }
+        [StructLayout(LayoutKind.Sequential)] private struct GMONITORINFO { public int cbSize; public GRECT rcMonitor; public GRECT rcWork; public uint dwFlags; }
+        [StructLayout(LayoutKind.Sequential)] private struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public GPOINT pt; }
+        [StructLayout(LayoutKind.Sequential)] private struct MSLLHOOKSTRUCT { public GPOINT pt; public uint mouseData; public uint flags; public uint time; public IntPtr dwExtraInfo; }
+        [StructLayout(LayoutKind.Sequential)] private struct RAWINPUTDEVICE { public ushort usUsagePage; public ushort usUsage; public uint dwFlags; public IntPtr hwndTarget; }
+        [StructLayout(LayoutKind.Sequential)] private struct RAWINPUTHEADER { public uint dwType; public uint dwSize; public IntPtr hDevice; public IntPtr wParam; }
+        [StructLayout(LayoutKind.Sequential)] private struct HIDP_CAPS
+        {
+            public ushort Usage; public ushort UsagePage;
+            public ushort InputReportByteLength; public ushort OutputReportByteLength; public ushort FeatureReportByteLength;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)] public ushort[] Reserved;
+            public ushort NumberLinkCollectionNodes;
+            public ushort NumberInputButtonCaps; public ushort NumberInputValueCaps; public ushort NumberInputDataIndices;
+            public ushort NumberOutputButtonCaps; public ushort NumberOutputValueCaps; public ushort NumberOutputDataIndices;
+            public ushort NumberFeatureButtonCaps; public ushort NumberFeatureValueCaps; public ushort NumberFeatureDataIndices;
+        }
+        [StructLayout(LayoutKind.Sequential)] private struct HIDP_RANGE
+        {
+            public ushort UsageMin; public ushort UsageMax; public ushort StringMin; public ushort StringMax;
+            public ushort DesignatorMin; public ushort DesignatorMax; public ushort DataIndexMin; public ushort DataIndexMax;
+        }
+        // HIDP_VALUE_CAPS 尾部是 Range / NotRange 联合体；按固定偏移声明，兼容 64 位与 32 位封送
+        [StructLayout(LayoutKind.Explicit)] private struct HIDP_VALUE_CAPS
+        {
+            [FieldOffset(0)] public ushort UsagePage;
+            [FieldOffset(2)] public byte ReportID;
+            [FieldOffset(3)] public byte IsAlias;
+            [FieldOffset(4)] public ushort BitField;
+            [FieldOffset(6)] public ushort LinkCollection;
+            [FieldOffset(8)] public ushort LinkUsage;
+            [FieldOffset(10)] public ushort LinkUsagePage;
+            [FieldOffset(12)] public byte IsRange;
+            [FieldOffset(13)] public byte IsStringRange;
+            [FieldOffset(14)] public byte IsDesignatorRange;
+            [FieldOffset(15)] public byte IsAbsolute;
+            [FieldOffset(16)] public byte HasNull;
+            [FieldOffset(17)] public byte Reserved;
+            [FieldOffset(18)] public ushort BitSize;
+            [FieldOffset(20)] public ushort ReportCount;
+            [FieldOffset(22)] public ushort Reserved0;
+            [FieldOffset(24)] public ushort Reserved1;
+            [FieldOffset(26)] public ushort Reserved2;
+            [FieldOffset(28)] public ushort Reserved3;
+            [FieldOffset(30)] public ushort Reserved4;
+            [FieldOffset(32)] public uint UnitsExp;
+            [FieldOffset(36)] public uint Units;
+            [FieldOffset(40)] public int LogicalMin;
+            [FieldOffset(44)] public int LogicalMax;
+            [FieldOffset(48)] public int PhysicalMin;
+            [FieldOffset(52)] public int PhysicalMax;
+            [FieldOffset(56)] public HIDP_RANGE Range;
+        }
+
+        private delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
+        private delegate IntPtr WindowProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+        private delegate bool GEnumWindowsProc(IntPtr h, IntPtr l);
+
+        [DllImport("user32.dll")] private static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint threadId);
+        [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern bool GetCursorPos(out GPOINT pt);
+        [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(GPOINT pt);
+        [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr h, uint flags);
+        [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(GPOINT pt, uint flags);
+        [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+        [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr hMon, ref GMONITORINFO mi);
+        [DllImport("user32.dll")] private static extern bool PostThreadMessage(uint threadId, uint msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern int GetMessage(out MSG msg, IntPtr hWnd, uint min, uint max);
+        [DllImport("user32.dll")] private static extern IntPtr DispatchMessage(ref MSG msg);
+        [DllImport("user32.dll")] private static extern bool EnumWindows(GEnumWindowsProc cb, IntPtr l);
+        [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr h);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr h);
+        [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll")] private static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
+        [DllImport("user32.dll")] private static extern int GetWindowTextLength(IntPtr h);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out GRECT r);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern IntPtr GetWindowLongPtr(IntPtr h, int index);
+        // DWM 隐藏（cloaked）：最小化 / 虚拟桌面切走的 UWP 仍带 WS_VISIBLE，但用户看不到
+        private const int DWMWA_CLOAKED = 14;
+        [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern IntPtr SetWindowLongPtr(IntPtr h, int index, IntPtr value);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongW")] private static extern int SetWindowLong32(IntPtr h, int index, int value);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr CreateWindowEx(uint exStyle, string className, string windowName, uint style,
+            int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+        [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern IntPtr CallWindowProc(IntPtr previous, IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] devices, uint count, uint size);
+        [DllImport("user32.dll")] private static extern uint GetRawInputData(IntPtr input, uint command, IntPtr buffer, ref uint size, uint headerSize);
+        [DllImport("user32.dll")] private static extern uint GetRawInputDeviceInfo(IntPtr device, uint command, IntPtr info, ref uint size);
+        [DllImport("hid.dll")] private static extern int HidP_GetCaps(IntPtr preparsedData, ref HIDP_CAPS caps);
+        [DllImport("hid.dll")] private static extern int HidP_GetValueCaps(int reportType, [In, Out] HIDP_VALUE_CAPS[] caps, ref ushort length, IntPtr preparsedData);
+        [DllImport("hid.dll")] private static extern int HidP_GetUsageValue(int reportType, ushort usagePage, ushort linkCollection, ushort usage,
+            ref uint value, IntPtr preparsedData, IntPtr report, uint reportLength);
+
+        // 回调委托必须保活，否则被 GC 回收后钩子回调会崩
+        private static HookProc _proc;
+        private static IntPtr _hook = IntPtr.Zero;
+        private static uint _threadId;
+        private static long _shellPid;
+        private static IntPtr _shellHwnd = IntPtr.Zero;
+        private static readonly Queue<string> _events = new Queue<string>();
+        private static readonly object _eventLock = new object();
+        // 拖拽手势状态：0 = 没有按下；1 上缘 / 2 下缘 / 3 左缘 / 4 右缘
+        private static int _dragZone;
+        private static int _dragStartX;
+        private static int _dragStartY;
+        // 记录上次触发时间而非「绝对截止时间」：TickCount 连续运行约 49.7 天后会变负，
+        // 用无符号差值计算经过时间，首次触发与跨回绕后的冷却都保持正确
+        private static int _lastFireAt;
+        private static bool _hasFired;
+        private static int _wheelDir;
+        private static int _wheelCount;
+        private static int _wheelLast;
+        // 触控板能力缓存：启动后由线程池检测，低层输入钩子绝不等待设备枚举
+        private static readonly object _capsLock = new object();
+        private static bool _capsChecked;
+        private static bool _touchpadKnown;
+        private static bool _touchpadPresent;
+        // 触控板 Raw Input：消息窗口、回调委托与 HID 解析上下文都只在手势线程访问
+        private static WindowProc _rawWindowProc;
+        private static IntPtr _rawWindow = IntPtr.Zero;
+        private static IntPtr _rawPreviousProc = IntPtr.Zero;
+        private static IntPtr _rawDevice = IntPtr.Zero;
+        private static IntPtr _rawPreparsed = IntPtr.Zero;
+        private static HIDP_VALUE_CAPS[] _rawValueCaps = new HIDP_VALUE_CAPS[0];
+        private static bool _rawSwipeActive;
+        private static int _rawSwipeStartY1;
+        private static int _rawSwipeStartY2;
+        private static int _rawSwipeStartAt;
+        // 一次双指接触只允许触发一次；手指全部离开（Contact Count < 2）后才解锁
+        private static bool _rawSwipeLatched;
+
+        /// <summary>返回真实输入能力；检测失败时 known=false、touchpad=false，调用方保留鼠标兼容路径。</summary>
+        internal static Dictionary<string, object> InputCapabilities()
+        {
+            bool present = TouchpadPresent();
+            lock (_capsLock)
+            {
+                return new Dictionary<string, object> { { "touchpad", present }, { "known", _touchpadKnown } };
+            }
+        }
+
+        /// <summary>检测 Digitizer / Touch Pad（UsagePage 0x0D、Usage 0x05）。
+        /// 复用项目 WinRT HID 探针：Raw Input 只暴露部分触控板的鼠标逻辑集合，会漏判真实设备。</summary>
+        private static bool TryDetectTouchpad(out bool found)
+        {
+            found = false;
+            Process process = null;
+            try
+            {
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string script = Path.Combine(baseDir, "touchpad-probe.ps1");
+                if (!File.Exists(script)) return false;
+                process = new Process();
+                process.StartInfo.FileName = "powershell.exe";
+                process.StartInfo.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\"";
+                process.StartInfo.WorkingDirectory = baseDir;
+                process.StartInfo.UseShellExecute = false;
+                process.StartInfo.CreateNoWindow = true;
+                process.StartInfo.RedirectStandardOutput = true;
+                process.StartInfo.RedirectStandardError = true;
+                if (!process.Start()) return false;
+                var outputTask = process.StandardOutput.ReadToEndAsync();
+                var errorTask = process.StandardError.ReadToEndAsync();
+                if (!process.WaitForExit(8000))
+                {
+                    try { process.Kill(); } catch { }
+                    return false;
+                }
+                if (process.ExitCode != 0 || !string.IsNullOrEmpty(errorTask.Result.Trim())) return false;
+                var data = new JavaScriptSerializer().DeserializeObject(outputTask.Result) as Dictionary<string, object>;
+                if (data == null || !data.ContainsKey("ok") || !(data["ok"] is bool) || !(bool)data["ok"]) return false;
+                object[] devices = data.ContainsKey("devices") ? data["devices"] as object[] : null;
+                if (devices == null) return false;
+                found = devices.Length > 0;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (process != null) process.Dispose();
+            }
+        }
+
+        private static bool TouchpadPresent()
+        {
+            lock (_capsLock)
+            {
+                if (_capsChecked) return _touchpadPresent;
+                bool found;
+                if (TryDetectTouchpad(out found))
+                {
+                    Program.Log("input: touchpad=" + (found ? "yes" : "no"));
+                    _touchpadPresent = found;
+                    _touchpadKnown = true;
+                }
+                else
+                {
+                    // 未知不是「没有触控板」：保持 false 只表示不声明能力，不阻断任何输入
+                    _touchpadKnown = false;
+                    Program.Log("input: touchpad=unknown");
+                }
+                _capsChecked = true;
+                return _touchpadPresent;
+            }
+        }
+
+        /// <summary>创建消息窗口并注册触控板 Raw Input；只旁路观察，不使用 NOLEGACY，不影响原生滚动。</summary>
+        private static void InstallRawTouchpad()
+        {
+            try
+            {
+                _rawWindowProc = RawWindowProc;
+                _rawWindow = CreateWindowEx(0, "STATIC", "", 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                if (_rawWindow == IntPtr.Zero)
+                {
+                    Program.Log("gesture: touchpad raw input window failed (" + Marshal.GetLastWin32Error() + ")");
+                    return;
+                }
+                IntPtr callback = Marshal.GetFunctionPointerForDelegate(_rawWindowProc);
+                _rawPreviousProc = IntPtr.Size == 8
+                    ? SetWindowLongPtr(_rawWindow, GWLP_WNDPROC, callback)
+                    : new IntPtr(SetWindowLong32(_rawWindow, GWLP_WNDPROC, callback.ToInt32()));
+                RAWINPUTDEVICE[] devices = new RAWINPUTDEVICE[] {
+                    new RAWINPUTDEVICE { usUsagePage = 0x0D, usUsage = 0x05, dwFlags = RIDEV_INPUTSINK, hwndTarget = _rawWindow }
+                };
+                if (!RegisterRawInputDevices(devices, 1, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE))))
+                {
+                    Program.Log("gesture: touchpad raw input register failed (" + Marshal.GetLastWin32Error() + ")");
+                    DestroyWindow(_rawWindow);
+                    _rawWindow = IntPtr.Zero;
+                    return;
+                }
+                Program.Log("gesture: touchpad raw input installed");
+            }
+            catch (Exception error)
+            {
+                Program.Log("gesture: touchpad raw input setup failed (" + error.GetType().Name + ")");
+            }
+        }
+
+        /// <summary>消息窗口回调：处理触控板 HID 报告，异常不得逃出窗口过程。</summary>
+        private static IntPtr RawWindowProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam)
+        {
+            try
+            {
+                if (message == WM_INPUT) ObserveRawTouchpad(lParam);
+            }
+            catch
+            {
+                // 输入观察线程绝不能因解析异常中断消息泵
+            }
+            return _rawPreviousProc == IntPtr.Zero ? IntPtr.Zero : CallWindowProc(_rawPreviousProc, hwnd, message, wParam, lParam);
+        }
+
+        /// <summary>为当前触控板设备准备 HID 描述符；同设备只准备一次。</summary>
+        private static bool PrepareRawDevice(IntPtr device)
+        {
+            if (device == _rawDevice && _rawPreparsed != IntPtr.Zero) return true;
+            uint size = 0;
+            if (GetRawInputDeviceInfo(device, RIDI_PREPARSEDDATA, IntPtr.Zero, ref size) == uint.MaxValue || size == 0) return false;
+            IntPtr candidate = Marshal.AllocHGlobal((int)size);
+            if (GetRawInputDeviceInfo(device, RIDI_PREPARSEDDATA, candidate, ref size) == uint.MaxValue)
+            {
+                Marshal.FreeHGlobal(candidate);
+                return false;
+            }
+            HIDP_CAPS caps = new HIDP_CAPS();
+            int status = HidP_GetCaps(candidate, ref caps);
+            ushort length = caps.NumberInputValueCaps;
+            HIDP_VALUE_CAPS[] valueCaps = new HIDP_VALUE_CAPS[length];
+            if (status == HIDP_STATUS_SUCCESS) status = HidP_GetValueCaps(0, valueCaps, ref length, candidate);
+            bool hasDigitizer = false;
+            for (int i = 0; i < length; i++) if (valueCaps[i].UsagePage == 0x0D) hasDigitizer = true;
+            if (status != HIDP_STATUS_SUCCESS || !hasDigitizer)
+            {
+                Marshal.FreeHGlobal(candidate);
+                return false;
+            }
+            if (_rawPreparsed != IntPtr.Zero) Marshal.FreeHGlobal(_rawPreparsed);
+            _rawPreparsed = candidate;
+            _rawDevice = device;
+            _rawValueCaps = valueCaps;
+            Program.Log("gesture: touchpad hid ready values=" + length);
+            return true;
+        }
+
+        /// <summary>读取一帧触控板报告；仅在双指同时向下滑过阈值时通知手势队列。</summary>
+        private static void ObserveRawTouchpad(IntPtr input)
+        {
+            uint headerSize = (uint)Marshal.SizeOf(typeof(RAWINPUTHEADER));
+            uint size = 0;
+            if (GetRawInputData(input, RID_INPUT, IntPtr.Zero, ref size, headerSize) != 0 || size == 0) return;
+            IntPtr buffer = Marshal.AllocHGlobal((int)size);
+            try
+            {
+                if (GetRawInputData(input, RID_INPUT, buffer, ref size, headerSize) != size) return;
+                RAWINPUTHEADER header = (RAWINPUTHEADER)Marshal.PtrToStructure(buffer, typeof(RAWINPUTHEADER));
+                // 0 = Mouse，2 = HID；只解析按 Digitizer / Touch Pad 注册进来的触控板集合
+                if (header.dwType != 2 || !PrepareRawDevice(header.hDevice)) return;
+                int reportSize = Marshal.ReadInt32(buffer, (int)headerSize);
+                int reportCount = Marshal.ReadInt32(buffer, (int)headerSize + 4);
+                if (reportSize <= 0 || reportCount <= 0) return;
+                for (int index = 0; index < reportCount; index++)
+                    ObserveRawReport(IntPtr.Add(buffer, (int)headerSize + 8 + index * reportSize), (uint)reportSize);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        private static bool ReadHidValue(HIDP_VALUE_CAPS cap, ushort usage, IntPtr report, uint reportSize, out uint value)
+        {
+            value = 0;
+            return HidP_GetUsageValue(0, cap.UsagePage, cap.LinkCollection, usage, ref value, _rawPreparsed, report, reportSize) == HIDP_STATUS_SUCCESS;
+        }
+
+        private static void ObserveRawReport(IntPtr report, uint reportSize)
+        {
+            GPOINT pt;
+            if (!GetCursorPos(out pt)) return;
+            int now = Environment.TickCount;
+
+            uint contactCount = 0;
+            List<int> fingerY = new List<int>(2);
+            for (int i = 0; i < _rawValueCaps.Length; i++)
+            {
+                HIDP_VALUE_CAPS cap = _rawValueCaps[i];
+                uint value;
+                // 0x54 = Contact Count；0x31 = Generic Desktop Y
+                if (cap.UsagePage == 0x0D && cap.Range.UsageMin == 0x54 && ReadHidValue(cap, 0x54, report, reportSize, out value)) contactCount = value;
+                else if (cap.UsagePage == 0x01 && cap.Range.UsageMin == 0x31 && ReadHidValue(cap, 0x31, report, reportSize, out value) && value != 0) fingerY.Add((int)value);
+            }
+            if (contactCount != 2 || fingerY.Count < 2)
+            {
+                ResetRawSwipe();
+                _rawSwipeLatched = false;
+                return;
+            }
+            if (_rawSwipeLatched) return;
+            // 与手机系统顶栏下拉一致：光标在全屏应用顶边时，一次双指下滑即可触发，不再要求先悬停
+            if (!IsTopEdge(pt) || FullscreenAppAt(pt) == IntPtr.Zero)
+            {
+                ResetRawSwipe();
+                return;
+            }
+            if (!_rawSwipeActive)
+            {
+                _rawSwipeActive = true;
+                _rawSwipeStartY1 = fingerY[0];
+                _rawSwipeStartY2 = fingerY[1];
+                _rawSwipeStartAt = now;
+                return;
+            }
+            if (unchecked((uint)(now - _rawSwipeStartAt)) > TOUCHPAD_SWIPE_MS)
+            {
+                // 超过手势时间窗后以当前位置重新起算，不把多次独立滑动拼成一次
+                _rawSwipeStartY1 = fingerY[0];
+                _rawSwipeStartY2 = fingerY[1];
+                _rawSwipeStartAt = now;
+                return;
+            }
+            if (fingerY[0] - _rawSwipeStartY1 < TOUCHPAD_SWIPE_PX || fingerY[1] - _rawSwipeStartY2 < TOUCHPAD_SWIPE_PX) return;
+            int zone = EdgeAt(pt);
+            if (zone != 1 && zone != 5) return;
+            ResetRawSwipe();
+            _rawSwipeLatched = true;
+            TryFire(zone, pt, now);
+        }
+
+        private static void ResetRawSwipe()
+        {
+            _rawSwipeActive = false;
+            _rawSwipeStartAt = 0;
+        }
+
+        private static void RemoveRawTouchpad()
+        {
+            try
+            {
+                if (_rawWindow != IntPtr.Zero)
+                {
+                    DestroyWindow(_rawWindow);
+                }
+            }
+            catch { }
+            _rawWindow = IntPtr.Zero;
+            if (_rawPreparsed != IntPtr.Zero) Marshal.FreeHGlobal(_rawPreparsed);
+            _rawPreparsed = IntPtr.Zero;
+            _rawDevice = IntPtr.Zero;
+            _rawSwipeLatched = false;
+            ResetRawSwipe();
+        }
+
+        /// <summary>装钩子（需要消息泵线程）。已装则只更新壳信息。</summary>
+        internal static void Start(long shellPid, long shellHwnd)
+        {
+            _shellPid = shellPid;
+            _shellHwnd = new IntPtr(shellHwnd);
+            if (_hook != IntPtr.Zero) return;
+            Thread thread = new Thread(HookThread) { IsBackground = true, Name = "helper-gesture" };
+            thread.Start();
+        }
+
+        /// <summary>卸钩子：给消息泵线程发 WM_QUIT，线程退出时自行 Unhook</summary>
+        internal static void Stop()
+        {
+            if (_threadId == 0) return;
+            try { PostThreadMessage(_threadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero); } catch { }
+            _threadId = 0;
+        }
+
+        /// <summary>取走已识别的手势（面板名），无事件返回空数组</summary>
+        internal static string[] Drain()
+        {
+            lock (_eventLock)
+            {
+                if (_events.Count == 0) return new string[0];
+                string[] all = _events.ToArray();
+                _events.Clear();
+                return all;
+            }
+        }
+
+        private static void HookThread()
+        {
+            _threadId = GetCurrentThreadId();
+            _proc = HookCallback;
+            _hook = SetWindowsHookEx(WH_MOUSE_LL, _proc, IntPtr.Zero, 0);
+            if (_hook == IntPtr.Zero)
+            {
+                Program.Log("gesture: hook install failed (" + Marshal.GetLastWin32Error() + ")");
+                _threadId = 0;
+                return;
+            }
+            Program.Log("gesture: hook installed");
+            InstallRawTouchpad();
+            // HID 枚举可能需要 1~2 秒，放线程池执行；低层钩子必须立即进入消息泵
+            ThreadPool.QueueUserWorkItem(delegate { TouchpadPresent(); });
+            MSG msg;
+            // 低层钩子回调在本线程上下文执行，必须泵消息；Raw Input / 定时器还要分发到消息窗口回调
+            while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) DispatchMessage(ref msg);
+            try { UnhookWindowsHookEx(_hook); } catch { }
+            RemoveRawTouchpad();
+            _hook = IntPtr.Zero;
+            Program.Log("gesture: hook removed");
+        }
+
+        private static IntPtr HookCallback(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0)
+            {
+                try
+                {
+                    Observe((int)wParam.ToInt64(), (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT)));
+                }
+                catch
+                {
+                    // 钩子里绝不能抛：抛出去会影响系统输入
+                }
+            }
+            // 一律原样放行，助手只观察不吞事件
+            return CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+        }
+
+        private static void Observe(int msg, MSLLHOOKSTRUCT data)
+        {
+            GPOINT pt;
+            // 用 GetCursorPos 而不是钩子给的 pt：助手非 DPI 感知，两者坐标系一致才能和显示器矩形比
+            if (!GetCursorPos(out pt)) return;
+            int now = Environment.TickCount;
+
+            if (msg == WM_MOUSEMOVE)
+            {
+                if (_dragZone != 0)
+                {
+                    int dx = pt.X - _dragStartX;
+                    int dy = pt.Y - _dragStartY;
+                    // 向内位移：上缘向下、下缘向上、左缘向右、右缘向左（5 = 上缘中间，同上缘）
+                    int inward = (_dragZone == 1 || _dragZone == 5) ? dy : _dragZone == 2 ? -dy : _dragZone == 3 ? dx : -dx;
+                    if (inward < DRAG_PX) return;
+                    // 顶边手势在按下时已确认是全屏第三方应用，这里只需在向内拖过阈值后通知面板
+                    TryFire(_dragZone, pt, now);
+                    _dragZone = 0;
+                    return;
+                }
+                return;
+            }
+            if (msg == WM_LBUTTONDOWN)
+            {
+                int buttonZone = EdgeAt(pt);
+                if (buttonZone == 0) { _dragZone = 0; return; }
+                bool topZone = buttonZone == 1 || buttonZone == 5;
+                // 只有「全屏/最大化应用表面」或「壳自己的桌面」上的边缘按下才算手势起点：
+                // 否则用户拖动普通窗口经过屏幕边缘也会被记成下拉，误开面板（阶段 0.4）
+                bool overFullscreen = FullscreenAppAt(pt) != IntPtr.Zero;
+                bool overShell = ShouldIgnore(pt);
+                // 手机系统式顶栏下拉：全屏应用顶边一次拖动即可触发；小窗标题栏仍保留 Windows 原生拖拽
+                _dragZone = topZone ? (overFullscreen ? buttonZone : 0)
+                                    : ((overFullscreen || overShell) ? buttonZone : 0);
+                _dragStartX = pt.X;
+                _dragStartY = pt.Y;
+                return;
+            }
+            if (msg == WM_LBUTTONUP)
+            {
+                _dragZone = 0;
+                return;
+            }
+            if (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL) return;
+
+            int delta = (short)((data.mouseData >> 16) & 0xFFFF);
+            int zone = EdgeAt(pt);
+            if (zone == 0 || delta == 0) return;
+            if (msg == WM_MOUSEWHEEL)
+            {
+                // 第三方应用里的垂直滚动始终保留 Windows 原生行为；只在全屏应用顶边把向下滚动识别为下拉面板。
+                // 一次向下脉冲即可触发，不再要求悬停；中段开流体云，两侧开控制中心，消息仍原样放行。
+                if (delta < 0 && IsTopEdge(pt) && FullscreenAppAt(pt) != IntPtr.Zero)
+                    TryFire(zone == 5 ? 5 : 1, pt, now);
+                return;
+            }
+            int dir = Math.Sign(delta);
+            if (zone == 4 && dir < 0) { if (WheelIntent(dir, now)) TryFire(4, pt, now); }  // 右缘向左 → 应用列表
+            else if (zone == 3 && dir > 0) { if (WheelIntent(dir, now)) TryFire(3, pt, now); } // 左缘向右 → 中转站
+        }
+
+        /// <summary>光标是否在当前显示器物理顶边；中段 / 两侧分别映射流体云和控制中心。</summary>
+        private static bool IsTopEdge(GPOINT pt)
+        {
+            IntPtr mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if (mon == IntPtr.Zero) return false;
+            GMONITORINFO mi = new GMONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(GMONITORINFO));
+            return GetMonitorInfo(mon, ref mi) && pt.Y <= mi.rcMonitor.T + EDGE_PX;
+        }
+
+        /// <summary>返回光标下整屏 / 最大化的第三方根窗口；小窗、壳前台和桌面不算。
+        /// 顶边可能先命中壳的透明窗口，此时仅在第三方应用仍为前台时回退检查前台窗口。</summary>
+        private static IntPtr FullscreenAppAt(GPOINT pt)
+        {
+            IntPtr root;
+            if (!ShouldIgnore(pt))
+            {
+                IntPtr h = WindowFromPoint(pt);
+                root = GetAncestor(h, 2 /* GA_ROOT */);
+                if (root == IntPtr.Zero) root = h;
+            }
+            else
+            {
+                IntPtr foreground = GetForegroundWindow();
+                if (foreground == IntPtr.Zero || foreground == _shellHwnd) return IntPtr.Zero;
+                uint foregroundPid;
+                GetWindowThreadProcessId(foreground, out foregroundPid);
+                if (_shellPid > 0 && (long)foregroundPid == _shellPid) return IntPtr.Zero;
+                root = foreground;
+            }
+            // 统一资格判定：桌面 / 任务栏 / 输入法 / 工具窗 / 零尺寸都不算全屏应用
+            if (!IsRealAppWindow(root, false)) return IntPtr.Zero;
+            GRECT rc;
+            if (!GetWindowRect(root, out rc)) return IntPtr.Zero;
+            IntPtr mon = MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST);
+            GMONITORINFO mi = new GMONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(GMONITORINFO));
+            if (mon == IntPtr.Zero || !GetMonitorInfo(mon, ref mi)) return IntPtr.Zero;
+            if (MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) != mon) return IntPtr.Zero;
+            // 最大化窗口的工作区可能仍扣除系统任务栏，不能只靠整屏矩形；IsZoomed 明确排除普通小窗
+            bool full = IsZoomed(root) || (rc.L <= mi.rcMonitor.L + 2 && rc.T <= mi.rcMonitor.T + 2 &&
+                        rc.R >= mi.rcMonitor.R - 2 && rc.B >= mi.rcMonitor.B - 2);
+            return full ? root : IntPtr.Zero;
+        }
+
+        private static bool WheelIntent(int dir, int now)
+        {
+            if (unchecked((uint)(now - _wheelLast)) > WHEEL_WINDOW_MS || _wheelDir != dir)
+            {
+                _wheelDir = dir;
+                _wheelCount = 0;
+            }
+            _wheelLast = now;
+            _wheelCount++;
+            return _wheelCount >= 2;
+        }
+
+        private static void TryFire(int zone, GPOINT pt, int now)
+        {
+            if (_hasFired && unchecked((uint)(now - _lastFireAt)) < COOLDOWN_MS) return;
+            // 顶边手势可能命中壳的透明表面：只有确认下方 / 前台确为全屏第三方应用才放行
+            if ((zone == 1 || zone == 5) ? FullscreenAppAt(pt) == IntPtr.Zero : ShouldIgnore(pt)) return;
+            _lastFireAt = now;
+            _hasFired = true;
+            string name = zone == 1 ? "shade" : zone == 2 ? "drawer" : zone == 3 ? "clip" : zone == 5 ? "cloud" : "niagara";
+            lock (_eventLock) { _events.Enqueue(name); }
+            Program.Log("gesture: " + name);
+        }
+
+        /// <summary>光标在屏幕哪条边：0 不在边缘，1 上，2 下，3 左，4 右</summary>
+        private static int EdgeAt(GPOINT pt)
+        {
+            IntPtr mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if (mon == IntPtr.Zero) return 0;
+            GMONITORINFO mi = new GMONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(GMONITORINFO));
+            if (!GetMonitorInfo(mon, ref mi)) return 0;
+            if (pt.Y <= mi.rcMonitor.T + EDGE_PX)
+            {
+                // 上缘中间一段留给灵动岛：唤醒流体云而不是控制中心
+                int centerX = (mi.rcMonitor.L + mi.rcMonitor.R) / 2;
+                if (Math.Abs(pt.X - centerX) <= CLOUD_BAND_PX / 2) return 5;
+                return 1;
+            }
+            if (pt.Y >= mi.rcMonitor.B - 1 - EDGE_PX) return 2;
+            if (pt.X <= mi.rcMonitor.L + EDGE_PX) return 3;
+            if (pt.X >= mi.rcMonitor.R - 1 - EDGE_PX) return 4;
+            return 0;
+        }
+
+        /// <summary>「真实应用窗口」的唯一判定：可见、非最小化、非工具窗、非零尺寸、
+        /// 不是桌面 / 任务栏 / 输入法等系统壳窗口、未被 DWM 隐藏（cloaked）。
+        /// requireTitle 默认 true：层级计数与沉层参考窗需要「用户看得见、有标题」的窗口；
+        /// 全屏判定与手势忽略传 false —— 无标题的全屏游戏 / 播放器也要能用顶边手势。
+        /// 手势忽略、全屏判定、层级计数、沉层参考窗四处共用这一份，避免各写一套而互相漏项。</summary>
+        internal static bool IsRealAppWindow(IntPtr h, bool requireTitle = true)
+        {
+            if (h == IntPtr.Zero || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h)) return false;
+            int exStyle = GetWindowLongPtr(h, -20 /* GWL_EXSTYLE */).ToInt32();
+            if ((exStyle & 0x80) != 0) return false; // WS_EX_TOOLWINDOW
+            GRECT rc;
+            if (!GetWindowRect(h, out rc) || rc.R - rc.L < 2 || rc.B - rc.T < 2) return false;
+            StringBuilder sb = new StringBuilder(64);
+            GetClassName(h, sb, 64);
+            string cls = sb.ToString();
+            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return false;
+            // 输入法 / 系统浮层（Microsoft Text Input Application 等）是全屏可见的 CoreWindow，不算应用
+            if (cls == "Windows.UI.Core.CoreWindow") return false;
+            if (requireTitle && GetWindowTextLength(h) == 0) return false;
+            int cloaked;
+            // 查询失败（老系统 / 非 DWM 窗口）按未隐藏处理，不因查询失败漏掉真实应用
+            if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0) return false;
+            return true;
+        }
+
+        /// <summary>这些情况不该唤出壳：光标在壳自己 / 任务栏 / 桌面上（壳自己会处理），
+        /// 或光标不在壳所在的显示器上。
+        /// 注意：不要按「全屏应用」排除 —— 最大化窗口也算全屏，而手势正是要在应用全屏 / 最大化时可用；
+        /// 误触由「贴边 10px + 方向匹配 + 冷却」控制。</summary>
+        private static bool ShouldIgnore(GPOINT pt)
+        {
+            IntPtr h = WindowFromPoint(pt);
+            if (h == IntPtr.Zero) return true;
+            // 光标下的可能是子窗口（Chromium 渲染窗口、任务栏的任务列表等），一律按根窗口判定
+            IntPtr root = GetAncestor(h, 2 /* GA_ROOT */);
+            if (root == IntPtr.Zero) root = h;
+            if (_shellHwnd != IntPtr.Zero && root == _shellHwnd) return true;
+            uint pid;
+            GetWindowThreadProcessId(root, out pid);
+            if (_shellPid > 0 && (long)pid == _shellPid) return true;
+            // 桌面 / 任务栏 / 输入法 / 工具窗 / 零尺寸：都不是可触发手势的应用表面
+            if (!IsRealAppWindow(root, false)) return true;
+            if (_shellHwnd != IntPtr.Zero && MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) != MonitorFromWindow(_shellHwnd, MONITOR_DEFAULTTONEAREST)) return true;
+            return false;
+        }
+
+        /// <summary>壳之上 / 之下各有几个可见的应用窗口。
+        /// above > 0：壳在应用下面（沉层态），此时不能开点击穿透，否则壳自己露出来的区域会丢点击；
+        /// above == 0 且 below > 0：壳压在应用上面（被点击激活 / 唤醒），这才是需要穿透的场合；
+        /// below == 0：壳就是最上面的桌面层，穿透会丢掉桌面图标与右键菜单。</summary>
+        internal static Dictionary<string, object> CountAppsAbove(object value)
+        {
+            Dictionary<string, object> v = value as Dictionary<string, object>;
+            if (v == null || !v.ContainsKey("hwnd")) throw new ArgumentException("missing hwnd");
+            IntPtr shell = new IntPtr(Convert.ToInt64(v["hwnd"]));
+            if (!IsWindow(shell)) throw new ArgumentException("invalid hwnd");
+            long shellPid = v.ContainsKey("pid") ? Convert.ToInt64(v["pid"]) : 0;
+            uint selfPid = (uint)Process.GetCurrentProcess().Id;
+            int above = 0;
+            int below = 0;
+            bool shellSeen = false;
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                if (h == shell) { shellSeen = true; return true; }
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if ((long)pid == shellPid || pid == selfPid) return true;
+                // 工具窗 / 零尺寸 / 输入法 CoreWindow / 无标题 / cloaked 都不算应用，
+                // 否则 below 会被一直顶成 >0，桌面图标被「只留流体云」永久隐藏
+                if (!IsRealAppWindow(h)) return true;
+                if (shellSeen) below++; else above++;
+                return true;
+            }, IntPtr.Zero);
+            return new Dictionary<string, object> { { "above", above }, { "below", below }, { "shellSeen", shellSeen } };
+        }
     }
 
     internal static class StateStore

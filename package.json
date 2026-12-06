@@ -1,6 +1,6 @@
 {
   "name": "win-desktop-shell",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "private": true,
   "description": "Windows 桌面外壳：桌面层模式 + 鸿蒙大文件夹 + Niagara 列表 + 通知中心",
   "author": "local",
@@ -10,6 +10,7 @@
     "prestart": "npm run build:helper",
     "start": "electron .",
     "shot": "electron . --screenshot",
+    "probe": "electron . --probe",
     "dist": "npm run build:helper && electron-builder --win nsis"
   },
   "devDependencies": {
@@ -29,6 +30,7 @@
     },
     "files": [
       "main.js",
+      "build/icon.ico",
       "desktopService.js",
       "preload.js",
       "renderer/**/*",

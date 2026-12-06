@@ -33,6 +33,8 @@ const ACTION_TO_CMD = {
   unembed: 'shell.unembed',
   // 面板关闭后沉到应用之下（旧版助手不认识该命令 → 由 main.js 回退 PowerShell）
   sink: 'shell.sink',
+  // 壳之上还有几个可见应用窗口（点击穿透的护栏；旧版助手不认识 → main.js 按「允许穿透」处理）
+  'layer-above': 'layer.above',
   // 壁纸探测：系统壁纸路径 + 是否有动态壁纸进程（旧版助手不认识 → main.js 回退 reg + tasklist）
   wallProbe: 'wall.probe',
   // 剪贴板序号（轻量监听：序号没变就不读剪贴板内容）
@@ -321,7 +323,7 @@ function callOnceSync(action, outFile) {
 }
 
 /** 订阅前台窗口类名变化（替代 shellctl.ps1 fgwatch，省掉一个常驻 PowerShell） */
-function subscribeForeground(onChange, shellHwnd) {
+function subscribeForeground(onChange, shellHwnd, onGesture) {
   fgListener = onChange
   const connect = () => {
     if (!enabled || fgSocket) return
@@ -336,6 +338,8 @@ function subscribeForeground(onChange, shellHwnd) {
         // shell：壳窗口句柄（可选）。助手据此标出前台窗口和壳是否在同一块显示器（全屏休眠用）
         const msg = { id: seq, cmd: 'fgwatch' }
         if (shellHwnd) msg.shell = shellHwnd
+        // pid + gesture：让助手装全局边缘手势钩子（旧版助手忽略这两个字段，不会装钩子）
+        if (onGesture) { msg.pid = process.pid; msg.gesture = true }
         socket.write(JSON.stringify(msg) + '\n')
       })
       socket.on('data', (chunk) => {
@@ -349,6 +353,11 @@ function subscribeForeground(onChange, shellHwnd) {
           try { msg = JSON.parse(line) } catch {}
           if (!msg) continue
           if (!ready && msg.ok === true) { ready = true; continue }
+          // 边缘手势：助手钩子识别到后推来的面板名（shade / drawer / niagara / clip）
+          if (msg.event === 'gesture' && typeof msg.zone === 'string' && onGesture) {
+            try { onGesture(msg.zone) } catch {}
+            continue
+          }
           if (msg.event === 'foreground' && typeof msg.cls === 'string' && fgListener) {
             // hwnd 由助手随事件推送（旧版助手没有 → 0，主进程退回 win.isFocused() 判定）
             // info 同理（旧版助手没有 → null，主进程按「没盖住」处理）：

@@ -25,7 +25,7 @@ async function main() {
   const t1 = Date.now()
   const h = await service.callAction('hide')
   const hideMs = Date.now() - t1
-  check('hide 后真实不可见', h.hidden === true && h.viewVisible === false && h.registryHidden === 1, `${hideMs}ms ${JSON.stringify(h)}`)
+  check('hide 后真实不可见且未写注册表', h.hidden === true && h.viewVisible === false && h.registryHidden === 0, `${hideMs}ms ${JSON.stringify(h)}`)
 
   await sleep(120)
   const t2 = Date.now()

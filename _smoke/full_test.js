@@ -48,7 +48,8 @@ function iconProbe() {
 }
 function iconCheck(name, wantHidden) {
   const p = iconProbe()
-  const pass = p.reg === (wantHidden ? 1 : 0) && p.visible === !wantHidden
+  // 2026-12-05 根治后隐藏只动视图、不写注册表：判定只看视图，并要求注册表始终为 0
+  const pass = p.visible === !wantHidden && p.reg === 0
   check(name, pass, `HideIcons=${p.reg} listVisible=${p.visible} items=${p.count}`)
   return p
 }

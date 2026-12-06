@@ -18,8 +18,18 @@ contextBridge.exposeInMainWorld('desktop', {
   getDesktopItems: () => ipcRenderer.invoke('shell:getDesktopItems'),
   getRecentApps: () => ipcRenderer.invoke('shell:getRecentApps'),
   rememberApp: (entry) => ipcRenderer.invoke('shell:rememberApp', entry),
-  panelOpen: () => ipcRenderer.invoke('layer:panelOpen'),
+  panelOpen: (name) => ipcRenderer.invoke('layer:panelOpen', name),
   panelClose: () => ipcRenderer.invoke('layer:panelClose'),
+  // 点击穿透：指针不在壳的可交互元素上时，让点击穿到下面的应用（主进程带护栏）
+  passThrough: (on) => ipcRenderer.invoke('shell:passThrough', on),
+  // 闲置时请求把壳沉回应用之下（主进程带护栏）
+  sink: () => ipcRenderer.invoke('shell:sink'),
+  // 点击壳的可交互元素时请求抬到最上层（置顶小窗会盖住流体云）
+  raise: () => ipcRenderer.invoke('shell:raise'),
+  // 主进程主动改穿透状态时通知渲染层（沉层 / 助手修正）
+  onPassThrough: (cb) => ipcRenderer.on('shell:passThrough', (_e, on) => cb(!!on)),
+  // 壳是否压在应用上面（渲染层据此进入 / 退出「只留流体云」模式）
+  onAbove: (cb) => ipcRenderer.on('shell:above', (_e, on) => cb(!!on)),
   showDesktop: () => ipcRenderer.invoke('layer:showDesktop'),
   toBottom: () => ipcRenderer.invoke('layer:toBottom'),
   wallGetSettings: () => ipcRenderer.invoke('wall:getSettings'),
@@ -91,6 +101,8 @@ contextBridge.exposeInMainWorld('desktop', {
   onDisplayChanged: (cb) => ipcRenderer.on('display:changed', (_e, info) => cb(info)),
   // 全屏休眠：前台应用整屏盖住桌面时主进程下发 true，离开时 false
   onShellSleep: (cb) => ipcRenderer.on('shell:sleep', (_e, on) => cb(on)),
+  // 安全复位：主进程把层级 / 穿透拉回默认后通知渲染层，同步关面板、清休眠类
+  onSafeReset: (cb) => ipcRenderer.on('shell:safeReset', () => cb()),
   // 拖拽进来的文件取真实路径（Electron 32+ 移除了 File.path）
   pathForFile: (file) => { try { return webUtils.getPathForFile(file) || '' } catch { return '' } },
   procTop: (n) => ipcRenderer.invoke('proc:top', n),

@@ -252,6 +252,7 @@ function renderDock() {
   trayTip.textContent = '托盘 · 后台应用'
   trayItem.appendChild(trayTip)
   trayItem.addEventListener('click', () => openTrayPop(trayItem))
+  trayItem.addEventListener('pointerenter', () => { refreshTrayPop() }) // 悬停即预取，点击时直接展示缓存
   host.appendChild(trayItem)
   // 「最近使用」区异步追加（固定部分已同步画完），插在托盘入口左侧
   appendDockRecent(++dockRenderSeq, host, trayItem, picked).catch(() => {})
@@ -1599,7 +1600,7 @@ if (window.desktop.onTaskbarState) {
 }
 
 /* ── 托盘向上展开（原生 ^ 显示隐藏图标 + 后台应用）───────────── */
-const trayPop = { open: false, timer: 0 }
+const trayPop = { open: false, timer: 0, data: null, loading: null }
 const trayMeta = new WeakMap() // 托盘浮层里的图标 / 行节点 → { tray: t } | { win: w }，右键菜单据此取数据
 
 function closeTrayPop() {
@@ -1626,19 +1627,29 @@ async function openTrayPop(anchor) {
   pop.style.left = left + 'px'
   pop.style.bottom = bottom + 'px'
   pop.classList.add('open')
-  window.desktop.panelOpen() // 抬起壳，浮层不被应用窗口挡住
+  renderTrayPop(trayPop.data) // 先展示上次结果；首次打开则立即显示读取中，不再空白等待 PowerShell
+  window.desktop.panelOpen('traypop') // 抬起壳，浮层不被应用窗口挡住
   await refreshTrayPop()
+  if (!trayPop.open) return // 等待期间已关闭，不能留下刷新定时器
   clearInterval(trayPop.timer)
   trayPop.timer = setInterval(refreshTrayPop, 5000) // 打开期间跟随托盘/后台变化
 }
 
+/** 拉取托盘数据并更新缓存；悬停预取与打开后的定时刷新共用同一个在途请求 */
 async function refreshTrayPop() {
-  if (!trayPop.open) return
+  if (trayPop.loading) return trayPop.loading
+  const request = window.desktop.trayList().catch(() => null)
+  trayPop.loading = request
+  const r = await request
+  if (trayPop.loading === request) trayPop.loading = null
+  if (r) trayPop.data = r
+  if (trayPop.open) renderTrayPop(trayPop.data)
+}
+
+/** 托盘浮层只负责渲染；没有缓存时先给明确反馈，数据到达后原位替换 */
+function renderTrayPop(r) {
   const pop = $('#traypop')
   if (!pop) return
-  let r = null
-  try { r = await window.desktop.trayList() } catch {}
-  if (!trayPop.open) return // await 期间可能已关闭，避免复活
   pop.innerHTML = ''
   const head = el('div', 'tp-head')
   head.appendChild(el('span', 'tp-title', '托盘 · 后台应用'))
@@ -1646,6 +1657,10 @@ async function refreshTrayPop() {
   closeBtn.addEventListener('click', closeTrayPop)
   head.appendChild(closeBtn)
   pop.appendChild(head)
+  if (!r) {
+    pop.appendChild(el('div', 'tp-empty', '正在读取托盘与后台应用…'))
+    return
+  }
 
   const tray = (r && r.tray) || []
   const bg = (r && r.bg) || []
@@ -1703,7 +1718,10 @@ async function refreshTrayPop() {
 
 // 沉浸栏 ^ 入口（与 Windows 托盘 ^ 同位置）
 const tbTrayBtn = $('#tb-tray')
-if (tbTrayBtn) tbTrayBtn.addEventListener('click', () => openTrayPop(tbTrayBtn))
+if (tbTrayBtn) {
+  tbTrayBtn.addEventListener('click', () => openTrayPop(tbTrayBtn))
+  tbTrayBtn.addEventListener('pointerenter', () => { refreshTrayPop() })
+}
 
 // 浮层外点击 / Esc 收起（捕获阶段，先于手势与元素 click）
 document.addEventListener('pointerdown', (e) => {
@@ -1899,6 +1917,8 @@ const cloud = {
   state: 'idle',
   timer: 0,
   expandTimer: 0,
+  hover: false, // 指针是否停在云内：云内不启动自动收回计时
+  suppressClickUntil: 0, // 手势/按下刚展开云后，紧接着的 click 不能再把它收回去
   media: null,
   lastNotifyId: '',
   queue: [],
@@ -2353,6 +2373,18 @@ function cloudIdle() {
 
 
 /* 流体云点击：展开/收起（歌词 / 暂存架 / 媒体控制）；双击：打开对应应用 */
+/** 唤醒流体云：先请主进程把壳抬到应用之上，再展开暂存架视图（已展开则只抬壳）。顶边中间手势与助手全局手势共用 */
+function wakeCloud() {
+  try { window.desktop.raise().catch(() => {}) } catch {}
+  const fc = document.getElementById('fluid-cloud')
+  if (!fc || fc.dataset.expanded === 'true') return
+  try { cloudToggleExpand('shelf') } catch {}
+  // 按下已经展开了云，紧随其后的 click 若再走 toggle 会立刻收起（用户看到的「点一下就回弹」）
+  cloud.suppressClickUntil = Date.now() + 600
+  // 壳被抬到应用之上：稍后重新判一次穿透与「只留流体云」模式
+  setTimeout(() => { try { refreshPassThrough() } catch {} }, 120)
+}
+
 function cloudToggleExpand(forceView) {
   const el0 = document.getElementById('fluid-cloud')
   if (!el0) return
@@ -2364,8 +2396,8 @@ function cloudToggleExpand(forceView) {
     if (cloud.media && cloud.media.hasMedia) pollMedia() // 展开时刷新一次，保证封面/标题最新
     cloudRenderExtra()
     cloudFit()
-    // 6 秒无操作自动收回，避免长期占屏
-    cloud.expandTimer = setTimeout(() => {
+    // 6 秒无操作自动收回，避免长期占屏；指针正停在云里、或处于「只留流体云」模式时不计时
+    if (!cloud.hover && !document.body.classList.contains('shell-above')) cloud.expandTimer = setTimeout(() => {
       const node = document.getElementById('fluid-cloud')
       if (node && node.dataset.expanded === 'true') { node.dataset.expanded = 'false'; cloud.view = ''; cloudRenderExtra(); cloudFit() }
     }, 6000)
@@ -2613,7 +2645,6 @@ function cloudRenderShelf() {
     const t = shelfType(item.name || '')
     const tile = el('div', 'fc-shelf-item' + (item.fresh ? ' fresh' : ''))
     tile.title = item.path
-    tile.draggable = true
     const ic = el('div', 'fc-shelf-ic', t.label.charAt(0))
     ic.style.background = t.color + '33'
     ic.style.color = t.color
@@ -2642,12 +2673,8 @@ function cloudRenderShelf() {
     tile.appendChild(ops)
     tile.addEventListener('click', (e) => e.stopPropagation()) // 点图块不收起岛
     tile.addEventListener('dblclick', (e) => { e.stopPropagation(); window.desktop.launch(item.path) })
-    // 拖出：原生 startDrag，默认复制、岛内保留条目
-    tile.addEventListener('dragstart', (e) => {
-      e.stopPropagation()
-      try { e.dataTransfer.setData('text/plain', item.path) } catch {}
-      window.desktop.shelfDragOut(item.path)
-    })
+    // 拖出：pointer 手势 → 主进程原生 startDrag（不能用 HTML5 拖拽，见 bindFileDragOut 的注释）
+    bindFileDragOut(tile, () => item.path)
     host.appendChild(tile)
   }
 }
@@ -3561,7 +3588,7 @@ const panel = {
     $('#scrim').classList.add('on')
     this.current = name
     document.body.classList.add('panel-open') // 面板打开时收起底栏，避免两条栏叠在一起
-    window.desktop.panelOpen()
+    window.desktop.panelOpen(name)
     if (name === 'niagara') $('#ni-label').classList.remove('hidden')
     if (name === 'shade') { refreshStats(); refreshRecent(); refreshNotifications() }
     if (name === 'clip') clipPanelOpen()
@@ -3595,7 +3622,9 @@ const panel = {
 // 否则边缘区（底部 Dock / 顶部通知 / 右侧列表）的点击会被捕获吞掉，按钮全点不动。
 const gesture = { active: null, startX: 0, startY: 0, progress: 0, capturing: false, pointerId: 0 }
 // 触控板手势累积器（方向 + 位移 + 事件数 + 输入源 + 冷却）
-const tp = { x: 0, y: 0, n: 0, last: 0, start: 0, fired: false, cool: 0, src: '' }
+const tp = { x: 0, y: 0, n: 0, last: 0, start: 0, fired: false, cool: 0, src: '', nativeUntil: 0 }
+// 边缘命中区（像素）。这是「滚轮 / 指针可以起手」的宽区域，和助手手势钩子的 10px 触发带不是同一张表；
+// 区域 → 面板的映射两者保持一致：top 中间 cloud、其余 shade，left clip，right niagara，bottom drawer。
 const ZONE = { bottom: 90, right: 60, top: 46, left: 60 }
 const DRAG_THRESHOLD = 8
 // 滚动豁免：可滚动容器上的滚轮/拖拽只滚动，不触发边缘手势
@@ -3683,7 +3712,8 @@ function gestureZone(x, y) {
   const H = window.innerHeight
   if (y > H - ZONE.bottom) return 'drawer'
   if (x > W - ZONE.right) return 'niagara'
-  if (y < ZONE.top) return 'shade'
+  // 顶边中间 360px（灵动岛所在位置）单独成区：手势用来唤醒流体云，两侧才是控制中心（与助手 CLOUD_BAND_PX 一致）
+  if (y < ZONE.top) return Math.abs(x - W / 2) <= 180 ? 'cloud' : 'shade'
   if (x < ZONE.left) return 'clip'
   return null
 }
@@ -3710,6 +3740,10 @@ function onPointerDown(e) {
     if (zone && zone === panel.current) {
       gesture.active = { name: panel.current, closing: true }
     }
+  } else if (zone === 'cloud') {
+    // 顶边中间：按下即唤醒流体云（不进面板拖拽进度，否则会把岛当成控制中心拉下来）
+    wakeCloud()
+    return
   } else if (zone) {
     gesture.active = { name: zone, closing: false }
   }
@@ -3984,12 +4018,7 @@ function clipRender() {
       main.appendChild(el('div', 'clip-name', '图片 ' + it.w + ' × ' + it.h))
       main.appendChild(el('div', 'clip-meta', fmtClipTime(it.time) + ' · ' + fmtSize(it.size) + ' · 点击复制，可拖出'))
       row.appendChild(main)
-      row.draggable = true
-      row.addEventListener('dragstart', (e) => {
-        e.stopPropagation()
-        try { e.dataTransfer.setData('text/plain', it.file) } catch {}
-        window.desktop.shelfDragOut(it.file)
-      })
+      bindFileDragOut(row, () => it.file)
       ops.appendChild(clipOp(it.pinned ? '★' : '☆', it.pinned ? '取消置顶' : '置顶', async () => {
         await window.desktop.clipPin(it.id, !it.pinned).catch(() => {})
         clipLoad()
@@ -4035,12 +4064,7 @@ function clipRender() {
       main.appendChild(el('div', 'clip-meta', '暂存 · ' + t.label + (it.size ? ' · ' + fmtSize(it.size) : '') + ' · 可拖出'))
       row.appendChild(main)
       row.title = it.path
-      row.draggable = true
-      row.addEventListener('dragstart', (e) => {
-        e.stopPropagation()
-        try { e.dataTransfer.setData('text/plain', it.path) } catch {}
-        window.desktop.shelfDragOut(it.path)
-      })
+      bindFileDragOut(row, () => it.path)
       row.addEventListener('dblclick', () => window.desktop.launch(it.path))
       ops.appendChild(clipOp('↗', '打开', () => window.desktop.launch(it.path)))
       ops.appendChild(clipOp('×', '从暂存架移除（不删原文件）', () => {
@@ -4190,7 +4214,18 @@ function bindPalette() {
   // 触控板三指手势：Windows 通过「程序 + --gesture=」把动作转给已有实例
   if (window.desktop.onPanelOpen) {
     window.desktop.onPanelOpen((name) => {
-      if (name && ['drawer', 'shade', 'niagara'].includes(name)) panel.open(name)
+      // 原生助手已识别本次手势：同一次双指 / 滚轮动作剩余的 wheel 事件不能再重复打开或立刻收起面板
+      const nativeAt = performance.now()
+      tp.fired = true
+      tp.last = nativeAt
+      tp.cool = nativeAt + 600
+      tp.nativeUntil = nativeAt + 700
+      if (name === 'cloud') {
+        // 上缘中间手势：只展开流体云暂存架，不开面板（面板会盖住岛，也没法把文件拖到下面的应用）
+        wakeCloud()
+        return
+      }
+      if (name && ['drawer', 'shade', 'niagara', 'clip'].includes(name)) panel.open(name)
       // 托盘「关于」「使用引导」（2026-12-05）
       if (name === 'about') openAbout()
       if (name === 'guide') openGuide()
@@ -4708,6 +4743,7 @@ async function boot() {
   await applyUsageLearning()
 
   renderDock()
+  setTimeout(() => { refreshTrayPop() }, 2500) // 首屏稳定后预取一次，避免首次点击托盘才冷启动两个 PowerShell
   renderFolders()
   renderDesktopIcons()
   buildNiagara()
@@ -4750,6 +4786,9 @@ async function boot() {
   if (fc) {
     fc.addEventListener('click', (e) => {
       e.stopPropagation()
+      // 云里的文件 / 按钮 / 输入框 / 短语各有自己的点击逻辑，不能冒泡到这里被当成「再点一下 = 收起」
+      if (e.target && e.target.closest && e.target.closest('.fc-shelf-item, button, input, .fc-reply-chip')) return
+      if (Date.now() < cloud.suppressClickUntil) return
       // 通知态：点卡片直接跳到来源应用窗口（微信 / 华为的做法：点开 → 回到应用里回复）
       if (cloud.state === 'notify' && cloud.notifySource) { openNotifySource(cloud.notifySource); return }
       cloudToggleExpand()
@@ -4757,6 +4796,18 @@ async function boot() {
     fc.addEventListener('dblclick', (e) => { e.stopPropagation(); cloudOpenSource() })
     fc.addEventListener('mouseenter', () => { clearTimeout(cloud.expandTimer); cloudFit() })
     fc.addEventListener('mouseleave', () => cloudFit())
+    // 展开前指针就已经在云里时，展开后不会再触发 mouseenter，6 秒自动收回会把正在看的云「弹回去」：
+    // 用 hover 标记记住指针在云内，云内不计时，离开云后再计时收回
+    fc.addEventListener('pointerenter', () => { cloud.hover = true; clearTimeout(cloud.expandTimer) })
+    fc.addEventListener('pointerleave', () => {
+      cloud.hover = false
+      if (fc.dataset.expanded !== 'true' || cloud.view === 'reply') return
+      if (document.body.classList.contains('shell-above')) return // 只留流体云模式：云是唯一界面，不自动收回
+      clearTimeout(cloud.expandTimer)
+      cloud.expandTimer = setTimeout(() => {
+        if (fc.dataset.expanded === 'true') { fc.dataset.expanded = 'false'; cloud.view = ''; cloudRenderExtra(); cloudFit() }
+      }, 6000)
+    })
     // 分辨率、缩放或显示器切换后，展开态固定宽度也要随视口重算
     window.addEventListener('resize', cloudFit)
     // 窗口尺寸变化后瀑布流布局要重算（循环停稳后会自己停，需要唤醒）
@@ -4805,7 +4856,7 @@ async function boot() {
       cloudSet('shelf', '文件暂存架', cloud.shelf.length + ' 个文件 · 拖出复用，移除不删原文件')
       toast(added ? '已暂存 ' + added + ' 个文件' : '已在暂存架中')
       clearTimeout(cloud.expandTimer)
-      cloud.expandTimer = setTimeout(() => {
+      if (!cloud.hover && !document.body.classList.contains('shell-above')) cloud.expandTimer = setTimeout(() => {
         if (fc.dataset.expanded === 'true') { fc.dataset.expanded = 'false'; cloud.view = ''; cloudRenderExtra(); cloudFit() }
       }, 8000)
     })
@@ -4852,6 +4903,15 @@ async function boot() {
   // 全屏休眠：前台应用整屏盖住桌面 → 停轮询与动画
   try {
     window.desktop.onShellSleep((on) => setShellSleep(on))
+  } catch {}
+  // 安全复位：主进程已复位层级/穿透，这里关掉面板并清掉休眠类，避免 UI 停在半开状态
+  try {
+    window.desktop.onSafeReset(() => {
+      try { panel.close(true) } catch {}
+      try { if (typeof closeFolderDetail === 'function') closeFolderDetail() } catch {}
+      try { document.body.classList.remove('shell-above', 'shell-sleeping') } catch {}
+      try { setShellSleep(false) } catch {}
+    })
   } catch {}
   // 读取设置（拖拽排序 / 手动归组）
   try {
@@ -4905,10 +4965,14 @@ async function boot() {
   // 鼠标滚轮在边缘区直接开抽屉（笔记本无触屏时的主力交互）
   document.addEventListener('wheel', (e) => {
     if (panel.current) return
+    // 全屏应用整屏盖住壳时：顶边 / 侧缘手势归助手所有（区域表与触发条件在 DesktopSvc），
+    // 渲染层不再重复认，否则同一次双击滑动会被两边各开一次面板
+    if (sleep.on) return
     if (inScrollable(e.target, e.clientX)) return // 滚动豁免：卡片滚动不触发边缘手势（右缘手势区内不豁免，否则落在右列卡片上的左滑永远开不了列表）
     const zone = gestureZone(e.clientX, e.clientY)
     if (!zone) return
     if (zone === 'drawer' && e.deltaY < 0) { e.preventDefault(); panel.open('drawer') }
+    else if (zone === 'cloud' && e.deltaY > 0) { e.preventDefault(); wakeCloud() }
     else if (zone === 'shade' && e.deltaY > 0) { e.preventDefault(); panel.open('shade') }
     else if (zone === 'niagara') {
       // 右缘只认「向左」的水平意图：垂直滚动不再误开列表；向右滑留给双指手势开中转站
@@ -4923,7 +4987,7 @@ async function boot() {
     }
   }, { passive: false })
 
-  // ── 触控板双指手势：上滑→应用抽屉 / 下滑→控制中心 / 左滑→应用列表 / 右滑→中转站 ──
+  // ── 触控板双指手势：纯桌面上滑→应用抽屉 / 下滑→控制中心；悬浮壳上滑→控制中心 / 下滑→流体云 ──
   // Windows 不把"几根手指"交给应用，只能拿到 wheel 的方向/步长/频率；
   // 双指在触控板上只产生滚动，不会触发系统的三指/四指手势，因此不会误触。
   // 鼠标滚轮每次 delta 很大（±100/±120），用「单事件上限 + 事件数」把它排除。
@@ -4934,11 +4998,14 @@ async function boot() {
   //   鼠标滚轮 = 大步长量化 delta → 排除出双指手势。
   // 仲裁顺序：滚动豁免 → 输入源分类 → 方向意图累积 → 阈值 + 600ms 冷却。
   document.addEventListener('wheel', (e) => {
+    const now = performance.now()
+    if (now < tp.nativeUntil) { tp.last = now; tp.fired = true; e.preventDefault(); return } // 原生助手已消费本次手势
     if (panel.current) { onPanelWheelClose(e); return } // 面板已打开：交给「反向滑动收起」，不再一刀切忽略
+    // 全屏应用盖住壳时，边缘手势由助手独占；面板已打开时仍走上面的反向滑动收起
+    if (sleep.on) return
     if (e.ctrlKey) return // 捏合缩放交给页面
     if (inScrollable(e.target, e.clientX)) return // 滚动豁免：卡片上双指只滚动，不出手势（右缘手势区除外）
     if (Math.abs(e.deltaY) >= 80 || Math.abs(e.deltaX) >= 80) { tp.fired = true; tp.src = 'mouse'; return } // 鼠标滚轮
-    const now = performance.now()
     if (now - tp.last > 320) { tp.x = 0; tp.y = 0; tp.n = 0; tp.start = now; tp.fired = false }
     tp.last = now
     tp.src = 'touchpad' // 小步长连续 = 触控板双指
@@ -4956,9 +5023,14 @@ async function boot() {
       if (inRightEdgeZone(e.clientX)) return // 右缘只认水平意图：卡片栏右缘上的垂直滚动只滚卡片
       tp.fired = true
       tp.cool = now + 600
-      // 自然滚动：手指上滑 → deltaY 为正
-      if (tp.y > 0) { e.preventDefault(); panel.open('drawer') }   // 双指上滑：应用/文件夹
-      else { e.preventDefault(); panel.open('shade') }              // 双指下滑：控制中心
+      // 沿用项目现有触控板方向约定：双指上滑对应累积 deltaY > 0。
+      // 壳悬浮于第三方应用上方时，垂直双指只负责控制中心 / 流体云；
+      // 应用窗口内部的 wheel 不会送到这里，继续执行 Windows 原生滚动。
+      if (shellAboveApps) {
+        if (tp.y > 0) { e.preventDefault(); panel.open('shade') }
+        else { e.preventDefault(); wakeCloud() }
+      } else if (tp.y > 0) { e.preventDefault(); panel.open('drawer') } // 纯桌面双指上滑：应用/文件夹
+      else { e.preventDefault(); panel.open('shade') }                   // 纯桌面双指下滑：控制中心
     } else if (ax >= TH && ax > ay * 1.5) {
       tp.fired = true
       tp.cool = now + 600
@@ -5099,10 +5171,142 @@ async function playFirstLaunchIfDue() {
    拖拽进行中（或刚结束 400ms 内）按 Esc 的本意是「取消拖拽」，不能顺手触发「隐藏壳」——
    用户反馈「一点击拖拽，整个窗口就关闭退出了」，最可能就是取消拖拽时按了 Esc。 */
 let dragActiveUntil = 0
-document.addEventListener('dragstart', () => { dragActiveUntil = Date.now() + 60000 }, true)
+// 文件拖出行（data-file-dragout）会主动阻止 HTML5 拖拽，不算「拖拽进行中」，否则 Esc 会被白白屏蔽 60 秒
+document.addEventListener('dragstart', (e) => {
+  if (e.target && e.target.closest && e.target.closest('[data-file-dragout]')) return
+  dragActiveUntil = Date.now() + 60000
+}, true)
 document.addEventListener('dragend', () => { dragActiveUntil = Date.now() + 400 }, true)
 document.addEventListener('drop', () => { dragActiveUntil = Date.now() + 400 }, true)
 function dragGuardActive() { return Date.now() < dragActiveUntil }
+
+/* ── 文件拖出（2026-12-05 根治）────────────────────────────────
+   原来：元素 draggable + dragstart 里发 shelfDragOut，主进程在渲染层正在拖拽时调 webContents.startDrag。
+   实测（2026-12-05）：这个组合会让整个壳进程在 60ms 内死掉（无 JS 异常、无日志、托盘图标消失）；
+   单独调 startDrag（渲染层没有 HTML5 拖拽）不会崩。
+   现在：pointer 手势——按下并移动超过 6px 就发 shelfDragOut，并阻止 HTML5 拖拽启动。 */
+function bindFileDragOut(el, getPath) {
+  let startX = 0
+  let startY = 0
+  let fired = false
+  el.draggable = false
+  el.dataset.fileDragout = '1'
+  // 捕获阶段：行内的 <img> 和文字本身也能发起原生拖拽，必须一并按掉
+  el.addEventListener('dragstart', (e) => { e.preventDefault() }, true)
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return
+    if (e.target && e.target.closest && e.target.closest('button')) return // 操作按钮不触发拖出
+    startX = e.clientX
+    startY = e.clientY
+    fired = false
+    try { el.setPointerCapture(e.pointerId) } catch {}
+  })
+  el.addEventListener('pointermove', (e) => {
+    if (fired || !(e.buttons & 1)) return
+    if (Math.hypot(e.clientX - startX, e.clientY - startY) < 6) return
+    const p = getPath()
+    if (!p) return
+    fired = true
+    // 拖拽结束后紧跟的那次 click（复制 / 打开）不算
+    const swallow = (ev) => { ev.stopPropagation(); ev.preventDefault(); el.removeEventListener('click', swallow, true) }
+    el.addEventListener('click', swallow, true)
+    setTimeout(() => el.removeEventListener('click', swallow, true), 800)
+    window.desktop.shelfDragOut(p)
+  })
+  el.addEventListener('pointerup', (e) => { try { el.releasePointerCapture(e.pointerId) } catch {} })
+}
+
+/* ── 点击穿透（2026-12-05）──────────────────────────────────────
+   壳浮到应用之上时是全屏透明窗口，整块玻璃会吃掉下面应用的所有点击（实测：点开流体云后 TRAE 整个点不动）。
+   主进程浮起后由这里按指针下的元素决定：落在壳自己的可交互元素上就接管点击，否则让点击穿到应用。
+   面板 / 浮层 / 弹窗打开时整窗接管——滚轮收起与遮罩点击必须留在壳里
+   （Windows 上穿透只转发鼠标移动，不转发滚轮）。 */
+const SHELL_HIT = '#fluid-cloud, #dock, .dk-item, .file-tile, .widget, #widget-add, #edge-top, #edge-bottom, #edge-right, #drawer, #shade, #niagara, #clip, #traypop, #cmenu, #file-modal, #about-modal, #guide-modal, #recover'
+let shellThrough = false      // 当前是否已请求穿透（true = 点击落到下面的应用）
+let shellAboveApps = false    // 主进程确认过「有应用压在壳之上」；否则壳就是最上层桌面，不需要沉层
+let throughBusy = false
+let throughHoldUntil = 0
+let lastPt = { x: 0, y: 0 }
+let idleSinkTimer = 0
+
+function shellTakeover() {
+  if (panel.current || trayPop.open) return true
+  for (const sel of ['#file-modal', '#about-modal', '#guide-modal', '#cmenu', '#recover']) {
+    const node = document.querySelector(sel)
+    if (node && !node.classList.contains('hidden')) return true
+  }
+  return false
+}
+function shellHitAt(x, y) {
+  try {
+    const node = document.elementFromPoint(x, y)
+    return !!(node && node.closest && node.closest(SHELL_HIT))
+  } catch { return false }
+}
+function syncPassThrough(x, y) {
+  lastPt = { x, y }
+  const want = !shellTakeover() && !shellHitAt(x, y)
+  if (want === shellThrough) return
+  if (throughBusy || Date.now() < throughHoldUntil) return // 在途 / 刚被护栏拒绝：等下一轮
+  throughBusy = true
+  shellThrough = want
+  Promise.resolve(window.desktop.passThrough(want)).then((r) => {
+    if (r && r.ok === false) {
+      // 主进程护栏拒绝（壳没被抬到最上层）：穿透会丢掉图标与右键菜单，停一会儿再问
+      shellThrough = false
+      throughHoldUntil = Date.now() + 800
+    } else if (r && typeof r.on === 'boolean') {
+      shellThrough = r.on
+    }
+  }, () => {}).finally(() => { throughBusy = false })
+}
+/** 层级变化后强制重新问一次主进程（本地状态置空，避免「状态相同就跳过」） */
+function refreshPassThrough(x, y) {
+  shellThrough = null
+  throughHoldUntil = 0
+  syncPassThrough(typeof x === 'number' ? x : lastPt.x, typeof y === 'number' ? y : lastPt.y)
+}
+/** 有可见第三方应用时进入「只留流体云」模式：应用窗外的桌面区域也只保留流体云。
+ *  全部应用最小化 / 关闭或 Win+D 后才恢复完整桌面；状态由主进程单独推送（shell:above）。
+ *  不能跟「当前是否穿透」混在一起：鼠标移到云上时穿透会关掉，但图标 / 程序坞不能因此冒出来。 */
+function setShellAbove(on) {
+  if (shellAboveApps === on) return
+  shellAboveApps = on
+  try { document.body.classList.toggle('shell-above', on) } catch {}
+}
+// 主进程主动改穿透（沉层 / 助手修正）时同步本地状态，否则渲染层以为还开着、不会重新申请
+try {
+  window.desktop.onPassThrough((on) => { shellThrough = !!on })
+  window.desktop.onAbove((on) => setShellAbove(!!on))
+} catch {}
+/** 流体云要像 OPPO 那样一直浮在应用上面，所以平时不沉；只有长时间（60 秒）没人碰壳、
+ *  面板与流体云也都收起时，才请主进程沉回去，避免壳永久停在最上层。 */
+function scheduleIdleSink() {
+  clearTimeout(idleSinkTimer)
+  idleSinkTimer = setTimeout(() => {
+    if (!shellAboveApps || shellTakeover()) return
+    const cloud = document.getElementById('fluid-cloud')
+    if (cloud && cloud.dataset.expanded === 'true') return
+    window.desktop.sink().catch(() => {})
+  }, 60000)
+}
+document.addEventListener('mousemove', (e) => {
+  syncPassThrough(e.clientX, e.clientY)
+  scheduleIdleSink()
+}, true)
+// 点到壳自己的可交互元素时，请主进程把壳抬到最上层：第三方「小窗」常是置顶窗口，
+// 只靠系统激活抬不过它，流体云会被一直盖住、里面的文件拖不出来
+document.addEventListener('pointerdown', (e) => {
+  try {
+    // 托盘入口由 openTrayPop 自己抬窗；右侧组件只做内容交互。两者都不进入「只留流体云」，避免背景闪回
+    if (e.target && e.target.closest && e.target.closest('#dock-tray, #tb-tray, .widget, #widget-add')) return
+    if (e.target && e.target.closest && e.target.closest(SHELL_HIT)) {
+      window.desktop.raise().catch(() => {})
+      // 抬起后层级变了，稍后重新判一次穿透与「只留流体云」模式
+      setTimeout(() => refreshPassThrough(e.clientX, e.clientY), 90)
+    }
+  } catch {}
+}, true)
 
 /* ── 关于面板 / 使用引导（2026-12-05）────────────────────────────
    关于：版本、功能清单、快捷键、运行环境、更新状态与链接（GitHub 发布页 + 安装包直链）。

@@ -380,7 +380,15 @@
     // 捕获阶段：同时接到 <script src> / 样式表等资源加载失败（它们不冒泡到 window）
     window.addEventListener('error', function (e) {
       if (e && e.target && e.target !== window && e.target.tagName) {
-        if (!bootDone) fatal(new Error((e.target.src || e.target.href || e.target.tagName) + ' 加载失败'), '资源')
+        var tag = String(e.target.tagName).toUpperCase()
+        var url = e.target.src || e.target.href || tag
+        // 单个图标损坏只影响该图标：记录并移除破图，不能升级成整页恢复窗口遮住面板 / 流体云
+        if (tag === 'IMG') {
+          report('resource', String(url).slice(0, 300) + ' 加载失败')
+          try { e.target.remove() } catch (err) {}
+          return
+        }
+        if (!bootDone) fatal(new Error(String(url).slice(0, 300) + ' 加载失败'), '资源')
         return
       }
       if (bootDone) soft(e.error || e.message)
