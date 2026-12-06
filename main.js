@@ -2865,6 +2865,9 @@ function refreshTrayMenu() {
 // 安装器在更新模式下约 1s 后就强杀同名进程，而助手 DesktopSvc.exe 在安装目录内，进程不退出时文件无法覆盖。
 const UPDATE_FIRST_CHECK_DELAY_MS = 30 * 1000
 const UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
+// 检查失败后的重试间隔：启动首查撞上网络抖动（实测 ERR_CONNECTION_RESET）时，
+// 只靠 4 小时周期会让用户大半天都收不到更新提示
+const UPDATE_RETRY_DELAY_MS = 10 * 60 * 1000
 const UPDATE_HELPER_EXIT_WAIT_MS = 4000
 let appUpdater = null              // electron-updater 实例；开发态 / 加载失败为 null
 let updateState = 'idle'           // idle / checking / downloading / downloaded / latest / error
@@ -2876,6 +2879,7 @@ let updateNoticeShown = false      // 本次运行已提示过「有新版本」
 let updateInstallCancelled = false // 系统会话结束（注销 / 关机）时不安装
 let updateCheckDelayTimer = 0
 let updateCheckIntervalTimer = 0
+let updateRetryTimer = 0            // 检查失败后的单次重试定时器（成功即清掉）
 let updateDownloadUrl = ''        // 发现新版本时的安装包直链（关于面板用）
 const RELEASE_PAGE_URL = 'https://github.com/1949King/desktop-shell/releases/latest'
 const RELEASE_DOWNLOAD_BASE = 'https://github.com/1949King/desktop-shell/releases/download/'
@@ -2947,10 +2951,31 @@ function loadAppUpdater() {
 
 /** 更新状态变化：落日志、刷新托盘文案并推给渲染层（关于面板） */
 function setUpdateState(state) {
+  // 成功状态说明网络已恢复，清掉失败重试，避免多打一次无谓请求
+  if (state === 'latest' || state === 'downloading' || state === 'downloaded') clearUpdateRetry()
   updateState = state
   bootLog('updater: state -> ' + state + (updateVersion ? ' (v' + updateVersion + ')' : ''))
   try { refreshTrayMenu() } catch (e) { bootLog('updater: tray refresh failed: ' + ((e && e.message) || e)) }
   pushUpdateState()
+}
+
+/** 检查失败后 10 分钟再试一次（只排一次，重复失败不会叠加定时器；退出中不排） */
+function scheduleUpdateRetry() {
+  if (quitting || updateRetryTimer) return
+  updateRetryTimer = setTimeout(() => {
+    updateRetryTimer = 0
+    // 重试到点时若正好有检查 / 下载在进行，顺延一轮，不打断当前流程
+    if (updateState === 'checking' || updateState === 'downloading') { scheduleUpdateRetry(); return }
+    runUpdateCheck(false)
+  }, UPDATE_RETRY_DELAY_MS)
+  try { updateRetryTimer.unref() } catch {}
+}
+
+/** 清掉失败重试定时器（成功、退出或手动检查成功时调用） */
+function clearUpdateRetry() {
+  if (!updateRetryTimer) return
+  try { clearTimeout(updateRetryTimer) } catch {}
+  updateRetryTimer = 0
 }
 
 /** 绑定更新器事件：状态只在这里流转 */
@@ -2978,7 +3003,7 @@ function setupAppUpdater(updater) {
   // 已下载的新版本不能被之后一次失败的检查盖掉（例如网络抖动）
   updater.on('error', (e) => {
     bootLog('updater error: ' + ((e && (e.stack || e.message)) || e))
-    if (updateState !== 'downloaded') setUpdateState('error')
+    if (updateState !== 'downloaded') { setUpdateState('error'); scheduleUpdateRetry() }
   })
 }
 
@@ -3015,6 +3040,7 @@ function runUpdateCheck(manual) {
     .catch((e) => {
       bootLog('updater: check failed: ' + ((e && (e.message || e)) || e))
       setUpdateState(prevState === 'downloaded' ? 'downloaded' : 'error')
+      if (prevState !== 'downloaded') scheduleUpdateRetry()
     })
 }
 

@@ -259,6 +259,24 @@ circular.self = circular
   check('退出中不再发起检查', ctx.updateState === 'latest' && ctx.updateTrayItem().label.indexOf('正在') !== 0)
 }
 
+// ── C2. 失败重试（2026-12-06：首查撞网络抖动后不必等 4 小时）──
+{
+  const { ctx, updater } = makeCtx()
+  ctx.appUpdater = updater
+  ctx.setupAppUpdater(updater)
+  const before = new Set(timers.keys())
+  updater.checkError = new Error('net down')
+  ctx.runUpdateCheck(false)
+  await flush()
+  // 只认这轮新增的定时器（timers 是全局共享的，前面用例还留着 init 的周期定时器）
+  const retry = [...timers.entries()].filter(([id]) => !before.has(id)).map(([, t]) => t).find((t) => !t.interval)
+  check('首查失败：安排一次 10 分钟重试', ctx.updateState === 'error' && !!retry && retry.due - now === 10 * 60 * 1000)
+  updater.checkError = null
+  updater.checkResult = { isUpdateAvailable: false }
+  await advance(10 * 60 * 1000)
+  check('10 分钟后自动重试成功：latest 且只补一次', ctx.updateState === 'latest' && updater.calls.check === 2)
+}
+
 // ── D. 下载进度与下载完成 ──
 {
   const { ctx, log, updater } = makeCtx()
