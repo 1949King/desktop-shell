@@ -39,8 +39,21 @@ const ClipboardItem = require('electron').ClipboardItem
 const desktopService = require('./desktopService')
 const shellMode = require('./shellMode')
 
-// 这台机器上 Chromium 沙箱会导致启动失败，必须在 Chromium 初始化前关掉
-try { app.commandLine.appendSwitch('no-sandbox') } catch {}
+// 沙箱按需关闭：默认保留 Chromium 沙箱（渲染层跑在受限进程里），只有显式带 --no-sandbox
+// 或 DESKSHELL_NO_SANDBOX=1 进来时才关。这台机器上 Chromium 沙箱会导致启动失败，所以
+// 开机自启 / 看护 / 安装器快捷方式 / 提权重启（见 autostartCommand、make-watchdog.js、
+// make-installer.js、relance）都继续带 --no-sandbox，本机行为不变；漏带时也只是退回旧行为。
+const NO_SANDBOX_WANTED = (() => {
+  try {
+    if (String(process.env.DESKSHELL_NO_SANDBOX || '') === '1') return true
+    return process.argv.some((a) => a === '--no-sandbox' || a.startsWith('--no-sandbox='))
+  } catch {
+    return false
+  }
+})()
+if (NO_SANDBOX_WANTED) {
+  try { app.commandLine.appendSwitch('no-sandbox') } catch {}
+}
 
 let Solar = null
 try {
@@ -285,6 +298,8 @@ desktopService.init({ appRoot: ROOT, dataDir: DATA_DIR, log: bootLog, onDegraded
 const SHOT_MODE = process.argv.includes('--screenshot')
 // 全面自检：启动后跑一遍 UI 探针（图标 / Dock / 五个面板 / 流体云 / 命中测试）并退出，供回归使用
 const PROBE_MODE = process.argv.includes('--probe')
+// 帧时间基准：测空闲 / 面板动画 / 岛展开三段的 p50 / p95 / max，回答「这台机器跑不跑得动高刷」
+const BENCH_MODE = process.argv.includes('--bench')
 const IS_DEV = process.argv.includes('--dev')
 
 // ── 壁纸设置（持久化）────────────────────────────────────────────────
@@ -304,10 +319,15 @@ function loadSettings() {
 
 function saveSettings(patch) {
   const next = { ...loadSettings(), ...patch }
+  // 原子写：先写临时文件再 rename，避免进程中断/掉电留下半截 settings.json
   try {
     fs.mkdirSync(path.dirname(settingsFile()), { recursive: true })
-    fs.writeFileSync(settingsFile(), JSON.stringify(next, null, 2), 'utf8')
-  } catch {}
+    const tmp = settingsFile() + '.tmp'
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+    fs.renameSync(tmp, settingsFile())
+  } catch {
+    try { fs.rmSync(settingsFile() + '.tmp', { force: true }) } catch {}
+  }
   return next
 }
 
@@ -401,6 +421,31 @@ function saveRecentApps(list) {
   } catch {}
 }
 
+/** 最近使用有变化时广播给所有壳窗口：Dock / 抽屉可立即重画，
+ *  不必等下次启动才看到刚打开的应用（桌面图标启动不走渲染层 launch()）。 */
+function broadcastRecentChanged() {
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (!w.isDestroyed()) { try { w.webContents.send('shell:recentChanged') } catch {} }
+  }
+}
+
+/** 统一记录「最近使用」：桌面图标、文件面板、命令启动最终都经过 shell:launch，
+ *  只靠渲染层 launch() 记录的话，从桌面图标打开的入口不会写入，Dock 最近区就一直是空的。
+ *  只收可执行程序 / 快捷方式，文档和文件夹仍归「最近打开的文件」。 */
+async function recordRecentApp(filePath) {
+  try {
+    const ext = path.extname(filePath).toLowerCase()
+    if (!['.exe', '.lnk', '.appref-ms', '.url'].includes(ext)) return
+    const name = path.basename(filePath).replace(/\.(exe|lnk|appref-ms|url)$/i, '')
+    let icon = ''
+    try { icon = await iconFor(filePath) } catch {}
+    const list = loadRecentApps().filter((x) => x.path !== filePath)
+    list.unshift({ name, path: filePath, icon: icon || '', at: Date.now() })
+    saveRecentApps(list)
+    broadcastRecentChanged()
+  } catch {}
+}
+
 // 壳体自身不应出现在应用列表 / 桌面图标里
 // 安装器会在开始菜单与桌面各建一个「桌面外壳」快捷方式，点开只是唤回本壳
 const SELF_SHORTCUT = /^(桌面外壳|desktopshell|win-desktop-shell)(\s*[-–—]\s*(快捷方式|shortcut))?$/i
@@ -445,12 +490,17 @@ function readDesktopItems() {
       const key = e.name.toLowerCase()
       if (seen.has(key)) continue
       seen.add(key)
+      // size / mtime 供桌面右键「排序方式」使用（按大小 / 修改日期）
+      let st = null
+      try { st = fs.statSync(full) } catch {}
       items.push({
         name: e.name.replace(/\.[^.]+$/, ''),
         fullName: e.name,
         path: full,
         isDir: e.isDirectory(),
         ext: e.isDirectory() ? '' : path.extname(e.name).toLowerCase(),
+        size: st ? st.size : 0,
+        mtime: st ? st.mtimeMs : 0,
       })
     }
   }
@@ -459,13 +509,17 @@ function readDesktopItems() {
     if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
     return a.name.localeCompare(b.name, 'zh-Hans-CN')
   })
-  return items.slice(0, 60)
+  // 不在扫描阶段截断：分类卡片与「查看全部」面板需要完整数量。
+  // 图标只预提取前 60 个，其余由文件面板按需加载，避免启动时批量提取拖慢。
+  return items
 }
 
+const DESKTOP_ICON_EAGER = 60
 async function readDesktopItemsWithIcons() {
   const items = readDesktopItems()
+  const eager = items.slice(0, DESKTOP_ICON_EAGER)
   // 快捷方式需经 iconFor 解析真实图标（IconLocation 优先），直提 .lnk 只会拿到默认白页
-  const icons = await mapLimit(items, 8, (item) => iconFor(item.path))
+  const icons = await mapLimit(eager, 8, (item) => iconFor(item.path))
   items.forEach((item, i) => { item.icon = icons[i] || '' })
   return items
 }
@@ -698,6 +752,9 @@ let lastEmbedRelaunchAt = 0
 let fgWatcher = null
 let fgWatcherBuf = ''
 let fgWatcherStopped = false
+// 上一次前台窗口标识（有句柄用句柄，PowerShell 回退监听只有类名）。
+// 面板开着时用它判断「是不是换成了别的应用」——对齐 OpenHarmony START_ABILITY_EVENT 收起面板。
+let lastFgKey = ''
 let lastForegroundClass = ''
 // 只有 Progman / WorkerW 代表「桌面被显示」。
 // Shell_TrayWnd 是任务栏：点击任务栏时它也会成为前台窗口，绝不能当成显示桌面，
@@ -748,12 +805,36 @@ function isShellForeground(hwnd) {
   return win.isFocused()
 }
 
+/** 第三方应用切到前台时收起面板。
+ *  对齐 OpenHarmony systemui：控制中心 / 通知面板都订阅 START_ABILITY_EVENT → hideWindow()，
+ *  应用一启动面板就退场。桌面壳里全屏应用之上唤出面板用的是「不抢焦点」显示，win 收不到 blur，
+ *  所以不能只靠 blur 兜底，必须看前台窗口是否换成了别的应用。 */
+function maybeClosePanelOnAppSwitch(cls, hwnd) {
+  const key = (typeof hwnd === 'number' && hwnd > 0) ? 'h' + hwnd : 'c' + cls
+  if (key === lastFgKey) return
+  lastFgKey = key
+  if (!panelOpen || quitting || dragOutActive) return
+  // 应用态浮层（不抢焦点打开）：前台本来就是应用，任何前台抖动都不该把面板收走，
+  // 否则最大化/全屏应用上刚拉下来的控制中心会在 1~3 秒后被误关。
+  // 这种面板只由用户主动关闭（点遮罩 / 上滑 / 再点一次入口）。
+  if (!panelFocusWanted) return
+  // 前台是壳自己：面板刚被点击、或主壳被激活，都不算应用切换
+  if (isShellForeground(hwnd)) return
+  // 桌面窗口（Progman / WorkerW）不算第三方应用，面板收起交给遮罩点击 / blur 处理
+  if (DESKTOP_PEEK_CLASSES.includes(cls)) return
+  closeShellPanel('foreground changed to ' + cls)
+}
+
 // ── 全屏休眠：前台应用整屏盖住壳所在的显示器（全屏游戏 / 视频）时，让渲染层停掉轮询与动画 ──
 // 灵动岛 / 挂件都是壳窗口的一部分，被盖住时本来就看不见，这里省的是后台开销。
 // 判定由助手完成并随前台事件给出：info.fs = 前台窗口整屏盖住自己所在的显示器，
 // info.sameMon = 它和壳在同一块显示器（助手坐标系被 DPI 虚拟化过，矩形不能拿到这里比）。
 // 桌面窗口（Progman / WorkerW）自身就是整屏的，必须排除，否则一回桌面就休眠。
 let shellSleeping = false
+// 当前前台是否是第三方应用（不是壳、也不是桌面）。手势唤出面板时用它决定要不要抢焦点：
+// 桌面态照常聚焦（可键盘操作），应用态不抢焦点，否则面板会和应用来回抢前台，1~2 秒后又被
+// maybeClosePanelOnAppSwitch 判成「应用切前台」而自动收起（最大化窗口上实测必现）。
+let foregroundIsApp = false
 function updateFullscreenSleep(cls, hwnd, info) {
   const covered = !!(info && info.fs && info.sameMon && !DESKTOP_PEEK_CLASSES.includes(cls) && !isShellForeground(hwnd))
   if (covered === shellSleeping) return
@@ -788,6 +869,10 @@ function handleForegroundClass(cls, hwnd, info) {
   if (dragOutActive) return
   if (quitting) return
   updateFullscreenSleep(cls, hwnd, info)
+  // 桌面窗口 / 壳自己都不算「正在用应用」：这次手势唤面板可以照常拿焦点
+  foregroundIsApp = !DESKTOP_PEEK_CLASSES.includes(cls) && !isShellForeground(hwnd)
+  // 面板开着时应用切前台 → 收起面板（OpenHarmony START_ABILITY_EVENT 语义）
+  maybeClosePanelOnAppSwitch(cls, hwnd)
   // 崩溃兜底态：壳是主动退回后台的，前台窗口变化（包括桌面窗口）不能再触发任何抬升 / 重建
   if (nativeFallbackActive) return
   // 前台是壳自己（repairShellSurface 的 restore() 会激活壳）→ 属自激变化，不参与 peek 判定。
@@ -946,8 +1031,15 @@ function startForegroundWatcher() {
       // 前台窗口变了 → 壳与应用的上下关系可能变了，重新判一次「只留流体云」模式
       refreshShellAbove()
     }, shellHwndForHelper(), handleGestureEvent, (ev) => {
-      // 跟手进度只给主壳渲染层（岛不需要），全屏休眠时渲染层自己会忽略
+      // 跟手进度：主壳面板 + 流体云岛（岛内做下拉跟手）
       try { if (win && !win.isDestroyed()) win.webContents.send('shell:gestureProgress', ev) } catch {}
+      try {
+        if (ev && ev.zone === 'cloud') {
+          // begin 时先预热显示岛，避免第一帧跟手还没有窗口
+          if (ev.phase === 'begin' && !islandSuppressed) showIsland(false)
+          if (island && !island.isDestroyed()) island.webContents.send('shell:gestureProgress', ev)
+        }
+      } catch {}
     })
     bootLog('fgwatch: subscribed via helper')
     // helper 订阅迟迟没有首帧时回退 PowerShell，保证「显示桌面」识别不失效
@@ -1326,6 +1418,26 @@ async function setTaskbarHidden(hide) {
 const WINDOW_BLACKLIST = /^(Program Manager|Microsoft Text Input Application|NVIDIA GeForce Overlay|Windows Input Experience|桌面外壳)/i
 
 async function listWindows() {
+  // 首选常驻助手（毫秒级）：PowerShell 路径每次都要启动进程 + Add-Type 编译，实测约 500ms
+  if (desktopService.isEnabled()) {
+    try {
+      const res = await desktopService.callAction('windows:list')
+      if (res && Array.isArray(res.list)) {
+        return res.list
+          .filter((w) => w && w.title && !WINDOW_BLACKLIST.test(w.title))
+          .filter((w) => w.pid !== process.pid)
+          .slice(0, 16)
+          .map((w) => ({
+            h: String(w.h),
+            title: w.title,
+            pid: w.pid,
+            exe: String(w.exe || '').toLowerCase(),
+            active: false,
+            min: !!w.min,
+          }))
+      }
+    } catch {}
+  }
   const outFile = path.join(DATA_DIR, 'windows.json')
   try { fs.rmSync(outFile, { force: true }) } catch {}
   await runShellCtl(['-Action', 'list', '-Out', outFile])
@@ -1337,7 +1449,7 @@ async function listWindows() {
       .filter((w) => w && w.title && !WINDOW_BLACKLIST.test(w.title))
       .filter((w) => w.pid !== process.pid)
       .slice(0, 16)
-      .map((w) => ({ h: String(w.h), title: w.title, pid: w.pid, exe: String(w.exe || '').toLowerCase() }))
+      .map((w) => ({ h: String(w.h), title: w.title, pid: w.pid, exe: String(w.exe || '').toLowerCase(), active: !!w.active, min: !!w.min }))
   } catch {
     return []
   }
@@ -1732,6 +1844,38 @@ function readIconCache(key) {
 }
 
 /** 校验后原子写入图标缓存，避免进程中断留下半写文件。 */
+let iconCacheWrites = 0
+/** 图标缓存清理：超过总大小或文件数时按写入时间淘汰最旧的缓存；缺失只会触发重新提取。 */
+function pruneIconCache(maxBytes = 64 * 1024 * 1024, maxFiles = 2500) {
+  try {
+    const dir = iconCacheDir()
+    const entries = []
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith('.png')) continue
+      const p = path.join(dir, name)
+      try {
+        const st = fs.statSync(p)
+        entries.push({ p, size: st.size, at: st.mtimeMs })
+      } catch {}
+    }
+    if (!entries.length) return
+    const total = entries.reduce((n, e) => n + e.size, 0)
+    if (total <= maxBytes && entries.length <= maxFiles) return
+    entries.sort((a, b) => a.at - b.at)
+    let bytes = total
+    let count = entries.length
+    for (const e of entries) {
+      if (bytes <= maxBytes && count <= maxFiles) break
+      try {
+        fs.rmSync(e.p, { force: true })
+        bytes -= e.size
+        count--
+      } catch {}
+    }
+    bootLog('icon cache: pruned to ' + count + ' files / ' + Math.round(bytes / 1024) + ' KB')
+  } catch {}
+}
+
 function writeIconCache(key, png) {
   const cacheFile = path.join(iconCacheDir(), key + '.png')
   const tempFile = cacheFile + '.tmp'
@@ -1749,6 +1893,7 @@ function writeIconCache(key, png) {
       fs.rmSync(cacheFile, { force: true })
       fs.renameSync(tempFile, cacheFile)
     }
+    if (++iconCacheWrites % 40 === 0) pruneIconCache()
     return true
   } catch {
     try { fs.rmSync(tempFile, { force: true }) } catch {}
@@ -1872,8 +2017,26 @@ async function collectApps() {
     const py = [...item.name]
       .map((ch) => (isCjk(ch) ? (pyMap[ch] || '') : /[a-z0-9]/i.test(ch) ? ch.toLowerCase() : ''))
       .join('')
-    return { id: item.path, name: item.name, path: item.path, icon: icons[i] || '', category: cat.id, py }
+    return {
+      id: item.path, name: item.name, path: item.path, icon: icons[i] || '',
+      category: cat.id, py,
+      // 快捷方式解析出的真实 exe 名：Dock 用它显示「运行中」状态（.lnk 名对不上窗口进程名）
+      exe: shortcutExeName(item.path),
+    }
   })
+}
+
+/** 快捷方式 / 可执行文件 → 真实进程名（小写，不含扩展名）；解析失败返回空串 */
+function shortcutExeName(p) {
+  const ext = path.extname(p).toLowerCase()
+  if (ext === '.exe') return path.basename(p, path.extname(p)).toLowerCase()
+  if (ext !== '.lnk') return ''
+  try {
+    const target = shell.readShortcutLink(p).target || ''
+    return target ? path.basename(target, path.extname(target)).toLowerCase() : ''
+  } catch {
+    return ''
+  }
 }
 
 // ── 系统壁纸 ────────────────────────────────────────────────────────────
@@ -2089,6 +2252,9 @@ function createWindow() {
     movable: false,
     skipTaskbar: true,
     hasShadow: false,
+    // 无边框窗口默认仍带 WS_THICKFRAME，DWM 会按窗口矩形描一圈直角阴影/边框，
+    // 透明壳铺满屏时会在屏幕四边留下一条灰线；关掉厚边框即可彻底去掉。
+    thickFrame: false,
     transparent: true,
     backgroundColor: '#00000000',
     webPreferences: {
@@ -2205,6 +2371,8 @@ const CLIP_MAX_ITEMS = 100
 const CLIP_MAX_TEXT = 20000
 const CLIP_MAX_IMAGE_BYTES = 8 * 1024 * 1024
 const CLIP_MAX_CACHE_BYTES = 50 * 1024 * 1024
+// 置顶图片不参与普通淘汰，单独设预算，避免无限占盘
+const CLIP_MAX_PINNED_BYTES = 128 * 1024 * 1024
 const clip = { items: [], seq: -1, lastText: null, saveTimer: 0, busy: false }
 let clipPollTimer = 0
 
@@ -2216,10 +2384,21 @@ function loadClipboardHistory() {
   try {
     const raw = JSON.parse(fs.readFileSync(clipFile(), 'utf8'))
     clip.items = Array.isArray(raw)
-      ? raw.filter((x) => x && x.id && (x.kind === 'text' ? typeof x.text === 'string' : typeof x.file === 'string'))
+      ? raw.filter((x) => {
+        if (!x || !x.id) return false
+        if (x.kind === 'text') return typeof x.text === 'string'
+        if (x.kind === 'image') return typeof x.file === 'string' && !!x.file
+        if (x.kind === 'file') {
+          // 兼容旧数据：只有 paths 没有 path 时取第一条
+          if (!x.path && Array.isArray(x.paths) && x.paths[0]) x.path = x.paths[0]
+          return typeof x.path === 'string' && !!x.path
+        }
+        return false
+      })
       : []
   } catch { clip.items = [] }
-  clip.items = clip.items.filter((x) => x.kind === 'text' || fs.existsSync(x.file))
+  // 图片缓存文件被清掉才丢弃；文件条目保留（路径失效由拖出/复制时提示，不能整条吞掉）
+  clip.items = clip.items.filter((x) => x.kind === 'text' || x.kind === 'file' || fs.existsSync(x.file))
   clipEnforceLimits()
 }
 
@@ -2249,7 +2428,9 @@ function clipEnforceLimits() {
     if (!clip.items[i].pinned) evict(clip.items[i])
   }
   for (let i = clip.items.length - 1; i >= 0 && imageBytes > CLIP_MAX_CACHE_BYTES; i--) {
-    if (!clip.items[i].pinned) evict(clip.items[i])
+    const it = clip.items[i]
+    // 只淘汰图片项：删文本不会减少图片缓存体积，反而误删用户内容
+    if (it && it.kind === 'image' && !it.pinned) evict(it)
   }
 }
 
@@ -2408,6 +2589,11 @@ function stationMigrateShelf() {
 
 // 面板打开时临时置顶，关闭后回到普通层级
 let panelOpen = false
+// 当前打开的面板名：用于手势/托盘切换面板时先关闭旧面板（互斥）
+let openPanelName = ''
+// 本次面板是否需要在打开时拿焦点。应用态唤出时保持 false，
+// 渲染层回报 layer:panelOpen 时不能再按 shellSleeping 重新抢一次焦点。
+let panelFocusWanted = true
 
 function sendToBottom() {
   // 保留接口：当前实现为“取消置顶”，避免窗口掉到桌面层之下而消失
@@ -2456,6 +2642,8 @@ function raiseForPanel(opts = {}) {
   commitShellLayer('zorder', 'top')
   if (takeFocus && !win.isFocused()) win.focus()
   refreshShellAbove()
+  // 顶部同一侧：面板抬起后把仍可见的岛重新抬到最上层，避免控制中心遮罩压住实况窗
+  keepIslandAboveShell()
 }
 
 function dropFromPanel() {
@@ -2650,6 +2838,7 @@ function commitShellLayer(event, value) {
       break
     case 'panel':
       panelOpen = !!value
+      if (!panelOpen) openPanelName = ''
       // 穿透仍由随后的 refreshShellAbove 关掉（要等这次层级查询回来），避免和原来的时序分叉
       break
     case 'dragout':
@@ -2823,9 +3012,16 @@ function handleGestureEvent(zone) {
   if (!['shade', 'drawer', 'niagara', 'clip', 'cloud'].includes(zone)) return
   // 流体云统一由独立岛窗口承载：桌面态 / 全屏态都是同一朵云，不再抬整壳、不抢焦点
   if (zone === 'cloud') {
-    bootLog('gesture: cloud → island')
-    summonIsland()
-    return
+    // 优先级：先看云里有什么。空态（idle）时中段下拉回退到控制中心，避免唤出一朵空云
+    if (islandCloudState === 'idle') {
+      bootLog('gesture: cloud empty → shade')
+      zone = 'shade'
+    } else {
+      bootLog('gesture: cloud → island')
+      // 岛与控制中心在顶部同一侧，允许同时存在：不再为了唤岛去收起控制中心
+      summonIsland()
+      return
+    }
   }
   // 全屏休眠只应暂停动画，不应让手势落空：先唤醒渲染层，否则面板动画仍处于 paused（阶段 0.2）
   const fromSleep = shellSleeping
@@ -2834,8 +3030,10 @@ function handleGestureEvent(zone) {
     try { if (win && !win.isDestroyed()) win.webContents.send('shell:sleep', false) } catch {}
   }
   bootLog('gesture: ' + zone + (fromSleep ? ' (wake from fullscreen sleep)' : ''))
-  // 全屏应用之上唤出：不抢前台（视频不暂停、游戏不失焦）；普通桌面照常聚焦，键盘 Esc / 输入可用
-  openShellPanel(zone, { focus: !fromSleep })
+  // 应用正在前台时（含最大化/全屏窗口）不抢焦点：否则面板和应用互抢前台，面板会被
+  // 「应用切前台」逻辑立刻收起；桌面态保持聚焦，键盘 Esc / 搜索仍可用
+  const overApp = fromSleep || foregroundIsApp
+  openShellPanel(zone, { focus: !overApp })
 }
 
 function toggleDesktop() {
@@ -2943,11 +3141,36 @@ function buildTrayMenu() {
   ]
 }
 
+/** 主进程侧收起面板：通知渲染层走原有的收起动画（panel:dismiss），
+ *  渲染层正常会回 layer:panelClose；超时未回则主进程兜底复位层级，避免面板状态卡死。
+ *  不复用 panel:close：那个通道被 openShellPanel 的互斥流程用过，混在一起会和随后的抬起抢层级。 */
+function closeShellPanel(reason) {
+  if (!win || win.isDestroyed()) return
+  if (!panelOpen && !openPanelName) return
+  const name = openPanelName
+  bootLog('dismiss panel: ' + (reason || 'manual'))
+  try { win.webContents.send('panel:dismiss') } catch {}
+  setTimeout(() => {
+    if (!panelOpen) return
+    if (name && openPanelName && openPanelName !== name) return // 期间换了别的面板，不误关
+    bootLog('dismiss panel: renderer no ack, force drop')
+    commitShellLayer('panel', false)
+    dropFromPanel()
+  }, 400)
+}
+
 /** 托盘 / 外部请求打开壳内某个面板：先确保壳可见再通知渲染层（与手势入口 applyGesture 同一路径） */
 function openShellPanel(name, opts = {}) {
   if (!win || win.isDestroyed()) return false
+  // 面板互斥：已打开其它面板时先关掉，避免两套面板状态并存
+  // （与 OpenHarmony windowPolicy 的显隐互斥同义）
+  if (panelOpen && openPanelName && openPanelName !== name) {
+    try { win.webContents.send('panel:close') } catch {}
+  }
   shellHiddenByUser = false
+  panelFocusWanted = opts.focus !== false
   raiseForPanel(opts)
+  openPanelName = name
   win.webContents.send('panel:open', name)
   return true
 }
@@ -3445,6 +3668,9 @@ const ISLAND_BASE_W = 320
 const ISLAND_BASE_H = 52
 let island = null
 let islandHostReady = false
+// 岛当前是否有内容（media / notify / task / reply…）。空态 idle 时，顶部中段手势
+// 按「先云后控制中心」的优先级回退到控制中心，避免唤出一朵什么都没显示的云。
+let islandCloudState = ''
 // 多屏（阶段 4）：岛跟随「光标所在显示器」；显示器插拔后回落到主屏
 let islandDisplay = null
 
@@ -3464,6 +3690,22 @@ function islandRectFor(w, h) {
   return { x: Math.round(area.x + (area.width - W) / 2), y: area.y + 6, width: W, height: H }
 }
 
+/** 顶部同一侧：实况窗（岛）必须保持在控制中心之上。
+ *  控制中心是顶部抽屉（#shade），和顶部中间的岛在同一侧；两者要能同时看见、同时点击。
+ *  win 与 island 同为 screen-saver 级置顶，谁最后 SetWindowPos 谁在上面，
+ *  所以面板抬起后要把仍然可见的岛再抬一次，避免抽屉把岛压到遮罩下面。 */
+function keepIslandAboveShell() {
+  if (!island || island.isDestroyed() || !island.isVisible()) return
+  if (!panelOpen) return
+  try { island.setAlwaysOnTop(true, 'screen-saver') } catch {}
+}
+
+/** 岛的置顶状态唯一写入点：避免多处直接 setAlwaysOnTop 造成层级漂移。 */
+function applyIslandZOrder(top) {
+  if (!island || island.isDestroyed()) return
+  try { island.setAlwaysOnTop(!!top, 'screen-saver') } catch {}
+}
+
 function createIslandWindow() {
   if (island && !island.isDestroyed()) return island
   const r = islandRectFor(ISLAND_BASE_W, ISLAND_BASE_H)
@@ -3478,6 +3720,9 @@ function createIslandWindow() {
     fullscreenable: false,
     skipTaskbar: true,
     hasShadow: false,
+    // 岛是「透明大窗口 + 内部小胶囊」：保留 WS_THICKFRAME 时 DWM 按整块窗口矩形画阴影，
+    // 看起来就是胶囊四周出现一圈直角阴影。关厚边框后阴影只由 CSS 跟随圆角绘制。
+    thickFrame: false,
     alwaysOnTop: true,
     focusable: false, // 关键：唤出时不激活、不抢前台
     show: false,
@@ -3485,9 +3730,11 @@ function createIslandWindow() {
       preload: path.join(ROOT, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      // 岛不可聚焦且会被隐藏，默认节流会把 rAF / 80ms 尺寸轮询降频，动画变卡
+      backgroundThrottling: false,
     },
   })
-  island.setAlwaysOnTop(true, 'screen-saver')
+  applyIslandZOrder(true)
   // 复用主壳页面：?island=1 时渲染层只跑「云」那部分（阶段 1b）
   island.loadFile(path.join(ROOT, 'renderer', 'index.html'), { query: { island: '1' } })
   island.on('closed', () => { island = null; islandHostReady = false })
@@ -3507,7 +3754,9 @@ function showIsland(open = true) {
   const w = createIslandWindow()
   if (!w || w.isDestroyed()) return false
   try {
-    w.setAlwaysOnTop(true, 'screen-saver')
+    applyIslandZOrder(true)
+    // 上次动画若停在穿透态，唤出时必须恢复可点，避免整块点不到
+    w.setIgnoreMouseEvents(false)
     // 每次唤出都重新对齐到当前显示器（插拔 / 光标换屏后不会留在旧屏）
     const b = w.getBounds()
     const r = islandRectFor(b.width, b.height)
@@ -3524,6 +3773,8 @@ function showIsland(open = true) {
 
 function hideIsland(reason) {
   if (!island || island.isDestroyed()) return
+  // 隐藏时一并复位穿透：动画中途被隐藏也不会留下“点不到”的窗口
+  try { island.setIgnoreMouseEvents(false) } catch {}
   try { island.hide() } catch {}
   bootLog('island: hidden' + (reason ? ' (' + reason + ')' : ''))
 }
@@ -3756,6 +4007,59 @@ function discoverCustomWidgets() {
   }
   out.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
   return out
+}
+
+/** 在指定窗口里采样 ms 毫秒的 rAF 帧间隔，返回 {n, p50, p95, max}（毫秒） */
+async function benchSample(webContents, ms) {
+  const script = `new Promise((res) => {
+    const out = []
+    let last = performance.now()
+    const t0 = last
+    const step = (now) => {
+      out.push(now - last)
+      last = now
+      if (now - t0 < ${ms}) { requestAnimationFrame(step); return }
+      out.shift()
+      out.sort((a, b) => a - b)
+      const q = (p) => out.length ? +out[Math.min(out.length - 1, Math.floor(out.length * p))].toFixed(2) : 0
+      res(JSON.stringify({ n: out.length, p50: q(0.5), p95: q(0.95), max: out.length ? +out[out.length - 1].toFixed(2) : 0 }))
+    }
+    requestAnimationFrame(step)
+  })`
+  const raw = await webContents.executeJavaScript(script, true)
+  return JSON.parse(raw)
+}
+
+/** 帧时间基准：空闲 → 面板展开动画 → 岛展开动画，各采样一段 */
+async function runBench() {
+  const out = { ok: true }
+  try {
+    out.display = {
+      displays: screen.getAllDisplays().length,
+      primary: screen.getPrimaryDisplay().bounds,
+      scaleFactor: screen.getPrimaryDisplay().scaleFactor,
+    }
+    out.viewport = JSON.parse(await win.webContents.executeJavaScript(
+      'JSON.stringify({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio })', true))
+    out.idle = await benchSample(win.webContents, 2000)
+    await win.webContents.executeJavaScript("try { panel.open('shade') } catch (e) {}", true)
+    out.panelOpen = await benchSample(win.webContents, 1200)
+    await win.webContents.executeJavaScript("try { panel.close(true) } catch (e) {}", true)
+    await new Promise((r) => setTimeout(r, 400))
+    // 云已在独立岛窗口：展开岛再采样一次
+    islandDisplay = islandTargetDisplay()
+    showIsland(true)
+    if (island && !island.isDestroyed()) {
+      await new Promise((r) => setTimeout(r, 800))
+      out.island = await benchSample(island.webContents, 1200)
+      hideIsland('bench')
+    }
+  } catch (e) {
+    out.ok = false
+    out.error = String((e && e.message) || e)
+  }
+  console.log('BENCH ' + JSON.stringify(out))
+  setTimeout(() => app.quit(), 300)
 }
 
 async function probeFeatureReport() {
@@ -4203,7 +4507,8 @@ app.whenReady().then(async () => {
   globalShortcut.register('Alt+Space', () => {
     if (!win || win.isDestroyed()) return
     commitShellLayer('panel', true)
-    raiseForPanel()
+    // 全屏应用之上唤出面板不抢前台，避免游戏/视频失焦
+    raiseForPanel({ focus: !shellSleeping })
     win.webContents.send('palette:open')
   })
 
@@ -4211,7 +4516,7 @@ app.whenReady().then(async () => {
   globalShortcut.register('Alt+V', () => {
     if (!win || win.isDestroyed() || nativeFallbackActive) return
     commitShellLayer('panel', true)
-    raiseForPanel()
+    raiseForPanel({ focus: !shellSleeping })
     win.webContents.send('clip:open')
   })
 
@@ -4284,6 +4589,17 @@ app.whenReady().then(async () => {
     return { ok: true, url }
   })
 
+  // 文件夹封面（V5.5）：只选图并返回 file:// 地址，不改壁纸设置
+  ipcMain.handle('folder:pickCover', async () => {
+    const res = await dialog.showOpenDialog(win, {
+      title: '选择文件夹封面',
+      properties: ['openFile'],
+      filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif'] }],
+    })
+    if (res.canceled || !res.filePaths.length) return { ok: false }
+    return { ok: true, url: toFileUrl(res.filePaths[0]) }
+  })
+
   ipcMain.handle('wall:pickFolder', async () => {
     const res = await dialog.showOpenDialog(win, {
       title: '选择壁纸文件夹（自动轮播）',
@@ -4310,13 +4626,34 @@ app.whenReady().then(async () => {
   })
 
   // ── 桌面文件操作（右键菜单）───────────────────────────────────
+  // 桌面域校验：重命名 / 回收站只允许动桌面目录里的东西（与 readDesktopItems 取同样的两个桌面目录）。
+  // 渲染层一旦被注入，不能借主进程去改、删系统别处的文件；先 resolve 再比对，挡住 ..\ 越界。
+  function isUnderDesktop(filePath) {
+    if (typeof filePath !== 'string' || !filePath) return false
+    let resolved = ''
+    try { resolved = path.resolve(filePath) } catch { return false }
+    const roots = [
+      path.join(process.env.USERPROFILE || '', 'Desktop'),
+      path.join(process.env.PUBLIC || 'C:\\Users\\Public', 'Desktop'),
+    ]
+    return roots.some((root) => {
+      const rel = path.relative(path.resolve(root), resolved)
+      return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)
+    })
+  }
+
   ipcMain.handle('fs:rename', (_e, filePath, newName) => {
     try {
       if (typeof filePath !== 'string' || typeof newName !== 'string' || !newName.trim()) {
         return { ok: false, error: '名称无效' }
       }
+      const name = newName.trim()
+      // 新名字只能是纯文件名：带路径分隔符或 .. 会让目标跳出桌面目录
+      if (/[\\/]/.test(name) || name === '.' || name === '..') return { ok: false, error: '名称不能包含路径分隔符' }
+      if (!isUnderDesktop(filePath)) return { ok: false, error: '只能重命名桌面上的文件' }
       const dir = path.dirname(filePath)
-      const target = path.join(dir, newName.trim())
+      const target = path.join(dir, name)
+      if (!isUnderDesktop(target)) return { ok: false, error: '只能重命名桌面上的文件' }
       if (fs.existsSync(target)) return { ok: false, error: '已存在同名文件' }
       fs.renameSync(filePath, target)
       return { ok: true, path: target }
@@ -4327,6 +4664,7 @@ app.whenReady().then(async () => {
 
   ipcMain.handle('fs:trash', async (_e, filePath) => {
     try {
+      if (!isUnderDesktop(filePath)) return { ok: false, error: '只能删除桌面上的文件' }
       await shell.trashItem(filePath)
       return { ok: true }
     } catch (e) {
@@ -4373,6 +4711,108 @@ app.whenReady().then(async () => {
     }
   })
 
+  // 桌面新建文本文档（右键「新建」）：名称与资源管理器一致，wx 标志避免并发覆盖
+  ipcMain.handle('desktop:newTextFile', () => {
+    try {
+      if (!process.env.USERPROFILE) return { ok: false, error: '找不到用户目录' }
+      const dir = path.join(process.env.USERPROFILE, 'Desktop')
+      if (!fs.existsSync(dir)) return { ok: false, error: '桌面目录不存在' }
+      for (let i = 1; i < 10000; i++) {
+        const name = i === 1 ? '新建文本文档.txt' : `新建文本文档 (${i}).txt`
+        const target = path.join(dir, name)
+        try {
+          fs.writeFileSync(target, '', { flag: 'wx' })
+          return { ok: true, path: target }
+        } catch (e) {
+          if (e && e.code === 'EEXIST') continue
+          throw e
+        }
+      }
+      return { ok: false, error: '无法生成不重名的文件名' }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) }
+    }
+  })
+
+  // 桌面粘贴（右键「粘贴」）：把剪贴板里的文件 / 文件夹复制到用户桌面，重名自动加 (2)
+  ipcMain.handle('desktop:paste', async () => {
+    try {
+      if (!process.env.USERPROFILE) return { ok: false, error: '找不到用户目录' }
+      const dir = path.join(process.env.USERPROFILE, 'Desktop')
+      if (!fs.existsSync(dir)) return { ok: false, error: '桌面目录不存在' }
+      // 读剪贴板文件列表，同时读「Preferred DropEffect」：2 = 剪切（应移动），否则复制。
+      // 与资源管理器一致：Explorer 里 Ctrl+X 的条目粘到桌面是移动，Ctrl+C 是复制。
+      const script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
+        "Add-Type -AssemblyName System.Windows.Forms;" +
+        "$data=[System.Windows.Forms.Clipboard]::GetDataObject();" +
+        "$eff=0; try{$b=$data.GetData('Preferred DropEffect'); if($b -is [byte[]] -and $b.Length -gt 0){$eff=[int]$b[0]}}catch{};" +
+        "$items=@($data.GetData([System.Windows.Forms.DataFormats]::FileDrop) | Where-Object { $_ } | ForEach-Object { [string]$_ });" +
+        "if($items.Count -eq 0){'[]'}else{@{effect=$eff;items=$items} | ConvertTo-Json -Compress}"
+      const raw = await runPs(script)
+      let list = []
+      let effect = 0
+      try {
+        const parsed = JSON.parse(raw || '[]')
+        if (Array.isArray(parsed)) list = parsed
+        else { list = Array.isArray(parsed.items) ? parsed.items : [parsed.items]; effect = Number(parsed.effect) || 0 }
+      } catch {}
+      list = list.filter((p) => typeof p === 'string' && p)
+      if (!list.length) return { ok: false, error: '剪贴板里没有可粘贴的文件' }
+      const isMove = (effect & 2) === 2
+
+      let done = 0
+      const failed = []
+      for (const src of list) {
+        let isDir = false
+        try { isDir = fs.statSync(src).isDirectory() } catch { failed.push(path.basename(src)); continue }
+        const base = path.basename(src)
+        const ext = isDir ? '' : path.extname(base)
+        const stem = ext ? base.slice(0, -ext.length) : base
+        let target = ''
+        for (let i = 1; i < 10000; i++) {
+          const candidate = path.join(dir, i === 1 ? base : `${stem} (${i})${ext}`)
+          if (!fs.existsSync(candidate)) { target = candidate; break }
+        }
+        if (!target) { failed.push(base); continue }
+        try {
+          if (isMove) {
+            // 剪切：优先原子重命名（同盘），跨盘时退回「复制 + 删源」
+            try {
+              fs.renameSync(src, target)
+            } catch {
+              if (isDir) fs.cpSync(src, target, { recursive: true, errorOnExist: true, force: false })
+              else fs.copyFileSync(src, target)
+              fs.rmSync(src, { recursive: true, force: true })
+            }
+          } else if (isDir) fs.cpSync(src, target, { recursive: true, errorOnExist: true, force: false })
+          else fs.copyFileSync(src, target)
+          done++
+        } catch {
+          failed.push(base)
+        }
+      }
+      if (!done) return { ok: false, error: '粘贴失败：' + (failed[0] || '未知错误') }
+      return { ok: true, count: done, failed, moved: isMove }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) }
+    }
+  })
+
+  // 桌面「在终端中打开」：优先 Windows Terminal，没装则开 PowerShell
+  ipcMain.handle('desktop:openTerminal', () => {
+    try {
+      const dir = path.join(process.env.USERPROFILE || '', 'Desktop')
+      execFile('wt.exe', ['-d', dir], { windowsHide: true }, (err) => {
+        if (!err) return
+        execFile('powershell.exe', ['-NoExit', '-Command', `Set-Location -LiteralPath '${dir.replace(/'/g, "''")}'`],
+          { windowsHide: false }, () => {})
+      })
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) }
+    }
+  })
+
   // ── UWP / 商店应用 ───────────────────────────────────────────
   ipcMain.handle('shell:getUwp', async () => {
     const outFile = path.join(DATA_DIR, 'uwp.json')
@@ -4396,7 +4836,8 @@ app.whenReady().then(async () => {
   })
 
   ipcMain.handle('shell:launchUwp', async (_e, appId) => {
-    if (typeof appId !== 'string' || !/^[\w.+-]+!/.test(appId)) return { ok: false, error: 'bad id' }
+    // 整串白名单：包族名 ! 应用名，两段都只放行 [\w.+-]，挡住引号 / 空格 / 反引号等 PowerShell 注入字符
+    if (typeof appId !== 'string' || !/^[\w.+-]+![\w.+-]+$/.test(appId)) return { ok: false, error: 'bad id' }
     await runPs('Start-Process "shell:AppsFolder\\' + appId.replace(/"/g, '') + '"')
     setTimeout(() => {
       if (!win || win.isDestroyed()) return
@@ -4636,6 +5077,10 @@ app.whenReady().then(async () => {
     await runShellCtl(['-Action', 'activate', '-Hwnd', String(h)])
     return { ok: true }
   })
+  ipcMain.handle('windows:minimize', async (_e, h) => {
+    await runShellCtl(['-Action', 'minimize', '-Hwnd', String(h)])
+    return { ok: true }
+  })
   // Dock 悬停缩略图：用 desktopCapturer 抓一次窗口图（渲染层按 hwnd 缓存 20s，避免频繁抓）
   ipcMain.handle('windows:thumb', async (_e, hwnd) => {
     try {
@@ -4777,6 +5222,11 @@ app.whenReady().then(async () => {
   ipcMain.handle('clip:pin', (_e, id, pinned) => {
     const it = clip.items.find((x) => x.id === String(id || ''))
     if (!it) return { ok: false }
+    // 置顶图片不受普通淘汰约束，这里单独卡预算，超出直接拒绝
+    if (pinned && it.kind === 'image') {
+      const used = clip.items.reduce((n, x) => n + (x.pinned && x.kind === 'image' ? (x.size || 0) : 0), 0)
+      if (used + (it.size || 0) > CLIP_MAX_PINNED_BYTES) return { ok: false, error: 'pin-full' }
+    }
     it.pinned = !!pinned
     saveClipboardHistorySoon()
     return { ok: true }
@@ -4943,7 +5393,7 @@ app.whenReady().then(async () => {
       } finally {
         if (refocus) {
           try { island.setFocusable(false) } catch {}
-          try { island.setAlwaysOnTop(true, 'screen-saver') } catch {}
+          applyIslandZOrder(true)
         }
       }
       return
@@ -5151,6 +5601,193 @@ app.whenReady().then(async () => {
     }
   })
 
+  // ── Windows 原生右键菜单能力（2026-12-09）────────────────────────
+  // 桌面图标的右键菜单里补上资源管理器同款条目：复制 / 剪切、创建快捷方式、发送到、
+  // 打开方式、以管理员身份运行、固定到任务栏 / 开始屏幕、共享、压缩为 ZIP。
+  // 路径一律要求「存在的绝对路径」，PowerShell 参数走单引号转义，杜绝注入。
+  const psQuote = (s) => "'" + String(s).replace(/'/g, "''") + "'"
+  const isExistingAbs = (p) => typeof p === 'string' && path.isAbsolute(p) && !/[\r\n\0]/.test(p) && fs.existsSync(p)
+
+  // 复制 / 剪切到系统剪贴板（CF_HDROP）。cut=true 时写入 Preferred DropEffect=2，
+  // 资源管理器 / 本壳「粘贴」都会按「移动」处理。
+  ipcMain.handle('fs:copyToClipboard', async (_e, filePath, cut) => {
+    try {
+      if (!isExistingAbs(filePath)) return { ok: false, error: '文件不存在' }
+      const effect = cut ? 2 : 5 // 5 = 复制（与资源管理器一致），2 = 剪切
+      const script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
+        "Add-Type -AssemblyName System.Windows.Forms;" +
+        "$d=New-Object System.Windows.Forms.DataObject;" +
+        '$d.SetData([System.Windows.Forms.DataFormats]::FileDrop,[string[]]@(' + psQuote(filePath) + '));' +
+        "$d.SetData('Preferred DropEffect',[byte[]]@(" + effect + ",0,0,0));" +
+        "try{[System.Windows.Forms.Clipboard]::SetDataObject($d,$true);'ok'}catch{'fail'}"
+      const out = await runPs(script)
+      if (out !== 'ok') return { ok: false, error: '写入剪贴板失败' }
+      return { ok: true, cut: !!cut }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) }
+    }
+  })
+
+  // 在项目所在目录创建快捷方式（与资源管理器「创建快捷方式」一致，重名自动加 (2)）；
+  // dest 传 'desktop' 时放到用户桌面（桌面右键「新建 → 快捷方式」用）
+  ipcMain.handle('fs:createShortcut', async (_e, targetPath, dest) => {
+    try {
+      if (!isExistingAbs(targetPath)) return { ok: false, error: '目标不存在' }
+      let dir = path.dirname(targetPath)
+      if (dest === 'desktop') {
+        dir = path.join(process.env.USERPROFILE || '', 'Desktop')
+        if (!process.env.USERPROFILE || !fs.existsSync(dir)) return { ok: false, error: '桌面目录不存在' }
+      }
+      const base = path.basename(targetPath)
+      const ext = path.extname(base)
+      const stem = ext ? base.slice(0, -ext.length) : base
+      let lnk = ''
+      for (let i = 1; i < 1000; i++) {
+        const candidate = path.join(dir, i === 1 ? `${stem} - 快捷方式.lnk` : `${stem} - 快捷方式 (${i}).lnk`)
+        if (!fs.existsSync(candidate)) { lnk = candidate; break }
+      }
+      if (!lnk) return { ok: false, error: '无法生成不重名的快捷方式名' }
+      // 文件夹目标的工作目录用自身，文件用所在目录（与资源管理器生成的一致）
+      let workDir = dir
+      try { if (fs.statSync(targetPath).isDirectory()) workDir = targetPath } catch {}
+      const script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
+        "$ws=New-Object -ComObject WScript.Shell;" +
+        "$sc=$ws.CreateShortcut(" + psQuote(lnk) + ");" +
+        "$sc.TargetPath=" + psQuote(targetPath) + ";" +
+        "$sc.WorkingDirectory=" + psQuote(workDir) + ";" +
+        "$sc.Save();'ok'"
+      const out = await runPs(script)
+      if (out !== 'ok') return { ok: false, error: '创建快捷方式失败' }
+      return { ok: true, path: lnk }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) }
+    }
+  })
+
+  // 发送到：列出系统 SendTo 目录里的目标（与资源管理器「发送到」子菜单同源）
+  function sendToDir() {
+    return path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'SendTo')
+  }
+  ipcMain.handle('fs:sendToTargets', () => {
+    try {
+      const dir = sendToDir()
+      const names = fs.readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isFile() && !/^desktop\.ini$/i.test(e.name) && !e.name.startsWith('.'))
+        .map((e) => e.name.replace(/\.lnk$/i, ''))
+      return { ok: true, targets: names }
+    } catch {
+      return { ok: false, targets: [] }
+    }
+  })
+
+  // 发送到指定目标：目标只允许来自 SendTo 目录，避免渲染层借这里执行任意程序
+  ipcMain.handle('fs:sendTo', async (_e, targetName, filePath) => {
+    try {
+      if (typeof targetName !== 'string' || !targetName || /[\\/]/.test(targetName)) return { ok: false, error: '目标无效' }
+      if (!isExistingAbs(filePath)) return { ok: false, error: '文件不存在' }
+      const dir = sendToDir()
+      const target = path.join(dir, targetName + '.lnk')
+      const rel = path.relative(path.resolve(dir), path.resolve(target))
+      if (rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(target)) {
+        return { ok: false, error: '目标无效' }
+      }
+      const script = "try{Start-Process -FilePath " + psQuote(target) + " -ArgumentList " + psQuote(filePath) +
+        " -ErrorAction Stop;'ok'}catch{'fail'}"
+      const out = await runPs(script)
+      return out === 'ok' ? { ok: true } : { ok: false, error: '发送失败' }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) }
+    }
+  })
+
+  // 压缩为 ZIP（Windows 11 右键「压缩为 ZIP 文件」）：目标放在项目旁边，重名自动加 (2)
+  ipcMain.handle('fs:zip', async (_e, filePath) => {
+    try {
+      if (!isExistingAbs(filePath)) return { ok: false, error: '文件不存在' }
+      const dir = path.dirname(filePath)
+      const base = path.basename(filePath)
+      const ext = path.extname(base)
+      const stem = ext ? base.slice(0, -ext.length) : base
+      let zip = ''
+      for (let i = 1; i < 1000; i++) {
+        const candidate = path.join(dir, i === 1 ? `${stem}.zip` : `${stem} (${i}).zip`)
+        if (!fs.existsSync(candidate)) { zip = candidate; break }
+      }
+      if (!zip) return { ok: false, error: '无法生成不重名的压缩包名' }
+      const script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
+        "try{Compress-Archive -LiteralPath " + psQuote(filePath) + " -DestinationPath " + psQuote(zip) +
+        " -CompressionLevel Optimal -Force -ErrorAction Stop;'ok'}catch{'fail:'+$_.Exception.Message}"
+      const out = await runPsWait(script, 120000)
+      if (out !== 'ok') return { ok: false, error: out ? String(out).replace(/^fail:/, '') : '压缩超时或失败' }
+      return { ok: true, path: zip }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) }
+    }
+  })
+
+  // 调用资源管理器右键菜单里的某个动词：只放行白名单，动词文案按系统语言匹配
+  const VERB_PATTERNS = {
+    openas: '打开方式|Open with',
+    pintaskbar: '任务栏|Taskbar',
+    pinstart: '开始|Start',
+    share: '共享|Share',
+  }
+  ipcMain.handle('fs:invokeVerb', async (_e, filePath, verbKey) => {
+    try {
+      if (!isExistingAbs(filePath)) return { ok: false, error: '文件不存在' }
+      const pattern = VERB_PATTERNS[String(verbKey || '')]
+      if (!pattern) return { ok: false, error: '不支持的菜单项' }
+      const script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
+        "$sh=New-Object -ComObject Shell.Application;" +
+        "$item=$sh.Namespace(" + psQuote(path.dirname(filePath)) + ").ParseName(" + psQuote(path.basename(filePath)) + ");" +
+        "if(-not $item){'notfound';exit};" +
+        "$v=$item.Verbs() | Where-Object { $_.Name -match " + psQuote(pattern) + " } | Select-Object -First 1;" +
+        "if(-not $v){'noverb';exit};" +
+        "$v.DoIt();'ok'"
+      const out = await runPs(script)
+      if (out === 'ok') return { ok: true }
+      if (out === 'noverb') return { ok: false, error: '此项目不支持该操作' }
+      return { ok: false, error: '操作失败' }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) }
+    }
+  })
+
+  // 显示更多选项：弹出系统原生「经典」右键菜单，把第三方 Shell 扩展（VS / Git / 压缩 / 网盘等）带进来。
+  // 由原生助手（IContextMenu）弹出，不阻塞管道；助手不可用时回退为「在资源管理器中显示该项」。
+  ipcMain.handle('shell:nativeMenu', async (_e, filePath) => {
+    try {
+      let target = filePath
+      if (target === 'desktop') target = path.join(process.env.USERPROFILE || '', 'Desktop')
+      if (typeof target !== 'string' || !path.isAbsolute(target) || /[\r\n\0]/.test(target)) {
+        return { ok: false, error: '路径无效' }
+      }
+      if (!fs.existsSync(target)) return { ok: false, error: '文件不存在' }
+      if (desktopService.isEnabled()) {
+        // 把弹出菜单的窗口（刚被点击的那个）的 HWND 交给助手：菜单挂在前台窗口下才不会一闪而过
+        let hwnd = 0
+        try {
+          const win = BrowserWindow.fromWebContents(_e.sender)
+          if (win && !win.isDestroyed()) {
+            const buf = win.getNativeWindowHandle()
+            hwnd = buf.length >= 8 ? Number(buf.readBigUInt64LE(0)) : buf.readUInt32LE(0)
+          }
+        } catch {}
+        try {
+          await desktopService.callAction('nativeMenu', { path: target, hwnd })
+          return { ok: true }
+        } catch (e) {
+          bootLog('nativeMenu helper failed: ' + ((e && e.message) || e))
+        }
+      }
+      // 回退：打开资源管理器并选中该项（旧版助手不认识 shell.contextmenu）
+      shell.showItemInFolder(target)
+      return { ok: true, fallback: 'explorer' }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) }
+    }
+  })
+
   // ── 准 Shell：接管 / 还原桌面 ────────────────────────────────
   ipcMain.handle('shell:takeover', (_e, on) => setDesktopTakeover(!!on))
   ipcMain.handle('shell:takeoverState', async () => {
@@ -5265,6 +5902,8 @@ app.whenReady().then(async () => {
   ipcMain.handle('shell:getRecentFiles', () => readRecentFiles())
 
   ipcMain.handle('shell:getDesktopItems', () => readDesktopItemsWithIcons())
+  // 文件面板按需取单个图标：扫描阶段只预提取前 60 个，避免大量桌面文件阻塞启动
+  ipcMain.handle('icon:of', (_e, p) => iconFor(String(p || '')))
 
   ipcMain.handle('shell:getRecentApps', () => loadRecentApps())
 
@@ -5273,6 +5912,7 @@ app.whenReady().then(async () => {
     const list = loadRecentApps().filter((x) => x.path !== entry.path)
     list.unshift({ name: entry.name, path: entry.path, icon: entry.icon || '', at: Date.now() })
     saveRecentApps(list)
+    broadcastRecentChanged()
     return { ok: true }
   })
 
@@ -5297,6 +5937,7 @@ app.whenReady().then(async () => {
     const err = await shell.openPath(filePath)
     // 启动后主动让出前台：取消置顶 + 失焦，否则新程序可能被我们的全屏窗口盖住
     if (!err) {
+      recordRecentApp(filePath) // 统一补记最近使用（不阻塞启动返回）
       setTimeout(() => {
         if (!win || win.isDestroyed()) return
         win.setAlwaysOnTop(false)
@@ -5307,8 +5948,8 @@ app.whenReady().then(async () => {
   })
 
   // 桌面层模式的层级控制
-  ipcMain.handle('layer:panelOpen', (_e, name) => { bootLog('panel open: ' + (name || 'unknown')); commitShellLayer('panel', true); raiseForPanel(); return { ok: true } })
-  ipcMain.handle('layer:panelClose', () => { bootLog('panel close'); commitShellLayer('panel', false); dropFromPanel(); return { ok: true } })
+  ipcMain.handle('layer:panelOpen', (_e, name) => { bootLog('panel open: ' + (name || 'unknown')); openPanelName = String(name || ''); commitShellLayer('panel', true); raiseForPanel({ focus: panelFocusWanted && !shellSleeping }); return { ok: true } })
+  ipcMain.handle('layer:panelClose', () => { bootLog('panel close'); panelFocusWanted = true; commitShellLayer('panel', false); dropFromPanel(); return { ok: true } })
   // 点击穿透：渲染层按指针下的元素决定是否让点击穿到下面的应用（护栏在 requestPassThrough）
   ipcMain.handle('shell:passThrough', (_e, on) => requestPassThrough(!!on))
   // 渲染层闲置时请求把壳沉回应用之下（面板 / 浮层都收起、指针离开可交互元素后）
@@ -5327,6 +5968,11 @@ app.whenReady().then(async () => {
   // 打开 URI（ms-settings:、ms-screenclip: 等系统面板）
   ipcMain.handle('shell:openExternal', async (_e, url) => {
     if (typeof url !== 'string') return { ok: false, error: 'bad url' }
+    // 协议白名单：只放行 https 网页（发布页 / 安装包下载 / 组件里的链接都是 https），
+    // 挡住 file: / smb: / 自定义协议借系统关联程序拉起任意程序
+    if (!/^https:\/\/[^\s"'<>\\]+$/i.test(url)) {
+      return { ok: false, error: '不支持的协议：' + url }
+    }
     try {
       await shell.openExternal(url)
       return { ok: true }
@@ -5351,10 +5997,45 @@ app.whenReady().then(async () => {
   })
 
   ipcMain.handle('shell:hide', () => { bootLog('shell: hide requested'); if (win) { shellHiddenByUser = true; win.setAlwaysOnTop(false); win.hide() } })
+
+  // 电源动作（V5.6）：任务栏开始菜单的关机 / 重启 / 睡眠 / 锁定 / 注销。
+  // 只接受白名单动作，全部走系统自带命令，不拼接任何用户输入。
+  ipcMain.handle('shell:power', async (_e, action) => {
+    const run = (file, args) => new Promise((resolve) => {
+      execFile(file, args, { windowsHide: true, timeout: 10000 }, (err) => {
+        resolve(err ? { ok: false, error: String((err && err.message) || err) } : { ok: true })
+      })
+    })
+    const act = String(action || '')
+    if (act === 'lock') return run('rundll32.exe', ['user32.dll,LockWorkStation'])
+    if (act === 'sleep') return run('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'])
+    if (act === 'shutdown') return run('shutdown.exe', ['/s', '/t', '0'])
+    if (act === 'restart') return run('shutdown.exe', ['/r', '/t', '0'])
+    if (act === 'logoff') return run('shutdown.exe', ['/l'])
+    return { ok: false, error: '不支持的电源动作：' + act }
+  })
+
   // 灵动岛：渲染层按内容尺寸调整窗口 / 请求隐藏
   ipcMain.on('island:resize', (_e, w, h) => resizeIsland(w, h))
   ipcMain.on('island:hide', () => hideIsland('requested'))
+  // 动画期间整块穿透：只接受岛自己的渲染进程
+  ipcMain.on('island:ignoreMouse', (e, ignore) => {
+    if (!island || island.isDestroyed() || e.sender !== island.webContents) return
+    try { island.setIgnoreMouseEvents(!!ignore, { forward: true }) } catch {}
+  })
   ipcMain.handle('island:inUse', () => !!(island && !island.isDestroyed() && islandHostReady))
+  // 岛上报当前云状态：空态（idle）时顶部中段手势回退到控制中心
+  ipcMain.on('island:cloudState', (e, state) => {
+    if (!island || island.isDestroyed() || e.sender !== island.webContents) return
+    islandCloudState = String(state || '')
+  })
+  // 控制中心内下滑唤岛：渲染层只负责识别手势，真正唤起走 summonIsland（与手势入口同一条链路）
+  ipcMain.handle('island:summon', () => {
+    try { return { ok: summonIsland() } } catch (e) {
+      bootLog('island: summon via panel failed ' + ((e && e.message) || e))
+      return { ok: false }
+    }
+  })
   ipcMain.handle('shell:quit', () => gracefulQuit())
 
   if (SHOT_MODE) {
@@ -5362,6 +6043,9 @@ app.whenReady().then(async () => {
   }
   if (PROBE_MODE) {
     win.webContents.once('did-finish-load', () => setTimeout(probeFeatureReport, 12000))
+  }
+  if (BENCH_MODE) {
+    win.webContents.once('did-finish-load', () => setTimeout(runBench, 9000))
   }
 })
 

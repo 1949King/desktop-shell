@@ -18,6 +18,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using System.Web.Script.Serialization;
 
 namespace DesktopShell
@@ -31,6 +32,8 @@ namespace DesktopShell
         private static string _pipeName = DefaultPipeName;
         private static string _stateDir = "";
         private static int _parentPid;
+        // 已通过鉴别的管道调用方 pid（= 宿主壳主进程）；窗口层级类命令只认它自己的窗口
+        private static volatile int _clientPid;
         // --once <cmd>：单次执行模式（供宿主同步调用，避免 PowerShell 冷启动）
         private static string _onceCmd = "";
         private static string _outFile = "";
@@ -239,6 +242,17 @@ namespace DesktopShell
                     continue;
                 }
 
+                // 调用方鉴别：只服务 --parent-pid 指定的宿主壳进程，其它连接直接断开
+                int clientPid;
+                if (!TryGetClientPid(pipe, out clientPid) || !IsTrustedCaller(clientPid))
+                {
+                    Log("reject client pid=" + clientPid + " (parent=" + _parentPid + ")");
+                    try { pipe.Dispose(); } catch { }
+                    Thread.Sleep(200);
+                    continue;
+                }
+                _clientPid = clientPid;
+
                 try
                 {
                     using (pipe)
@@ -285,6 +299,42 @@ namespace DesktopShell
             }
         }
 
+        // ── 调用方鉴别（2026-12-09）──────────────────────────────────
+        // 管道 ACL 只挡「其它用户」，同一用户下的任何进程都能连上来驱动助手改窗口层级、嵌窗口。
+        // 这里按管道对端 pid 鉴别：只服务 --parent-pid 指定的宿主壳进程，其余连接一律拒绝。
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint clientProcessId);
+
+        /// <summary>取管道对端进程 pid；取不到一律按不可信处理</summary>
+        private static bool TryGetClientPid(NamedPipeServerStream pipe, out int pid)
+        {
+            pid = 0;
+            try
+            {
+                uint raw;
+                if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out raw)) return false;
+                pid = (int)raw;
+                return pid > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>调用方是否可信：必须是 --parent-pid 指定的宿主壳进程（没带该参数时无法鉴别，拒绝）</summary>
+        private static bool IsTrustedCaller(int clientPid)
+        {
+            return _parentPid > 0 && clientPid == _parentPid;
+        }
+
+        /// <summary>窗口层级类命令的护栏：句柄必须有效且属于已通过鉴别的调用方进程</summary>
+        private static void RequireOwnWindow(long hwnd)
+        {
+            if (_clientPid <= 0 || !ShellLayer.IsWindowOfProcess(new IntPtr(hwnd), _clientPid))
+                throw new ArgumentException("hwnd not owned by caller");
+        }
+
         /// <summary>
         /// 事件管道：与命令管道分开，避免长连接订阅独占单线程命令服务。
         /// 只服务 fgwatch 订阅，客户端断开后重建实例等待下一个订阅者。
@@ -300,6 +350,15 @@ namespace DesktopShell
                     pipe = CreatePipe(name);
                     pipe.WaitForConnection();
                     Log("events: subscriber connected");
+                    // 事件管道同样只服务宿主壳：别的进程不能订阅前台窗口变化
+                    int clientPid;
+                    if (!TryGetClientPid(pipe, out clientPid) || !IsTrustedCaller(clientPid))
+                    {
+                        Log("events: reject client pid=" + clientPid + " (parent=" + _parentPid + ")");
+                        try { pipe.Dispose(); } catch { }
+                        Thread.Sleep(100);
+                        continue;
+                    }
                     using (pipe)
                     using (StreamReader reader = new StreamReader(pipe, new UTF8Encoding(false)))
                     using (StreamWriter writer = new StreamWriter(pipe, new UTF8Encoding(false)))
@@ -393,6 +452,9 @@ namespace DesktopShell
                     case "state.notification":
                         result = UserNotificationState.Snapshot();
                         break;
+                    case "windows.list":
+                        result = WindowList.List();
+                        break;
                     case "clip.seq":
                         result = new Dictionary<string, object> { { "seq", Foreground.ClipSequence() } };
                         break;
@@ -421,12 +483,37 @@ namespace DesktopShell
                     case "wall.probe":
                         result = ShellLayer.WallProbe();
                         break;
+                    case "shell.contextmenu":
+                        // value = { path, hwnd }：弹出系统原生「经典」右键菜单（含第三方 Shell 扩展）。
+                        // hwnd 传宿主壳当前激活窗口，菜单挂它下面才能在前台正常显示。
+                        if (!req.ContainsKey("value")) throw new ArgumentException("missing value");
+                        {
+                            Dictionary<string, object> menuArgs = req["value"] as Dictionary<string, object>;
+                            string menuPath;
+                            long menuOwner = 0;
+                            if (menuArgs != null)
+                            {
+                                menuPath = Convert.ToString(menuArgs.ContainsKey("path") ? menuArgs["path"] : null);
+                                if (menuArgs.ContainsKey("hwnd") && menuArgs["hwnd"] != null)
+                                {
+                                    long.TryParse(Convert.ToString(menuArgs["hwnd"]), out menuOwner);
+                                }
+                            }
+                            else
+                            {
+                                menuPath = Convert.ToString(req["value"]);
+                            }
+                            result = ShellMenu.Show(menuPath, menuOwner);
+                        }
+                        break;
                     case "shell.embed":
                         if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
+                        RequireOwnWindow(Convert.ToInt64(req["value"]));
                         result = ShellLayer.Embed(Convert.ToInt64(req["value"]));
                         break;
                     case "shell.unembed":
                         if (!req.ContainsKey("value")) throw new ArgumentException("missing hwnd");
+                        RequireOwnWindow(Convert.ToInt64(req["value"]));
                         result = ShellLayer.Unembed(Convert.ToInt64(req["value"]));
                         break;
                     case "icons.hide":
@@ -848,15 +935,34 @@ namespace DesktopShell
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+        private const uint SWP_HIDEWINDOW = 0x0080;
+
         private static readonly string[] Classes = { "Shell_TrayWnd", "Shell_SecondaryTrayWnd" };
 
-        /// <summary>隐藏/显示主任务栏与副屏任务栏（SW_HIDE=0 / SW_SHOW=5）</summary>
+        /// <summary>隐藏/显示主任务栏与副屏任务栏（SW_HIDE=0 / SW_SHOW=5）。
+        /// Win11 新任务栏或安全软件会忽略 ShowWindow，此时再用 SetWindowPos 的
+        /// SWP_HIDEWINDOW / SWP_SHOWWINDOW 兜底——实测这条路径能真正生效。</summary>
         internal static void SetVisible(bool visible)
         {
             foreach (string cls in Classes)
             {
                 IntPtr h = FindWindow(cls, null);
-                if (h != IntPtr.Zero) ShowWindow(h, visible ? 5 : 0);
+                if (h == IntPtr.Zero) continue;
+                ShowWindow(h, visible ? 5 : 0);
+                if (IsWindowVisible(h) != visible)
+                {
+                    SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0,
+                        SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE |
+                        (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+                }
             }
         }
 
@@ -879,6 +985,48 @@ namespace DesktopShell
     }
 
     // ── 前台窗口类名（识别 Progman / WorkerW = 系统显示桌面） ──────────
+    /// <summary>可见窗口列表（句柄 / 标题 / pid / 进程名）：给 Dock 运行态、任务栏、托盘浮层用。
+    /// 走常驻助手的命名管道（毫秒级），替代每次拉起 PowerShell + Add-Type 编译（约 500ms）。</summary>
+    internal static class WindowList
+    {
+        private delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
+        [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr h);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+
+        internal static Dictionary<string, object> List()
+        {
+            List<object> list = new List<object>();
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                if (!IsWindowVisible(h)) return true;
+                int len = GetWindowTextLength(h);
+                if (len <= 0) return true;
+                StringBuilder sb = new StringBuilder(len + 2);
+                GetWindowText(h, sb, sb.Capacity);
+                string title = sb.ToString().Trim();
+                if (title.Length == 0) return true;
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if (pid == 0) return true;
+                string exe = "";
+                try { exe = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); } catch { }
+                Dictionary<string, object> d = new Dictionary<string, object>();
+                d["h"] = h.ToInt64();
+                d["title"] = title;
+                d["pid"] = (int)pid;
+                d["exe"] = exe;
+                d["min"] = IsIconic(h) ? 1 : 0;
+                list.Add(d);
+                return true;
+            }, IntPtr.Zero);
+            return new Dictionary<string, object> { { "list", list }, { "count", list.Count } };
+        }
+    }
+
     /// <summary>系统通知状态：用来区分「无边框全屏」和「独占全屏」。
     /// 独占全屏（D3D fullscreen）下任何顶层窗口都盖不上去，灵动岛必须避让而不是硬弹。</summary>
     internal static class UserNotificationState
@@ -1064,6 +1212,15 @@ namespace DesktopShell
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
 
+        /// <summary>窗口是否有效且属于指定进程（embed / unembed 只允许动调用方自己的窗口）</summary>
+        internal static bool IsWindowOfProcess(IntPtr h, int pid)
+        {
+            if (pid <= 0 || !IsWindow(h)) return false;
+            uint owner;
+            GetWindowThreadProcessId(h, out owner);
+            return owner != 0 && owner == (uint)pid;
+        }
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowTextLength(IntPtr h);
 
@@ -1127,6 +1284,8 @@ namespace DesktopShell
         internal static Dictionary<string, object> Raise(long shellHwnd)
         {
             IntPtr shell = new IntPtr(shellHwnd);
+            // 句柄无效时不碰任何窗口：直接按「没抬」返回（与 LowerDesktop / Sink 的拦截一致）
+            if (!IsWindow(shell)) return new Dictionary<string, object> { { "raised", false }, { "desk", 0 } };
             IntPtr desk = IntPtr.Zero;
             IntPtr anchor = IntPtr.Zero; // 紧邻目标桌面窗口之上的非桌面窗口；为 0 表示 HWND_TOP
             IntPtr prev = IntPtr.Zero;
@@ -1309,6 +1468,327 @@ namespace DesktopShell
         }
     }
 
+    // ── 系统原生右键菜单（2026-12-09）──────────────────────────────
+    /// <summary>显示资源管理器的「经典」右键菜单，把第三方 Shell 扩展（VS / Git Bash /
+    /// 压缩软件 / 网盘等）原样带进来。做法：IContextMenu::QueryContextMenu + TrackPopupMenuEx，
+    /// 菜单跑在独立 STA 线程自建的隐藏窗口上（转发 WM_INITMENUPOPUP 等消息，支持自绘 / 子菜单），
+    /// 不阻塞命令管道。</summary>
+    internal static class ShellMenu
+    {
+        private const uint CMF_NORMAL = 0x00000000;
+        private const uint CMF_EXTENDEDVERBS = 0x00000100;
+        private const uint TPM_RETURNCMD = 0x0100;
+        private const uint TPM_RIGHTBUTTON = 0x0002;
+        private const uint CMIC_MASK_UNICODE = 0x00004000;
+        private const uint SW_SHOWNORMAL = 1;
+        private const uint WM_NULL = 0x0000;
+        private const int WM_DRAWITEM = 0x002B;
+        private const int WM_MEASUREITEM = 0x002C;
+        private const int WM_INITMENUPOPUP = 0x0117;
+        private const int WM_MENUCHAR = 0x0120;
+
+        private static readonly object ClassLock = new object();
+        private static bool _classRegistered;
+        private static WndProcDelegate _wndProc; // 必须被引用住，否则回调会被 GC 回收
+        private static IContextMenu2 _cm2;
+        private static IContextMenu3 _cm3;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X; public int Y; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WNDCLASSEX
+        {
+            public uint cbSize;
+            public uint style;
+            public WndProcDelegate lpfnWndProc;
+            public int cbClsExtra;
+            public int cbWndExtra;
+            public IntPtr hInstance;
+            public IntPtr hIcon;
+            public IntPtr hCursor;
+            public IntPtr hbrBackground;
+            public string lpszMenuName;
+            public string lpszClassName;
+            public IntPtr hIconSm;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct CMINVOKECOMMANDINFOEX
+        {
+            public int cbSize;
+            public uint fMask;
+            public IntPtr hwnd;
+            public IntPtr lpVerb;
+            public IntPtr lpParameters;
+            public IntPtr lpDirectory;
+            public int nShow;
+            public uint dwHotKey;
+            public IntPtr hIcon;
+            public IntPtr lpTitle;
+            public IntPtr lpVerbW;
+            public IntPtr lpParametersW;
+            public IntPtr lpDirectoryW;
+            public IntPtr lpTitleW;
+            public POINT ptInvoke;
+        }
+
+        private delegate IntPtr WndProcDelegate(IntPtr h, uint msg, IntPtr w, IntPtr l);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern ushort RegisterClassEx(ref WNDCLASSEX wc);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateWindowEx(uint exStyle, string cls, string name, uint style,
+            int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+        [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr h);
+        [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr h);
+        [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr h, int cmd);
+        [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+        [DllImport("user32.dll")] private static extern IntPtr DefWindowProc(IntPtr h, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] private static extern IntPtr CreatePopupMenu();
+        [DllImport("user32.dll")] private static extern bool DestroyMenu(IntPtr h);
+        [DllImport("user32.dll")]
+        private static extern uint TrackPopupMenuEx(IntPtr menu, uint flags, int x, int y, IntPtr owner, IntPtr tpm);
+        [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr pid);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint to, bool on);
+        [DllImport("kernel32.dll")] private static extern IntPtr GetModuleHandle(string name);
+        [DllImport("ole32.dll")] private static extern int OleInitialize(IntPtr pvReserved);
+        [DllImport("ole32.dll")] private static extern void OleUninitialize();
+        // 菜单线程按每显示器 DPI 感知运行：否则助手被系统按缩放比虚拟化，光标坐标 × 缩放比后菜单会画到屏幕外
+        private static readonly IntPtr DpiPerMonitorV2 = new IntPtr(-4);
+        [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
+
+        [DllImport("shell32.dll")]
+        private static extern int SHGetDesktopFolder(out IShellFolder ppshf);
+        [DllImport("ole32.dll")] private static extern void CoTaskMemFree(IntPtr p);
+
+        [ComImport, Guid("000214E6-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IShellFolder
+        {
+            void ParseDisplayName(IntPtr hwnd, IntPtr pbc, [MarshalAs(UnmanagedType.LPWStr)] string pszDisplayName, out uint pchEaten, out IntPtr ppidl, out uint pdwAttributes);
+            void EnumObjects(IntPtr hwnd, uint grfFlags, out IntPtr ppenumIDList);
+            void BindToObject(IntPtr pidl, IntPtr pbc, ref Guid riid, out IntPtr ppv);
+            void BindToStorage(IntPtr pidl, IntPtr pbc, ref Guid riid, out IntPtr ppv);
+            [PreserveSig] int CompareIDs(IntPtr lParam, IntPtr pidl1, IntPtr pidl2);
+            void CreateViewObject(IntPtr hwndOwner, ref Guid riid, out IntPtr ppv);
+            void GetAttributesOf(uint cidl, IntPtr apidl, ref uint rgfInOut);
+            // 注意：apidl 必须声明成 IntPtr（PCUITEMID_CHILD_ARRAY）。若声明成 IntPtr[]，
+            // COM 互操作会按 SAFEARRAY 封送，传进 Shell 直接访问冲突。
+            void GetUIObjectOf(IntPtr hwndOwner, uint cidl, IntPtr apidl, ref Guid riid, IntPtr rgfReserved, out IntPtr ppv);
+            void GetDisplayNameOf(IntPtr pidl, uint uFlags, IntPtr pName);
+            void SetNameOf(IntPtr hwnd, IntPtr pidl, string pszName, uint uFlags, out IntPtr ppidlOut);
+        }
+
+        [ComImport, Guid("000214E4-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IContextMenu
+        {
+            [PreserveSig] int QueryContextMenu(IntPtr hMenu, uint indexMenu, uint idCmdFirst, uint idCmdLast, uint uFlags);
+            void InvokeCommand(ref CMINVOKECOMMANDINFOEX pici);
+            void GetCommandString(UIntPtr idCmd, uint uType, IntPtr pReserved, IntPtr pszName, uint cchMax);
+        }
+
+        [ComImport, Guid("000214F4-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IContextMenu2
+        {
+            [PreserveSig] int QueryContextMenu(IntPtr hMenu, uint indexMenu, uint idCmdFirst, uint idCmdLast, uint uFlags);
+            void InvokeCommand(ref CMINVOKECOMMANDINFOEX pici);
+            void GetCommandString(UIntPtr idCmd, uint uType, IntPtr pReserved, IntPtr pszName, uint cchMax);
+            [PreserveSig] int HandleMenuMsg(uint uMsg, IntPtr wParam, IntPtr lParam);
+        }
+
+        [ComImport, Guid("BCFCE0A0-EC17-11D0-8D10-00A0C90F2719"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IContextMenu3
+        {
+            [PreserveSig] int QueryContextMenu(IntPtr hMenu, uint indexMenu, uint idCmdFirst, uint idCmdLast, uint uFlags);
+            void InvokeCommand(ref CMINVOKECOMMANDINFOEX pici);
+            void GetCommandString(UIntPtr idCmd, uint uType, IntPtr pReserved, IntPtr pszName, uint cchMax);
+            [PreserveSig] int HandleMenuMsg(uint uMsg, IntPtr wParam, IntPtr lParam);
+            [PreserveSig] int HandleMenuMsg2(uint uMsg, IntPtr wParam, IntPtr lParam, out IntPtr plResult);
+        }
+
+        /// <summary>入口：校验路径后交给后台 STA 线程弹出菜单，立即返回（不阻塞命令管道）。
+        /// ownerHwnd 为宿主壳当前激活窗口：菜单挂在它下面，才能在前台弹出。</summary>
+        internal static Dictionary<string, object> Show(string path, long ownerHwnd)
+        {
+            if (string.IsNullOrEmpty(path) || (!File.Exists(path) && !Directory.Exists(path)))
+                throw new ArgumentException("path not found");
+            Thread thread = new Thread(delegate() { try { RunOnSta(path, new IntPtr(ownerHwnd)); } catch (Exception e) { Program.Log("contextmenu failed: " + e.Message); } });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.IsBackground = true;
+            thread.Name = "shell-contextmenu";
+            thread.Start();
+            return new Dictionary<string, object> { { "started", true } };
+        }
+
+        private static IntPtr WndProc(IntPtr h, uint msg, IntPtr w, IntPtr l)
+        {
+            // 自绘 / 子菜单 / 快捷键提示都要转发给 IContextMenu3（没有 3 就退到 2）
+            if (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM || msg == WM_MEASUREITEM || msg == WM_MENUCHAR)
+            {
+                try
+                {
+                    if (_cm3 != null)
+                    {
+                        IntPtr res;
+                        if (_cm3.HandleMenuMsg2(msg, w, l, out res) == 0) return res;
+                    }
+                    else if (_cm2 != null)
+                    {
+                        if (_cm2.HandleMenuMsg(msg, w, l) == 0) return IntPtr.Zero;
+                    }
+                }
+                catch { }
+            }
+            return DefWindowProc(h, msg, w, l);
+        }
+
+        private static void EnsureClass()
+        {
+            lock (ClassLock)
+            {
+                if (_classRegistered) return;
+                _wndProc = new WndProcDelegate(WndProc);
+                WNDCLASSEX wc = new WNDCLASSEX();
+                wc.cbSize = (uint)Marshal.SizeOf(typeof(WNDCLASSEX));
+                wc.lpfnWndProc = _wndProc;
+                wc.hInstance = GetModuleHandle(null);
+                wc.lpszClassName = "DesktopShell.ShellMenuHost";
+                RegisterClassEx(ref wc);
+                _classRegistered = true;
+            }
+        }
+
+        /// <summary>把本线程拉进前台窗口的输入队列，避免隐藏窗口 SetForegroundWindow 失败导致菜单立刻消失</summary>
+        private static void ForceForeground(IntPtr hwnd)
+        {
+            IntPtr fg = GetForegroundWindow();
+            uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, IntPtr.Zero) : 0;
+            uint myThread = GetCurrentThreadId();
+            bool attached = false;
+            try
+            {
+                if (fgThread != 0 && fgThread != myThread) attached = AttachThreadInput(fgThread, myThread, true);
+                SetForegroundWindow(hwnd);
+                PostMessage(hwnd, WM_NULL, IntPtr.Zero, IntPtr.Zero);
+            }
+            finally
+            {
+                if (attached) AttachThreadInput(fgThread, myThread, false);
+            }
+        }
+
+        private static void RunOnSta(string path, IntPtr owner)
+        {
+            // Shell 扩展（尤其是拖放 / 剪贴板相关）要求线程做过 OLE 初始化；CLR 只做 CoInitialize，
+            // 缺 OleInitialize 时部分扩展会在 GetUIObjectOf 里卡死。
+            IntPtr oldCtx = SetThreadDpiAwarenessContext(DpiPerMonitorV2);
+            int ole = OleInitialize(IntPtr.Zero);
+            try
+            {
+                RunMenu(path, owner);
+            }
+            finally
+            {
+                if (ole >= 0) OleUninitialize();
+                if (oldCtx != IntPtr.Zero) SetThreadDpiAwarenessContext(oldCtx);
+            }
+        }
+
+        private static void RunMenu(string path, IntPtr ownerHint)
+        {
+            EnsureClass();
+            POINT pt;
+            if (!GetCursorPos(out pt)) { pt.X = 0; pt.Y = 0; }
+            // 光标点夹到屏幕内：点太靠边时菜单会被弹到屏幕外，看起来像没反应
+            int sw = GetSystemMetrics(0), sh = GetSystemMetrics(1);
+            if (pt.X < 0) pt.X = 0;
+            if (pt.Y < 0) pt.Y = 0;
+            if (sw > 32 && pt.X > sw - 32) pt.X = sw - 32;
+            if (sh > 32 && pt.Y > sh - 32) pt.Y = sh - 32;
+            // 自建宿主窗口放在光标位置、设为 TOPMOST：菜单若被放到前台窗口后面会「看不见但卡住」
+            IntPtr hwnd = CreateWindowEx(0x00000008 | 0x00000080 /* WS_EX_TOPMOST|WS_EX_TOOLWINDOW */,
+                "DesktopShell.ShellMenuHost", "", 0x80000000 | 0x10000000 /* WS_POPUP|WS_VISIBLE */,
+                pt.X, pt.Y, 1, 1, IntPtr.Zero, IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero);
+            if (hwnd == IntPtr.Zero) throw new InvalidOperationException("create host window failed");
+            // 进程若是被 windowsHide / SW_HIDE 启动，首个窗口会被系统强制隐藏，
+            // 菜单跟着宿主窗口一起不显示；这里显式再 Show 一次。
+            ShowWindow(hwnd, 4 /* SW_SHOWNOACTIVATE */);
+            SetWindowPos(hwnd, new IntPtr(-1), pt.X, pt.Y, 1, 1, 0x0010 /* SWP_NOACTIVATE */);
+            Program.Log("contextmenu: host created hint=" + ownerHint.ToInt64() + " at " + pt.X + "," + pt.Y);
+            IntPtr menu = IntPtr.Zero;
+            IntPtr pidl = IntPtr.Zero;
+            IShellFolder desktop = null;
+            try
+            {
+                // 桌面根 IShellFolder + 绝对 PIDL：比 SHBindToParent 更稳（不依赖父目录绑定）
+                if (SHGetDesktopFolder(out desktop) != 0 || desktop == null)
+                    throw new InvalidOperationException("get desktop folder failed");
+                Program.Log("contextmenu: got desktop folder");
+                uint eaten, attrs;
+                desktop.ParseDisplayName(hwnd, IntPtr.Zero, path, out eaten, out pidl, out attrs);
+                if (pidl == IntPtr.Zero) throw new InvalidOperationException("parse display name failed");
+                Program.Log("contextmenu: parsed pidl");
+                Guid iidContextMenu = typeof(IContextMenu).GUID;
+                IntPtr ctxPtr;
+                GCHandle pidlArray = GCHandle.Alloc(new IntPtr[] { pidl }, GCHandleType.Pinned);
+                try
+                {
+                    desktop.GetUIObjectOf(hwnd, 1, pidlArray.AddrOfPinnedObject(), ref iidContextMenu, IntPtr.Zero, out ctxPtr);
+                }
+                finally
+                {
+                    pidlArray.Free();
+                }
+                if (ctxPtr == IntPtr.Zero) throw new InvalidOperationException("get IContextMenu failed");
+                Program.Log("contextmenu: got IContextMenu");
+                object ctxObj = Marshal.GetObjectForIUnknown(ctxPtr);
+                Marshal.Release(ctxPtr);
+                IContextMenu ctx = (IContextMenu)ctxObj;
+                _cm3 = ctxObj as IContextMenu3;
+                _cm2 = ctxObj as IContextMenu2;
+
+                menu = CreatePopupMenu();
+                uint flags = CMF_NORMAL | CMF_EXTENDEDVERBS;
+                int hr = ctx.QueryContextMenu(menu, 0, 1, 0x7FFF, flags);
+                if (hr < 0) throw new InvalidOperationException("QueryContextMenu failed 0x" + hr.ToString("X8"));
+                Program.Log("contextmenu: built hr=0x" + hr.ToString("X4"));
+
+                // 自建宿主窗口一律抢前台（AttachThreadInput 绕过前台锁），否则菜单会被立刻关掉
+                ForceForeground(hwnd);
+                Program.Log("contextmenu: fg-ok=" + (GetForegroundWindow() == hwnd) + " at " + pt.X + "," + pt.Y);
+                uint cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.X, pt.Y, hwnd, IntPtr.Zero);
+                Program.Log("contextmenu closed cmd=" + cmd);
+                if (cmd > 0)
+                {
+                    CMINVOKECOMMANDINFOEX ici = new CMINVOKECOMMANDINFOEX();
+                    ici.cbSize = Marshal.SizeOf(typeof(CMINVOKECOMMANDINFOEX));
+                    ici.fMask = CMIC_MASK_UNICODE;
+                    ici.hwnd = hwnd;
+                    ici.lpVerb = new IntPtr((long)(cmd - 1));   // MAKEINTRESOURCE
+                    ici.lpVerbW = new IntPtr((long)(cmd - 1));
+                    ici.nShow = (int)SW_SHOWNORMAL;
+                    ici.ptInvoke = pt;
+                    ctx.InvokeCommand(ref ici);
+                }
+            }
+            finally
+            {
+                _cm2 = null;
+                _cm3 = null;
+                if (menu != IntPtr.Zero) DestroyMenu(menu);
+                if (desktop != null) Marshal.ReleaseComObject(desktop);
+                if (pidl != IntPtr.Zero) CoTaskMemFree(pidl);
+                if (hwnd != IntPtr.Zero) DestroyWindow(hwnd);
+            }
+        }
+    }
+
     // ── 所有权状态落盘 ──────────────────────────────────────────────
     internal sealed class SessionState
     {
@@ -1321,10 +1801,10 @@ namespace DesktopShell
     }
 
     // ── 全局边缘手势（2026-12-05）──────────────────────────────────
-    /// <summary>只观察、不吞事件的低层鼠标钩子：光标贴在屏幕边缘 10px 内滚轮 / 从边缘向内拖拽时，
+    /// <summary>低层鼠标钩子：光标贴在屏幕边缘 10px 内滚轮 / 从边缘向内拖拽时，
     /// 把「想唤醒哪个面板」推给主进程（主进程再抬壳并打开面板）。
-    /// 壳沉在应用之下时渲染层收不到鼠标事件，手势只能由助手在后台看。
-    /// 钩子回调一律 CallNextHookEx 原样放行，绝不影响系统输入；回调内不抛异常。</summary>
+    /// 平时一律放行；只有跟手进行中（_progZone != 0）才吞掉滚轮，避免底层应用同时滚动
+    /// （与 OpenHarmony 手势命中即消费输入一致）。回调内不抛异常。</summary>
     internal static class Gesture
     {
         private const int WH_MOUSE_LL = 14;
@@ -1335,21 +1815,57 @@ namespace DesktopShell
         private const int WM_MOUSEHWHEEL = 0x020E;
         private const int WM_QUIT = 0x0012;
         private const uint MONITOR_DEFAULTTONEAREST = 2;
-        // 贴边判定带宽：负责人选定「只认贴边 10 像素」，应用里正常滚动不会误触
-        private const int EDGE_PX = 10;
+        // 贴边判定带宽：100% 缩放时 10px，高 DPI 下按比例放大，避免物理像素带过窄
+        private static readonly int EDGE_PX = CalcEdgePx();
+        /// <summary>按系统 DPI 计算贴边带宽（LOGPIXELSX，96 = 100%）</summary>
+        private static int CalcEdgePx()
+        {
+            try
+            {
+                IntPtr dc = GetDC(IntPtr.Zero);
+                if (dc != IntPtr.Zero)
+                {
+                    int dpi = GetDeviceCaps(dc, 88 /* LOGPIXELSX */);
+                    ReleaseDC(IntPtr.Zero, dc);
+                    if (dpi > 0) return Math.Max(8, (int)Math.Round(10 * dpi / 96.0));
+                }
+            }
+            catch { }
+            return 10;
+        }
         // 从边缘向内拖过这么多像素才算手势（与应用内滚动 / 拖窗口区分）
         private const int DRAG_PX = 60;
         // 触发后冷却，防连发
         private const int COOLDOWN_MS = 800;
         // 右 / 左缘水平滚轮：窗口内同向 ≥2 次才算意图（单次不触发，与渲染层一致）
         private const int WHEEL_WINDOW_MS = 400;
-        // 上缘中间这一段（灵动岛所在位置）单独成一个区：唤醒壳并展开流体云暂存架，不开控制中心
-        private const int CLOUD_BAND_PX = 360;
+        // 上缘中间这一段（流体云所在位置）单独成一个区：只唤醒流体云，不开控制中心。
+        // 带宽必须覆盖展开后的云宽度（CLOUD_EXPANDED.width = 520 CSS px），
+        // 否则指针落在云的两侧会被判成控制中心；与 EDGE_PX 一样按系统 DPI 缩放。
+        private static readonly int CLOUD_BAND_PX = CalcCloudBandPx();
+        /// <summary>顶边中段宽度：以 560 CSS px 为基准按 DPI 换算成物理像素</summary>
+        private static int CalcCloudBandPx()
+        {
+            try
+            {
+                IntPtr dc = GetDC(IntPtr.Zero);
+                if (dc != IntPtr.Zero)
+                {
+                    int dpi = GetDeviceCaps(dc, 88 /* LOGPIXELSX */);
+                    ReleaseDC(IntPtr.Zero, dc);
+                    if (dpi > 0) return Math.Max(360, (int)Math.Round(560 * dpi / 96.0));
+                }
+            }
+            catch { }
+            return 560;
+        }
         // 精密触控板的双指滚动走 Digitizer HID，不经过低层鼠标滚轮钩子；Raw Input 只旁路观察
         private const uint WM_INPUT = 0x00FF;
         private const uint RID_INPUT = 0x10000003;
         private const uint RIDI_PREPARSEDDATA = 0x20000005;
         private const uint RIDEV_INPUTSINK = 0x00000100;
+        // 单帧原始输入的合理上限（字节）：正常 HID 报告只有几十到几百字节，超过即视为异常长度
+        private const uint MaxRawInputSize = 65536;
         private const int HIDP_STATUS_SUCCESS = 0x00110000;
         private const int GWLP_WNDPROC = -4;
         // 两根手指都向使用者方向移动超过该逻辑坐标，才认定一次完整下滑，避免单指移动误触
@@ -1416,6 +1932,9 @@ namespace DesktopShell
 
         [DllImport("user32.dll")] private static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint threadId);
         [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("gdi32.dll")] private static extern int GetDeviceCaps(IntPtr hdc, int index);
         [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] private static extern bool GetCursorPos(out GPOINT pt);
         [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(GPOINT pt);
@@ -1471,6 +1990,9 @@ namespace DesktopShell
         private static int _progZone;
         private static int _progAccum;
         private static int _progLastAt;
+        // 跟手速度（px/ms，指数平滑）：参考 OpenHarmony 手势导航，快扫时降低距离门槛
+        private static int _progSpeedAt;
+        private static double _progSpeed;
         private static readonly List<Dictionary<string, object>> _progQueue = new List<Dictionary<string, object>>();
         // 记录上次触发时间而非「绝对截止时间」：TickCount 连续运行约 49.7 天后会变负，
         // 用无符号差值计算经过时间，首次触发与跨回绕后的冷却都保持正确
@@ -1691,6 +2213,8 @@ namespace DesktopShell
             uint headerSize = (uint)Marshal.SizeOf(typeof(RAWINPUTHEADER));
             uint size = 0;
             if (GetRawInputData(input, RID_INPUT, IntPtr.Zero, ref size, headerSize) != 0 || size == 0) return;
+            // 单帧 HID 报告远小于 64KB：异常长度直接丢弃，避免把非托管分配撑爆
+            if (size > MaxRawInputSize) return;
             IntPtr buffer = Marshal.AllocHGlobal((int)size);
             try
             {
@@ -1701,6 +2225,13 @@ namespace DesktopShell
                 int reportSize = Marshal.ReadInt32(buffer, (int)headerSize);
                 int reportCount = Marshal.ReadInt32(buffer, (int)headerSize + 4);
                 if (reportSize <= 0 || reportCount <= 0) return;
+                // 报告区必须完整落在本次读到的缓冲区里：设备自报的长度不可信，越界会读到野内存
+                long need = (long)headerSize + 8L + (long)reportSize * reportCount;
+                if (need > (long)size)
+                {
+                    Program.Log("gesture: raw report out of bounds size=" + size + " need=" + need);
+                    return;
+                }
                 for (int index = 0; index < reportCount; index++)
                     ObserveRawReport(IntPtr.Add(buffer, (int)headerSize + 8 + index * reportSize), (uint)reportSize);
             }
@@ -1773,6 +2304,8 @@ namespace DesktopShell
                 _hidLastX = cx;
                 _hidLastY = cy;
                 _hidActiveUntil = now + 300;
+                _progSpeed = 0;
+                _progSpeedAt = 0;
                 QueueProgress("begin", zone, 0, false);
                 return;
             }
@@ -1789,6 +2322,7 @@ namespace DesktopShell
             _hidAccum += inward * 3.3; // 设备坐标 → 统一的 500 分制（约 150 单位 = 一次完整滑动）
             if (_hidAccum < 0) _hidAccum = 0;
             if (_hidAccum > 500) _hidAccum = 500;
+            if (inward != 0) TrackSpeed(inward * 3.3, now);
             if (_hidAccum > 0)
             {
                 _progZone = _hidZone;
@@ -1960,11 +2494,33 @@ namespace DesktopShell
             }
         }
 
+        /// <summary>更新位移速度（指数平滑），供「快速轻扫也能提交」的判定使用</summary>
+        private static void TrackSpeed(double deltaPx, int now)
+        {
+            if (_progSpeedAt != 0)
+            {
+                int dt = now - _progSpeedAt;
+                if (dt > 0)
+                {
+                    double inst = Math.Abs(deltaPx) / dt;
+                    _progSpeed = _progSpeed * 0.6 + inst * 0.4;
+                }
+            }
+            else
+            {
+                _progSpeed = 0;
+            }
+            _progSpeedAt = now;
+        }
+
         /// <summary>累积一次边缘滚轮：progress = 位移 / 500（约半屏）。顶边只有全屏应用才跟手。</summary>
         private static void TrackProgress(int zone, int step, int now, GPOINT pt)
         {
             // 所有权令牌（阶段 2.4）：HID 双指手势期间，合成滚轮不再重复累积进度
             if (_hidActiveUntil != 0 && unchecked((uint)(now - _hidActiveUntil)) < 300) return;
+            // 向外滑动（顶边向上 / 底边向下）不启动跟手：
+            // 指针悬停在已展开的流体云里上滑时，交给岛渲染层收起，不能把云误撑大
+            if (step <= 0 && _progZone == 0) return;
             bool fullscreen = FullscreenAppAt(pt) != IntPtr.Zero;
             bool shellSurface = ShouldIgnore(pt); // 光标在壳自己的桌面 / 任务栏上
             if (zone == 1 || zone == 5)
@@ -1986,31 +2542,39 @@ namespace DesktopShell
                 if (_progZone != 0) QueueProgress("end", _progZone, Math.Min(1.0, _progAccum / 500.0), false);
                 _progZone = zone;
                 _progAccum = 0;
+                _progSpeed = 0;
+                _progSpeedAt = 0;
                 QueueProgress("begin", zone, 0, false);
             }
             _progAccum += step;
             if (_progAccum < 0) _progAccum = 0;
             if (_progAccum > 500) _progAccum = 500;
             _progLastAt = now;
+            TrackSpeed(step, now);
             QueueProgress("move", zone, _progAccum / 500.0, false);
         }
 
-        /// <summary>结束一次跟手：位移够就提交（发一次区域事件打开面板），否则取消。</summary>
+        /// <summary>结束一次跟手：距离够、或快速轻扫达到速度门槛就提交，否则取消。</summary>
         private static void EndProgress(int now)
         {
             if (_progZone == 0) return;
             int z = _progZone;
             double p = Math.Min(1.0, _progAccum / 500.0);
-            bool commit = p >= 0.45;
+            // 参考 OpenHarmony 手势导航：距离比例与释放速度共同判定。
+            // 慢速拖动仍需 45%；快速轻扫在约 12%~22% 位移即可触发。
+            bool fling = (p >= 0.22 && _progSpeed >= 0.8) || (p >= 0.12 && _progSpeed >= 2.0);
+            bool commit = p >= 0.45 || fling;
             _progZone = 0;
             _progAccum = 0;
+            _progSpeed = 0;
+            _progSpeedAt = 0;
             QueueProgress("end", z, p, commit);
             if (commit && !(_hasFired && unchecked((uint)(now - _lastFireAt)) < COOLDOWN_MS))
             {
                 _lastFireAt = now;
                 _hasFired = true;
                 lock (_eventLock) { _events.Enqueue(ZoneNameOf(z)); }
-                Program.Log("gesture: " + ZoneNameOf(z) + " (follow commit p=" + Math.Round(p, 2) + ")");
+                Program.Log("gesture: " + ZoneNameOf(z) + " (follow commit p=" + Math.Round(p, 2) + (fling ? " fling" : "") + ")");
             }
         }
 
@@ -2057,18 +2621,23 @@ namespace DesktopShell
 
         private static IntPtr HookCallback(int code, IntPtr wParam, IntPtr lParam)
         {
+            bool consume = false;
             if (code >= 0)
             {
+                int msg = (int)wParam.ToInt64();
                 try
                 {
-                    Observe((int)wParam.ToInt64(), (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT)));
+                    Observe(msg, (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT)));
+                    // 跟手期间吞掉滚轮：避免底层应用同时滚动（OpenHarmony inputMonitor 的消费语义）。
+                    // 只吞垂直滚轮；横向边缘手势不走 progress，保持原生横向滚动。
+                    if ((msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) && _progZone != 0) consume = true;
                 }
                 catch
                 {
                     // 钩子里绝不能抛：抛出去会影响系统输入
                 }
             }
-            // 一律原样放行，助手只观察不吞事件
+            if (consume) return (IntPtr)1;
             return CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
         }
 
@@ -2105,7 +2674,7 @@ namespace DesktopShell
                 bool overFullscreen = FullscreenAppAt(pt) != IntPtr.Zero;
                 bool overShell = ShouldIgnore(pt);
                 // 手机系统式顶栏下拉：全屏应用顶边一次拖动即可触发；小窗标题栏仍保留 Windows 原生拖拽
-                _dragZone = topZone ? (overFullscreen ? buttonZone : 0)
+                _dragZone = topZone ? ((overFullscreen && InTopStartBand(pt)) ? buttonZone : 0)
                                     : ((overFullscreen || overShell) ? buttonZone : 0);
                 _dragStartX = pt.X;
                 _dragStartY = pt.Y;
@@ -2120,11 +2689,17 @@ namespace DesktopShell
 
             int delta = (short)((data.mouseData >> 16) & 0xFFFF);
             int zone = EdgeAt(pt);
+            // 与 OpenHarmony 一致：手势起手后锁定区域，光标轻微漂出边缘不打断跟手
+            if (_progZone != 0) zone = _progZone;
             if (zone == 0 || delta == 0)
             {
                 if (zone == 0 && _progZone != 0) EndProgress(now);
                 return;
             }
+            // 全屏 / 最大化应用里只允许从最顶部 3% 起手：在应用顶部正常双指滚动不会被抢成下拉；
+            // 桌面态（没有全屏应用）仍保留 7% 热区，一次下滚即开面板
+            if ((zone == 1 || zone == 5) && _progZone == 0 &&
+                FullscreenAppAt(pt) != IntPtr.Zero && !InTopStartBand(pt)) return;
             // 垂直边缘（顶 / 底）：改为「跟手」——累积滚轮位移做 progress，停止滚动 240ms 后提交或取消
             if (msg == WM_MOUSEWHEEL && (zone == 1 || zone == 2 || zone == 5))
             {
@@ -2145,7 +2720,32 @@ namespace DesktopShell
             if (mon == IntPtr.Zero) return false;
             GMONITORINFO mi = new GMONITORINFO();
             mi.cbSize = Marshal.SizeOf(typeof(GMONITORINFO));
-            return GetMonitorInfo(mon, ref mi) && pt.Y <= mi.rcMonitor.T + EDGE_PX;
+            return GetMonitorInfo(mon, ref mi) && pt.Y <= mi.rcMonitor.T + TopStartPx(mi);
+        }
+
+        /// <summary>顶边起手带（3%）：全屏 / 最大化应用里必须从最顶部这条窄带开始下拉，
+        /// 之后跟手可以继续滑到 7% 热区内，避免用户在应用顶部正常滚动时被抢成下拉。</summary>
+        private static int TopStartPx(GMONITORINFO mi)
+        {
+            int h = mi.rcMonitor.B - mi.rcMonitor.T;
+            return Math.Max(EDGE_PX, (int)Math.Round(h * 0.03));
+        }
+
+        private static bool InTopStartBand(GPOINT pt)
+        {
+            IntPtr mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if (mon == IntPtr.Zero) return false;
+            GMONITORINFO mi = new GMONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(GMONITORINFO));
+            return GetMonitorInfo(mon, ref mi) && pt.Y <= mi.rcMonitor.T + TopStartPx(mi);
+        }
+
+        /// <summary>顶边系统热区高度。参考 OpenHarmony launcher：状态栏区域约占屏幕高 7%
+        /// （launcher 手势在此区域排除，交给系统），这里同样把这 7% 留给控制中心 / 流体云。</summary>
+        private static int TopBandPx(GMONITORINFO mi)
+        {
+            int h = mi.rcMonitor.B - mi.rcMonitor.T;
+            return Math.Max(EDGE_PX, (int)Math.Round(h * 0.07));
         }
 
         /// <summary>返回光标下整屏 / 最大化的第三方根窗口；小窗、壳前台和桌面不算。
@@ -2215,16 +2815,18 @@ namespace DesktopShell
             GMONITORINFO mi = new GMONITORINFO();
             mi.cbSize = Marshal.SizeOf(typeof(GMONITORINFO));
             if (!GetMonitorInfo(mon, ref mi)) return 0;
-            if (pt.Y <= mi.rcMonitor.T + EDGE_PX)
+            // 判定顺序与渲染层 gestureZone 保持一致：下 → 右 → 上 → 左，
+            // 否则屏幕角落两条链路会给出不同面板（顶右角曾出现 shade / niagara 相反）。
+            if (pt.Y >= mi.rcMonitor.B - 1 - EDGE_PX) return 2;
+            if (pt.X >= mi.rcMonitor.R - 1 - EDGE_PX) return 4;
+            if (pt.Y <= mi.rcMonitor.T + TopBandPx(mi))
             {
-                // 上缘中间一段留给灵动岛：唤醒流体云而不是控制中心
+                // 上缘中间一段留给流体云：唤醒流体云而不是控制中心（两侧才是控制中心）
                 int centerX = (mi.rcMonitor.L + mi.rcMonitor.R) / 2;
                 if (Math.Abs(pt.X - centerX) <= CLOUD_BAND_PX / 2) return 5;
                 return 1;
             }
-            if (pt.Y >= mi.rcMonitor.B - 1 - EDGE_PX) return 2;
             if (pt.X <= mi.rcMonitor.L + EDGE_PX) return 3;
-            if (pt.X >= mi.rcMonitor.R - 1 - EDGE_PX) return 4;
             return 0;
         }
 
@@ -2316,14 +2918,24 @@ namespace DesktopShell
 
         internal static SessionState Read(string dir)
         {
+            bool ok;
+            return ReadCore(dir, out ok);
+        }
+
+        /// <summary>读状态；ok=false 表示文件在但读不出来（损坏 / 无权限），调用方需按「可能拥有」保守处理</summary>
+        private static SessionState ReadCore(string dir, out bool ok)
+        {
+            ok = false;
             try
             {
                 string path = FilePath(dir);
-                if (!File.Exists(path)) return new SessionState();
+                if (!File.Exists(path)) { ok = true; return new SessionState(); }
                 string raw = File.ReadAllText(path, Encoding.UTF8).Trim();
-                if (raw.Length == 0) return new SessionState();
+                if (raw.Length == 0) { ok = true; return new SessionState(); }
                 SessionState state = Json.Deserialize<SessionState>(raw);
-                return state ?? new SessionState();
+                if (state == null) return new SessionState();
+                ok = true;
+                return state;
             }
             catch
             {
@@ -2331,23 +2943,59 @@ namespace DesktopShell
             }
         }
 
+        /// <summary>读不出来时按「上一轮可能由本服务隐藏过」处理：宁可把图标 / 任务栏显示回来，也不能留在隐藏态</summary>
+        private static SessionState ConservativeState()
+        {
+            return new SessionState { unclean = true, owned = true, hidden = true, taskbarOwned = true };
+        }
+
         private static void Write(string dir, SessionState state)
         {
+            string tmp = null;
             try
             {
                 state.updated = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss.fff");
-                File.WriteAllText(FilePath(dir), Json.Serialize(state), new UTF8Encoding(false));
+                string path = FilePath(dir);
+                // 原子写：先落临时文件再替换，避免写到一半被硬杀 / 断电留下半截 JSON
+                // （半截文件会让下次启动读不出状态，图标与任务栏就还不回原样）
+                tmp = path + ".tmp";
+                File.WriteAllText(tmp, Json.Serialize(state), new UTF8Encoding(false));
+                if (File.Exists(path))
+                {
+                    try { File.Replace(tmp, path, null); }
+                    catch (Exception e)
+                    {
+                        // 替换失败（个别文件系统不支持）：退回覆盖写，保证状态不丢
+                        Program.Log("replace state failed, fallback to overwrite: " + e.Message);
+                        File.Copy(tmp, path, true);
+                    }
+                }
+                else File.Move(tmp, path);
+                tmp = null;
             }
             catch (Exception e)
             {
                 Program.Log("write state failed: " + e.Message);
+            }
+            finally
+            {
+                if (tmp != null)
+                {
+                    try { File.Delete(tmp); } catch { }
+                }
             }
         }
 
         /// <summary>进程启动：上次未干净退出且是自己隐藏的，先还原再标记本轮未完成</summary>
         internal static void StartSession(string dir)
         {
-            SessionState state = Read(dir);
+            bool ok;
+            SessionState state = ReadCore(dir, out ok);
+            if (!ok)
+            {
+                Program.Log("recover: state unreadable, restoring icons and taskbar conservatively");
+                state = ConservativeState();
+            }
             if (state.unclean && state.owned && state.hidden)
             {
                 Program.Log("recover: previous session left icons hidden, restoring");
@@ -2386,7 +3034,13 @@ namespace DesktopShell
         /// <summary>只还原本服务隐藏过的图标与任务栏，不碰用户手动隐藏</summary>
         internal static void RestoreIfOwned(string dir)
         {
-            SessionState state = Read(dir);
+            bool ok;
+            SessionState state = ReadCore(dir, out ok);
+            if (!ok)
+            {
+                Program.Log("restore: state unreadable, restoring icons and taskbar conservatively");
+                state = ConservativeState();
+            }
             if (state.owned)
             {
                 Program.Log("restore: icons were hidden by helper, showing");

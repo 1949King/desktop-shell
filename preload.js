@@ -16,8 +16,11 @@ contextBridge.exposeInMainWorld('desktop', {
   getStats: () => ipcRenderer.invoke('shell:getStats'),
   getRecentFiles: () => ipcRenderer.invoke('shell:getRecentFiles'),
   getDesktopItems: () => ipcRenderer.invoke('shell:getDesktopItems'),
+  // 单个文件图标（文件面板按需加载用）
+  iconOf: (p) => ipcRenderer.invoke('icon:of', p),
   getRecentApps: () => ipcRenderer.invoke('shell:getRecentApps'),
   rememberApp: (entry) => ipcRenderer.invoke('shell:rememberApp', entry),
+  onRecentChanged: (cb) => ipcRenderer.on('shell:recentChanged', () => cb()),
   panelOpen: (name) => ipcRenderer.invoke('layer:panelOpen', name),
   panelClose: () => ipcRenderer.invoke('layer:panelClose'),
   // 点击穿透：指针不在壳的可交互元素上时，让点击穿到下面的应用（主进程带护栏）
@@ -37,12 +40,22 @@ contextBridge.exposeInMainWorld('desktop', {
   wallPassthrough: (on) => ipcRenderer.invoke('wall:passthrough', on),
   wallSetMode: (m) => ipcRenderer.invoke('wall:setMode', m),
   wallPickImage: () => ipcRenderer.invoke('wall:pickImage'),
+  folderPickCover: () => ipcRenderer.invoke('folder:pickCover'),
   wallPickFolder: () => ipcRenderer.invoke('wall:pickFolder'),
   wallPickVideo: () => ipcRenderer.invoke('wall:pickVideo'),
   fsRename: (p, n) => ipcRenderer.invoke('fs:rename', p, n),
   fsTrash: (p) => ipcRenderer.invoke('fs:trash', p),
   fsShowInFolder: (p) => ipcRenderer.invoke('fs:showInFolder', p),
   fsProperties: (p) => ipcRenderer.invoke('fs:properties', p),
+  // Windows 原生右键菜单能力（2026-12-09）
+  fsCopyToClipboard: (p, cut) => ipcRenderer.invoke('fs:copyToClipboard', p, !!cut),
+  fsCreateShortcut: (p, dest) => ipcRenderer.invoke('fs:createShortcut', p, dest),
+  fsSendToTargets: () => ipcRenderer.invoke('fs:sendToTargets'),
+  fsSendTo: (t, p) => ipcRenderer.invoke('fs:sendTo', t, p),
+  fsZip: (p) => ipcRenderer.invoke('fs:zip', p),
+  fsInvokeVerb: (p, v) => ipcRenderer.invoke('fs:invokeVerb', p, v),
+  // 系统原生「经典」右键菜单（含第三方 Shell 扩展）；p 传 'desktop' 表示桌面背景
+  nativeMenu: (p) => ipcRenderer.invoke('shell:nativeMenu', p),
   getUwp: () => ipcRenderer.invoke('shell:getUwp'),
   launchUwp: (id) => ipcRenderer.invoke('shell:launchUwp', id),
   getAutostart: () => ipcRenderer.invoke('app:getAutostart'),
@@ -70,6 +83,7 @@ contextBridge.exposeInMainWorld('desktop', {
   onTaskbarState: (cb) => ipcRenderer.on('taskbar:state', (_e, hidden) => cb(hidden)),
   windowsList: () => ipcRenderer.invoke('windows:list'),
   windowsActivate: (h) => ipcRenderer.invoke('windows:activate', h),
+  windowsMinimize: (h) => ipcRenderer.invoke('windows:minimize', h),
   windowsThumb: (h) => ipcRenderer.invoke('windows:thumb', h),
   trayList: () => ipcRenderer.invoke('tray:list'),
   trayClick: (t) => ipcRenderer.invoke('tray:click', t),
@@ -77,6 +91,8 @@ contextBridge.exposeInMainWorld('desktop', {
   paletteClose: () => ipcRenderer.invoke('palette:close'),
   onPaletteOpen: (cb) => ipcRenderer.on('palette:open', () => cb()),
   onPanelOpen: (cb) => ipcRenderer.on('panel:open', (_e, name) => cb(name)),
+  // 主进程要求收起面板（应用切前台 / 云手势顶替面板）：渲染层走原有收起动画后回 layer:panelClose
+  onPanelDismiss: (cb) => ipcRenderer.on('panel:dismiss', () => cb()),
   radioGet: () => ipcRenderer.invoke('radio:get'),
   radioSet: (kind, state) => ipcRenderer.invoke('radio:set', kind, state),
   toggleGet: () => ipcRenderer.invoke('toggle:get'),
@@ -114,9 +130,14 @@ contextBridge.exposeInMainWorld('desktop', {
   // 灵动岛（L3 独立窗口）：按内容尺寸调整窗口、请求隐藏、被手势唤出
   islandResize: (w, h) => ipcRenderer.send('island:resize', w, h),
   islandHide: () => ipcRenderer.send('island:hide'),
+  // 动画期间整块穿透，避免窗口预撑后透明区域接住点击
+  islandIgnoreMouse: (ignore) => ipcRenderer.send('island:ignoreMouse', !!ignore),
+  reportCloudState: (state) => ipcRenderer.send('island:cloudState', String(state || '')),
   onIslandOpen: (cb) => ipcRenderer.on('island:open', () => cb()),
   // 云已交给独立岛窗口：主壳隐藏自己的胶囊，避免出现两个云
   islandInUse: () => ipcRenderer.invoke('island:inUse'),
+  // 控制中心里下滑 / 上滑唤出流体云（由主进程统一走 summonIsland）
+  islandSummon: () => ipcRenderer.invoke('island:summon'),
   onCloudExternal: (cb) => ipcRenderer.on('shell:cloudExternal', () => cb()),
   // 拖拽进来的文件取真实路径（Electron 32+ 移除了 File.path）
   pathForFile: (file) => { try { return webUtils.getPathForFile(file) || '' } catch { return '' } },
@@ -125,6 +146,7 @@ contextBridge.exposeInMainWorld('desktop', {
   relaunchAdmin: () => ipcRenderer.invoke('app:relaunchAdmin'),
   weatherGet: (force) => ipcRenderer.invoke('weather:get', force),
   openUri: (u) => ipcRenderer.invoke('shell:openUri', u),
+  power: (action) => ipcRenderer.invoke('shell:power', action),
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   settingsSet: (p) => ipcRenderer.invoke('settings:set', p),
   // 主题包导出 / 导入（JSON，包含配色 / 卡片主题 / 性能档 / 布局 / 外观微调）
@@ -142,6 +164,9 @@ contextBridge.exposeInMainWorld('desktop', {
   onUpdateState: (cb) => ipcRenderer.on('update:state', (_e, s) => cb(s)),
   // 应用右键菜单：新建文件夹 / 以管理员身份运行 / 进程顶层窗口 / 结束进程（先礼貌关闭，必要时强制）
   newFolder: () => ipcRenderer.invoke('desktop:newFolder'),
+  newTextFile: () => ipcRenderer.invoke('desktop:newTextFile'),
+  pasteToDesktop: () => ipcRenderer.invoke('desktop:paste'),
+  openTerminal: () => ipcRenderer.invoke('desktop:openTerminal'),
   runAsAdmin: (p) => ipcRenderer.invoke('app:runAsAdmin', p),
   processWindows: (pid) => ipcRenderer.invoke('app:processWindows', pid),
   closeProcess: (pid, force) => ipcRenderer.invoke('app:closeProcess', pid, !!force),

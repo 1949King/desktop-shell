@@ -1,6 +1,6 @@
 {
   "name": "win-desktop-shell",
-  "version": "0.6.7",
+  "version": "0.6.8",
   "private": true,
   "description": "Windows 桌面外壳：桌面层模式 + 鸿蒙大文件夹 + Niagara 列表 + 通知中心",
   "author": "local",
@@ -11,6 +11,7 @@
     "start": "electron .",
     "shot": "electron . --screenshot",
     "probe": "electron . --probe",
+    "bench": "electron . --bench",
     "dist": "npm run build:helper && electron-builder --win nsis"
   },
   "devDependencies": {
@@ -24,6 +25,7 @@
   "build": {
     "appId": "com.local.desktopshell",
     "productName": "DesktopShell",
+    "artifactName": "DesktopShell-Setup-${version}.${ext}",
     "directories": {
       "output": "dist",
       "buildResources": "build"
@@ -83,6 +85,8 @@
         "from": "tools/repair-start.bat",
         "to": "修复启动.bat"
       }
-    ]
+    ],
+    "npmRebuild": false,
+    "buildDependenciesFromSource": false
   }
 }

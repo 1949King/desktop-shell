@@ -39,8 +39,12 @@ const ACTION_TO_CMD = {
   wallProbe: 'wall.probe',
   // 剪贴板序号（轻量监听：序号没变就不读剪贴板内容）
   clipSeq: 'clip.seq',
+  // 系统原生「经典」右键菜单（含第三方 Shell 扩展）
+  nativeMenu: 'shell.contextmenu',
   // 系统通知状态：区分无边框全屏 / 独占全屏（D3D fullscreen），灵动岛据此避让
   'state.notification': 'state.notification',
+  // 可见窗口列表：Dock 运行态 / 任务栏用（毫秒级，替代每次拉 PowerShell）
+  'windows:list': 'windows.list',
 }
 
 let exePath = ''
@@ -76,9 +80,24 @@ function init(opts) {
   log = typeof opts.log === 'function' ? opts.log : () => {}
   closing = false
   onDegraded = typeof opts.onDegraded === 'function' ? opts.onDegraded : null
+  promotePendingHelper()
   enabled = process.env.DESKTOP_HELPER !== '0' && fs.existsSync(exePath)
   if (!enabled) log('helper: DesktopSvc.exe 不可用，使用 PowerShell 回退')
   return enabled
+}
+
+/** 构建时若 exe 被占用（壳正在跑 / 其他会话持有），build-helper 会留下 .pending.exe；
+ *  这里在壳启动、助手尚未运行时把它换上，用户不必手动关壳再编译。 */
+function promotePendingHelper() {
+  try {
+    const pending = path.join(path.dirname(exePath), 'DesktopSvc.pending.exe')
+    if (!fs.existsSync(pending)) return
+    try { fs.rmSync(exePath, { force: true }) } catch { return } // 仍被占用：下次启动再试
+    fs.renameSync(pending, exePath)
+    log('helper: promoted pending build')
+  } catch (e) {
+    log('helper: promote pending failed ' + String((e && e.message) || e))
+  }
 }
 
 function isEnabled() {

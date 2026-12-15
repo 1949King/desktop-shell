@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$Action = 'list',
   [long]$Hwnd = 0,
   [long]$ShellPid = 0,
@@ -80,6 +80,8 @@ public class ShellCtl {
 
     public static List<Dictionary<string, object>> List() {
         var res = new List<Dictionary<string, object>>();
+        // 当前前台窗口：任务栏据此高亮「正在使用的窗口」
+        long fg = GetForegroundWindow().ToInt64();
         EnumWindows(delegate (IntPtr h, IntPtr l) {
             if (!IsWindowVisible(h)) return true;
             int len = GetWindowTextLength(h);
@@ -94,6 +96,9 @@ public class ShellCtl {
             d["h"] = h.ToInt64();
             d["title"] = title;
             d["pid"] = (int)pid;
+            d["active"] = (h.ToInt64() == fg);
+            // 是否最小化：流体云「后台活动」堆叠卡用它筛出仍在运行、被收进任务栏的应用
+            d["min"] = IsIconic(h);
             // 进程名（不含 .exe）：Dock 用它把「运行中的窗口」对回应用图标
             try { d["exe"] = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); } catch { d["exe"] = ""; }
             res.Add(d);
@@ -115,6 +120,12 @@ public class ShellCtl {
         ShowWindow(p, 9);
         BringWindowToTop(p);
         SetForegroundWindow(p);
+    }
+
+    // 最小化窗口（点击任务栏上「当前前台窗口」时收起）
+    public static void Minimize(long h) {
+        IntPtr p = new IntPtr(h);
+        ShowWindow(p, 6);
     }
 
     // 通知「跳到应用窗口」：按进程名候选（逗号分隔）找到最靠上的可见 / 最小化主窗口并激活。
@@ -372,6 +383,7 @@ switch ($Action) {
   'taskbar-show' { [ShellCtl]::Taskbar($false); Write-Output 'OK' }
   'taskbar-state' { Write-Output ([string][ShellCtl]::TaskbarVisible()).ToLower() }
   'activate' { if ($Hwnd -ne 0) { [ShellCtl]::Activate($Hwnd) }; Write-Output 'OK' }
+  'minimize' { if ($Hwnd -ne 0) { [ShellCtl]::Minimize($Hwnd) }; Write-Output 'OK' }
   # 通知「跳到应用窗口」：按进程名候选找到主窗口并激活；输出 ASCII JSON {"found":...,"h":...}
   'appactivate' {
     $json = ConvertTo-Json -InputObject ([ShellCtl]::ActivateApp($Name)) -Compress
@@ -462,7 +474,8 @@ switch ($Action) {
   }
   default {
     $list = [ShellCtl]::List() | ForEach-Object {
-      [pscustomobject]@{ h = $_.h; title = $_.title; pid = $_.pid }
+      # exe 传给 Dock / 任务栏：用于把运行中的窗口对回应用图标并显示运行态
+      [pscustomobject]@{ h = $_.h; title = $_.title; pid = $_.pid; exe = $_.exe; active = $_.active; min = $_.min }
     }
     $json = ConvertTo-Json -InputObject @($list) -Compress -Depth 4
     if ($Out) {

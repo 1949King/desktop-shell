@@ -3,6 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <title>桌面外壳 v3</title>
+  <!-- 内容安全策略（2026-12-09）：脚本只允许本目录的 .js 文件，禁止内联脚本 / 内联事件 / eval；
+       样式保留 unsafe-inline（页面里有几处内联 style 属性）；图片 / 视频 / iframe 允许本地文件与 data:。
+       内联启动守卫已外置为 ./boot-guard.js。 -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data: blob: https:; media-src 'self' file: data: blob:; frame-src 'self' file:; connect-src 'self' file:; object-src 'none'; base-uri 'none'; form-action 'none'" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -23,6 +27,7 @@
   <!-- 流体云（灵动岛）：顶部中央胶囊，随事件形变 -->
   <div id="fluid-cloud" class="fluid-cloud" data-state="idle">
     <div class="fc-inner">
+      <div class="fc-stack-ghost" id="fc-stack-ghost"></div>
       <div class="fc-dot"></div>
       <div class="fc-main">
         <div class="fc-title" id="fc-title">桌面外壳</div>
@@ -31,6 +36,7 @@
       <div class="fc-cover" id="fc-cover"></div>
       <div class="fc-wave" id="fc-wave"><i></i><i></i><i></i></div>
       <div class="fc-badge hidden" id="fc-badge" title="文件暂存架"></div>
+      <div class="fc-stack-count hidden" id="fc-stack-count" title="后台活动：点击切换"></div>
       <div class="fc-actions" id="fc-actions"></div>
       <div class="fc-progress" id="fc-progress"></div>
       <div class="fc-time hidden" id="fc-time"></div>
@@ -86,6 +92,7 @@
       <div class="dd-head">
         <button id="dd-back">‹ 返回</button>
         <span id="dd-title">文件夹</span>
+        <input id="dd-search" type="text" placeholder="在文件夹内搜索…" autocomplete="off" spellcheck="false" />
       </div>
       <div id="dd-grid" class="dd-grid"></div>
     </div>
@@ -94,6 +101,7 @@
   <!-- 抽屉二：Niagara 列表（右缘左滑 / Alt+3） -->
   <aside id="niagara" class="sheet sheet-right">
     <div class="ni-head">全部应用</div>
+    <input id="ni-search" type="text" placeholder="搜索应用…" autocomplete="off" spellcheck="false" />
   </aside>
   <div id="ni-label" class="ni-label hidden"></div>
 
@@ -252,13 +260,19 @@
     </div>
   </footer>
 
+  <!-- 任务栏自定义面板（V5.6）：右键任务栏打开 -->
+  <div id="tb-custom" class="tb-custom hidden" role="dialog" aria-label="任务栏设置"></div>
+
+  <!-- 开始菜单浮层（V5.6）：文档 / 图片 / 设置 / 所有应用 / 电源 -->
+  <div id="startmenu" class="startmenu hidden" role="menu" aria-label="开始菜单"></div>
+
   <!-- 托盘向上展开浮层（沉浸栏 ^ / Dock 右端入口） -->
   <div id="traypop" class="traypop" role="dialog" aria-label="托盘与后台应用"></div>
 
   <!-- 桌面右键菜单 -->
   <div id="cmenu" class="cmenu hidden"></div>
 
-  <!-- 全局错误边界浮层：任何 JS 异常都不留白屏，给出「可恢复」操作（由下方内联守卫控制） -->
+  <!-- 全局错误边界浮层：任何 JS 异常都不留白屏，给出「可恢复」操作（由 ./boot-guard.js 控制） -->
   <div id="recover" class="recover hidden" role="alertdialog" aria-label="界面可恢复提示">
     <div class="recover-card">
       <div class="recover-icon">!</div>
@@ -329,111 +343,8 @@
     </div>
   </section>
 
-  <script>
-  /* 全局错误边界：必须先于 app.js 执行——app.js 整体解析失败、启动中途抛错、启动卡住不返回，
-     这三种情况 app.js 自己的兜底都走不到，只会在全屏透明壳上留一片「白屏 / 空桌面」。
-     职责：① 启动阶段任何未捕获异常 → 弹「可恢复」浮层（重载 / 还原原生桌面）；
-           ② 启动 25s 未完成 → 同样弹浮层；③ 启动完成后的零散异常 → 只回报主进程 + 限频 toast，不打扰。 */
-  (function () {
-    var MAX_RELOAD = 3
-    var BOOT_TIMEOUT_MS = 25000
-    var TOAST_GAP_MS = 60000
-    var KEY = 'shell-recover-reloads'
-    var bootDone = false
-    var bootTimer = 0
-    var lastToastAt = 0
-    function $(id) { return document.getElementById(id) }
-    function reloads() { try { return parseInt(sessionStorage.getItem(KEY) || '0', 10) || 0 } catch (e) { return 0 } }
-    function setReloads(n) { try { sessionStorage.setItem(KEY, String(n)) } catch (e) {} }
-    function report(source, text) {
-      try { if (window.desktop && window.desktop.reportError) window.desktop.reportError(source, String(text).slice(0, 300)) } catch (e) {}
-    }
-    /** 启动完成后的零散异常：记日志 + 每分钟至多一次 toast，绝不弹浮层 */
-    function soft(err) {
-      var msg = err && err.message ? err.message : String(err)
-      report('error', msg)
-      var now = Date.now()
-      if (now - lastToastAt < TOAST_GAP_MS) return
-      lastToastAt = now
-      try { if (typeof window.toast === 'function') window.toast('界面出了点问题，已自动跳过') } catch (e) {}
-    }
-    /** 致命：弹「可恢复」浮层。连续重载超过 MAX_RELOAD 次仍未起来 → 关闭重载入口，改指引一键修复 */
-    function fatal(err, label) {
-      var msg = err && err.message ? err.message : String(err)
-      var where = err && err.stack ? String(err.stack).split('\n')[1] : ''
-      report('fatal', (label || '') + ' ' + msg)
-      var box = $('recover')
-      if (!box) return
-      var n = reloads()
-      $('recover-detail').textContent = (label ? label + '：' : '') + msg + (where ? '\n' + where.trim() : '')
-      var hint = $('recover-hint')
-      var btn = $('recover-reload')
-      if (n >= MAX_RELOAD) {
-        btn.disabled = true
-        btn.textContent = '重载仍未恢复'
-        hint.textContent = '已连续重载 ' + n + ' 次仍未恢复：请右键托盘图标 →「一键修复启动」，或选「还原原生桌面」。'
-      } else {
-        btn.disabled = false
-        btn.textContent = '重新加载界面'
-        hint.textContent = n ? '已重载 ' + n + ' 次' : ''
-      }
-      var nativeBtn = $('recover-native')
-      if (nativeBtn) nativeBtn.style.display = (window.desktop && window.desktop.hide) ? '' : 'none'
-      box.classList.remove('hidden')
-    }
-    function hide() { var box = $('recover'); if (box) box.classList.add('hidden') }
-
-    // 捕获阶段：同时接到 <script src> / 样式表等资源加载失败（它们不冒泡到 window）
-    window.addEventListener('error', function (e) {
-      if (e && e.target && e.target !== window && e.target.tagName) {
-        var tag = String(e.target.tagName).toUpperCase()
-        var url = e.target.src || e.target.href || tag
-        // 单个图标损坏只影响该图标：记录并移除破图，不能升级成整页恢复窗口遮住面板 / 流体云
-        if (tag === 'IMG') {
-          report('resource', String(url).slice(0, 300) + ' 加载失败')
-          try { e.target.remove() } catch (err) {}
-          return
-        }
-        if (!bootDone) fatal(new Error(String(url).slice(0, 300) + ' 加载失败'), '资源')
-        return
-      }
-      if (bootDone) soft(e.error || e.message)
-      else fatal(e.error || e.message || '脚本异常', '脚本异常')
-    }, true)
-    window.addEventListener('unhandledrejection', function (e) {
-      var r = e && e.reason
-      if (bootDone) soft(r)
-      else fatal(r, '未处理的 Promise')
-    })
-
-    var reloadBtn = $('recover-reload')
-    if (reloadBtn) reloadBtn.addEventListener('click', function () {
-      setReloads(reloads() + 1)
-      location.reload()
-    })
-    var nativeBtn = $('recover-native')
-    if (nativeBtn) nativeBtn.addEventListener('click', function () {
-      try { if (window.desktop && window.desktop.hide) window.desktop.hide() } catch (e) {}
-    })
-
-    window.__shellGuard = {
-      /** 接管 app.js 的 boot：成功 → 标记启动完成并清零重载计数；抛错 → 浮层；超时 → 浮层 */
-      run: function (boot) {
-        bootTimer = setTimeout(function () { if (!bootDone) fatal(new Error('启动超过 ' + BOOT_TIMEOUT_MS / 1000 + ' 秒仍未完成'), '启动超时') }, BOOT_TIMEOUT_MS)
-        Promise.resolve().then(boot).then(function () {
-          bootDone = true
-          clearTimeout(bootTimer)
-          setReloads(0)
-          hide()
-        }, function (err) {
-          clearTimeout(bootTimer)
-          fatal(err, '启动失败')
-        })
-      },
-      fatal: fatal,
-    }
-  })();
-  </script>
+  <!-- 全局错误边界：外置脚本，必须先于 app.js 执行（严格 CSP 下不再允许内联脚本） -->
+  <script src="./boot-guard.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

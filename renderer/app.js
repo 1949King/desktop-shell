@@ -20,6 +20,15 @@ const el = (tag, cls, html) => {
   if (html != null) node.innerHTML = html
   return node
 }
+/* 用户 / 外部数据专用：文件名、窗口标题、通知正文、歌词、剪贴板文本、天气与媒体信息都来自文件系统、
+   别的进程或网络，写进 innerHTML 会把「<img src=x onerror=...>」变成真的可执行标签。
+   这些内容一律走 textContent（配合 index.html 的 CSP，脚本注入面再收一层）。 */
+const elText = (tag, cls, text) => {
+  const node = document.createElement(tag)
+  if (cls) node.className = cls
+  if (text != null) node.textContent = String(text)
+  return node
+}
 
 /* ── 线性图标：统一描边 / 圆角 / 尺寸基线 ───────────────────────────────
    界面小图标全部走同一套 24×24 线框：描边 1.75、圆头圆角、stroke 跟随文字颜色，
@@ -112,12 +121,15 @@ function iconNode(app) {
     img.src = app.icon
     img.draggable = false
     img.alt = ''
+    // 图标懒加载：Dock / 抽屉 / 波浪列表共用，减少首屏解码压力
+    img.loading = 'lazy'
+    img.decoding = 'async'
     wrap.appendChild(img)
   } else if (app.name) {
     // 无图标（如 UWP）：用首字母色块代替
     const ch = app.name.trim().charAt(0)
     const hue = [...app.name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7)
-    const tile = el('div', 'ph-letter', ch)
+    const tile = elText('div', 'ph-letter', ch)
     tile.style.background = `linear-gradient(140deg, hsl(${hue} 70% 58%), hsl(${(hue + 40) % 360} 70% 44%))`
     wrap.appendChild(tile)
   } else {
@@ -175,14 +187,20 @@ async function launch(app) {
   if (app.uwp) {
     const r = await window.desktop.launchUwp(app.uwp)
     toast(r && r.ok ? `正在启动：${app.name}` : `启动失败：${(r && r.error) || '未知错误'}`)
-    if (r && r.ok) closePanelsForLaunch()
+    if (r && r.ok) {
+      // UWP 没有可执行路径，也要记一笔，否则 Dock 最近区看不到 UWP 应用
+      window.desktop.rememberApp({ name: app.name, path: app.path, icon: app.icon || '' })
+      setTimeout(() => { refreshRecent(); refreshDockRecentOnly() }, 700)
+      closePanelsForLaunch()
+    }
     return
   }
   const res = await window.desktop.launch(app.path)
   if (res && res.ok) {
     window.desktop.rememberApp({ name: app.name, path: app.path, icon: app.icon || '' })
     toast(`正在启动：${app.name}`)
-    setTimeout(refreshRecent, 700)
+    // 记录是异步落盘的：等一拍再刷新最近区（只动最近区，固定图标不跟着重建），刚启动的应用才会立刻出现
+    setTimeout(() => { refreshRecent(); refreshDockRecentOnly() }, 700)
     closePanelsForLaunch()
   } else {
     toast(`启动失败：${(res && res.error) || '未知错误'}`)
@@ -236,14 +254,32 @@ function renderDock() {
   ]
   const picked = []
   const used = new Set()
-  for (const re of preferred) {
-    const hit = state.apps.find((a) => re.test(a.name) && !used.has(a.id))
-    if (hit) { picked.push(hit); used.add(hit.id) }
+  // 用户管理过 Dock（settings.dockPinned 为数组）后，以该列表为唯一来源，不再自动补满
+  if (Array.isArray(state.settings.dockPinned)) {
+    const byKey = new Map()
+    for (const a of state.apps) {
+      const k = dockKeyOf(a)
+      if (!byKey.has(k)) byKey.set(k, a)
+    }
+    for (const key of state.settings.dockPinned) {
+      const app = byKey.get(key)
+      if (!app || used.has(app.id)) continue
+      picked.push(app)
+      used.add(app.id)
+      if (picked.length >= DOCK_PINNED_MAX) break
+    }
+  } else {
+    for (const re of preferred) {
+      const hit = state.apps.find((a) => re.test(a.name) && !used.has(a.id))
+      if (hit) { picked.push(hit); used.add(hit.id) }
+    }
+    for (const a of state.apps) {
+      if (picked.length >= 7) break
+      if (!used.has(a.id)) { picked.push(a); used.add(a.id) }
+    }
   }
-  for (const a of state.apps) {
-    if (picked.length >= 7) break
-    if (!used.has(a.id)) { picked.push(a); used.add(a.id) }
-  }
+  lastDockKeys = picked.map(dockKeyOf)
+  lastDockPicked = picked
   for (const app of picked) {
     const item = el('div', 'dock-item')
     item.appendChild(iconNode(app))
@@ -251,21 +287,39 @@ function renderDock() {
     tip.textContent = app.name
     item.appendChild(tip)
     item.addEventListener('click', () => onDockClick(item, app))
-    dockMeta.set(item, { app, recent: false }) // 右键菜单用：固定区（不显示「从 Dock 移除」）
+    dockMeta.set(item, { app, recent: false, pinned: true }) // 右键菜单用：固定区
     host.appendChild(item)
   }
-  // 右端 ^ 入口：托盘向上展开（非沉浸模式也能用，与沉浸栏 ^ 同一浮层）
-  const trayItem = el('div', 'dock-item dock-tray')
-  trayItem.id = 'dock-tray'
-  trayItem.appendChild(el('span', 'dock-tray-chevron', '⌃'))
-  const trayTip = el('div', 'tip')
-  trayTip.textContent = '托盘 · 后台应用'
-  trayItem.appendChild(trayTip)
-  trayItem.addEventListener('click', () => openTrayPop(trayItem))
-  trayItem.addEventListener('pointerenter', () => { refreshTrayPop() }) // 悬停即预取，点击时直接展示缓存
-  host.appendChild(trayItem)
-  // 「最近使用」区异步追加（固定部分已同步画完），插在托盘入口左侧
-  appendDockRecent(++dockRenderSeq, host, trayItem, picked).catch(() => {})
+  // 右端 ⚙ 入口（V5.6）：原托盘 ⌃ 已移到任务栏，这里改为 Dock 设置（图标大小 / 间距 / 位置 / 自动隐藏）
+  const moreItem = el('div', 'dock-item dock-more')
+  moreItem.id = 'dock-more'
+  moreItem.appendChild(el('span', 'dock-more-icon', svgIcon('settings')))
+  const moreTip = el('div', 'tip')
+  moreTip.textContent = 'Dock 设置'
+  moreItem.appendChild(moreTip)
+  moreItem.addEventListener('click', (e) => {
+    e.stopPropagation()
+    openDockSettings(moreItem)
+  })
+  host.appendChild(moreItem)
+  // 先用上一次的最近区同步铺一遍（避免等 IPC 的几十毫秒里图标整排消失再回来），再异步校正
+  fillDockRecent(host, moreItem, dockRecentCache)
+  // 「最近使用」区异步追加（固定部分已同步画完），插在更多入口左侧
+  appendDockRecent(++dockRenderSeq, host, moreItem, picked)
+    .then(() => refreshDockRunning()) // 最近区就绪后再补「运行中但未在 Dock」的应用
+    .catch(() => {})
+}
+
+/** 只重排「最近使用」区（最近记录变化时用）：不重建固定区，固定图标不闪、运行态和缩略图都不用重来 */
+async function refreshDockRecentOnly() {
+  const host = $('#dock')
+  const more = $('#dock-more')
+  if (!host || !more || !more.isConnected) return
+  if (document.body.classList.contains('shell-sleeping')) return
+  try {
+    await appendDockRecent(++dockRenderSeq, host, more, lastDockPicked)
+    refreshDockRunning()
+  } catch {}
 }
 
 /* ── Dock「最近使用」区 ────────────────────────────────
@@ -273,11 +327,161 @@ function renderDock() {
    与固定区之间用一条细分隔线区分，Dock 应用图标补到 DOCK_MAX 个为止（不含托盘入口） */
 const DOCK_MAX = 11
 const dockMeta = new WeakMap() // dock-item 节点 → { app, recent }，右键菜单据此取应用
+let lastDockKeys = [] // 当前 Dock 固定区的去重键快照：首次固定时继承默认 Dock，避免只剩一个
+let lastDockPicked = [] // 当前固定区的应用对象快照：只刷最近区时复用它算可用名额
 let dockRenderSeq = 0 // 每次重画 +1；旧的异步追加发现序号变了就放弃，防重复追加 / 乱序
+let dockRecentCache = [] // 上一次画出的最近区应用：重画时先同步铺上，避免整排图标闪空
+const DOCK_RECENT_SEP_ID = 'dock-recent-sep'
+
+/** 在托盘入口前（重新）铺最近区：先清掉上一批再插入，全部在同一个任务里完成，不留空档 */
+function fillDockRecent(host, anchor, apps) {
+  const list = Array.isArray(apps) ? apps : []
+  for (const it of [...host.querySelectorAll('.dock-recent')]) it.remove()
+  const oldSep = document.getElementById(DOCK_RECENT_SEP_ID)
+  if (oldSep) oldSep.remove()
+  if (!list.length) return
+  const sep = el('div', 'dock-sep')
+  sep.id = DOCK_RECENT_SEP_ID
+  host.insertBefore(sep, anchor)
+  for (const app of list) {
+    const item = mkDockItem(app)
+    item.classList.add('dock-recent')
+    dockMeta.set(item, { app, recent: true })
+    host.insertBefore(item, anchor)
+  }
+}
 
 // 去重键：有 path 按 path（Windows 路径不分大小写），UWP 没有 path 按 name
 function dockKeyOf(app) {
   return app.path ? 'p:' + String(app.path).toLowerCase() : 'n:' + String(app.name || '').trim().toLowerCase()
+}
+
+/** 固定应用到 Dock（V5.5）：右键菜单与拖放共用同一入口 */
+async function pinAppToDock(app) {
+  if (!app) return
+  const key = dockKeyOf(app)
+  const current = Array.isArray(state.settings.dockPinned) ? state.settings.dockPinned.slice() : lastDockKeys.slice()
+  if (current.includes(key)) { toast('这个应用已经在 Dock 里了'); return }
+  if (current.length >= DOCK_PINNED_MAX) { toast('Dock 固定区最多 ' + DOCK_PINNED_MAX + ' 个'); return }
+  current.push(key)
+  state.settings.dockPinned = current
+  try { await window.desktop.settingsSet({ dockPinned: current }) } catch {}
+  // 固定后它由固定区渲染：先把缓存里的同一条摘掉，重画时不会出现「固定区 + 最近区」双份
+  dockRecentCache = dockRecentCache.filter((a) => dockKeyOf(a) !== key)
+  renderDock()
+  toast('已固定到 Dock：' + (app.name || '应用'))
+}
+
+/* ── 拖拽会话（V5.5）：统一「能拖到哪」的规则 ──
+   1) 拖起时把可落点显式标出来（桌面 / Dock / 文件夹区）；
+   2) 从面板里拖应用出来时立刻收起面板，让桌面和 Dock 露出来；
+   3) 松手落在面板 / 遮罩上不再兜底「钉到桌面」，落点语义不再模糊。 */
+let dragHintShown = false
+function beginDragSession(kind) {
+  document.body.classList.add('is-dragging')
+  document.body.dataset.dragKind = kind || 'app'
+  dragHintShown = false
+}
+function endDragSession() {
+  document.body.classList.remove('is-dragging')
+  delete document.body.dataset.dragKind
+}
+function isDesktopDropZone(node) {
+  return !!(node && node.closest && node.closest('#home') && !node.closest('#dock'))
+}
+function bindDragSession() {
+  if (document.documentElement.dataset.dragSessionBound) return
+  document.documentElement.dataset.dragSessionBound = '1'
+  // 捕获阶段：先于各元素自己的 dragstart 生效
+  document.addEventListener('dragstart', (e) => {
+    const t = e.target
+    let kind = 'app'
+    if (t && t.closest) {
+      if (t.closest('.dk-item')) kind = 'pinned'
+      else if (t.closest('.pack-card')) kind = 'pack'
+      else if (t.closest('.folder')) kind = 'folder'
+    }
+    beginDragSession(kind)
+    if (kind === 'app' && panel.current) { try { panel.close() } catch {} }
+  }, true)
+  document.addEventListener('dragend', endDragSession, true)
+  document.addEventListener('drop', () => window.setTimeout(endDragSession, 0), true)
+}
+
+/** Dock 拖放接收（V5.5）：从抽屉 / Niagara / 桌面把应用图标拖到 Dock 即固定 */function bindDockDrop() {
+  const host = $('#dock')
+  if (!host || host.dataset.dockDrop) return
+  host.dataset.dockDrop = '1'
+  host.addEventListener('dragover', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    // dropEffect 必须是 effectAllowed 允许的操作：应用拖出是 copy，桌面图标拖出是 move。
+    // 写死 copy 会让桌面图标拖进来被判「禁止放置」，松手没反应。
+    if (e.dataTransfer) {
+      const a = String(e.dataTransfer.effectAllowed || 'all').toLowerCase()
+      const canCopy = a === 'all' || a === 'uninitialized' || a === 'copy' || a === 'copylink' || a === 'copymove'
+      e.dataTransfer.dropEffect = canCopy ? 'copy' : (a === 'link' || a === 'linkmove' ? 'link' : 'move')
+    }
+    host.classList.add('drop-target')
+  })
+  host.addEventListener('dragleave', (e) => {
+    if (!host.contains(e.relatedTarget)) host.classList.remove('drop-target')
+  })
+  host.addEventListener('drop', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    host.classList.remove('drop-target')
+    let p = null
+    try { p = JSON.parse(e.dataTransfer.getData('application/json')) } catch {}
+    if (!p) return
+    let app = null
+    if (p.kind === 'app') app = { name: p.name, path: p.path, uwp: p.uwp }
+    // 桌面固定图标拖过来时只带 key，按 path / uwp / name 反查真实应用
+    else if (p.kind === 'pinned') {
+      app = state.apps.find((a) => (a.path && a.path === p.key) || (a.uwp && a.uwp === p.key) || a.name === p.key) || { name: p.key }
+    }
+    if (app) pinAppToDock(app)
+  })
+}
+
+// 固定区最多 9 个，留出位置让「拖动应用进 Dock」直接可用（总上限仍由 DOCK_MAX 控制）
+const DOCK_PINNED_MAX = 9
+
+/** 当前固定区应用的 key 列表：用户第一次增删固定项时用它做基线 */
+function currentDockKeys() {
+  const keys = []
+  for (const item of document.querySelectorAll('#dock .dock-item')) {
+    if (item.classList.contains('dock-more') || item.classList.contains('dock-recent')) continue
+    const meta = dockMeta.get(item)
+    if (meta && meta.app) keys.push(dockKeyOf(meta.app))
+  }
+  return keys
+}
+
+async function saveDockPinned(list) {
+  state.settings.dockPinned = list
+  const r = await desktopCall('settingsSet', { dockPinned: list })
+  renderDock()
+  return r
+}
+
+/** 固定到程序坞：以当前固定区为基线，去重后追加（上限 7 个） */
+async function pinDockApp(app) {
+  let list = Array.isArray(state.settings.dockPinned) ? state.settings.dockPinned.slice() : currentDockKeys()
+  const key = dockKeyOf(app)
+  if (!list.includes(key)) list.push(key)
+  if (list.length > DOCK_PINNED_MAX) list = list.slice(0, DOCK_PINNED_MAX)
+  const r = await saveDockPinned(list)
+  toast(r && r.ok ? '已固定「' + app.name + '」' : '固定失败：' + ((r && r.error) || '未知错误'))
+}
+
+/** 取消固定：以当前固定区为基线移除该项 */
+async function unpinDockApp(app) {
+  let list = Array.isArray(state.settings.dockPinned) ? state.settings.dockPinned.slice() : currentDockKeys()
+  const key = dockKeyOf(app)
+  list = list.filter((k) => k !== key)
+  const r = await saveDockPinned(list)
+  toast(r && r.ok ? '已取消固定「' + app.name + '」' : '取消固定失败：' + ((r && r.error) || '未知错误'))
 }
 
 function mkDockItem(app) {
@@ -296,15 +500,24 @@ function mkDockItem(app) {
 const dockState = { byExe: new Map(), thumbCache: new Map() }
 
 function appExeName(app) {
+  // 主进程已解析 .lnk 的真实目标，优先用它（微信.lnk → wechat）
+  if (app && app.exe) return String(app.exe).toLowerCase()
   const p = String((app && app.path) || '')
   if (!p) return ''
   const base = p.split(/[\\/]/).pop() || ''
-  return base.replace(/\.exe$/i, '').toLowerCase()
+  return base.replace(/\.(exe|lnk|url|appref-ms)$/i, '').toLowerCase()
 }
 
 function onDockClick(item, app) {
+  // 刚在 Dock 内拖动过图标：这一下的 click 只用于结束拖拽，不能再启动应用
+  if (item && item.dataset && item.dataset.dockMoved) { delete item.dataset.dockMoved; return }
   const h = item && item.dataset ? item.dataset.hwnd : ''
-  if (h) { try { window.desktop.windowsActivate(Number(h)) } catch {} ; return }
+  if (h) {
+    try { window.desktop.windowsActivate(Number(h)) } catch {}
+    // 激活已在运行的应用同样算一次使用，否则只点运行中的 Dock 图标时最近区一直不更新
+    if (app && app.name) window.desktop.rememberApp({ name: app.name, path: app.path, icon: app.icon || '' })
+    return
+  }
   launch(app)
 }
 
@@ -316,8 +529,12 @@ async function refreshDockRunning() {
   const byExe = new Map()
   for (const w of Array.isArray(wins) ? wins : []) {
     const exe = String((w && w.exe) || '').toLowerCase()
-    if (!exe || byExe.has(exe)) continue
-    byExe.set(exe, w)
+    if (!exe) continue
+    const prev = byExe.get(exe)
+    if (!prev) { byExe.set(exe, { ...w, exe, count: 1 }); continue }
+    // 同一个应用开了多个窗口：累计数量，并把「前台那个」记成点击 / 预览目标
+    prev.count += 1
+    if (w.active && !prev.active) { prev.h = w.h; prev.title = w.title; prev.active = true }
   }
   dockState.byExe = byExe
   for (const item of document.querySelectorAll('#dock .dock-item')) {
@@ -325,8 +542,111 @@ async function refreshDockRunning() {
     if (!meta || !meta.app) continue
     const hit = byExe.get(appExeName(meta.app))
     item.classList.toggle('dock-running', !!hit)
-    if (hit) item.dataset.hwnd = String(hit.h)
-    else delete item.dataset.hwnd
+    item.classList.toggle('dock-active', !!(hit && hit.active))
+    if (hit) {
+      item.dataset.hwnd = String(hit.h)
+      item.dataset.winTitle = String(hit.title || '')
+      item.dataset.winCount = String(hit.count || 1)
+    } else {
+      delete item.dataset.hwnd
+      delete item.dataset.winTitle
+      delete item.dataset.winCount
+    }
+    // 悬停提示直接写清楚状态：只看图标分不出「已固定 / 正在运行 / 正在使用 / 开了几个窗口」
+    const tip = item.querySelector('.tip')
+    if (tip) {
+      const stateText = hit && hit.active ? ' · 正在使用' : hit ? ' · 运行中' : ''
+      const countText = hit && hit.count > 1 ? ' · ' + hit.count + ' 个窗口' : ''
+      tip.textContent = meta.app.name + stateText + countText
+    }
+  }
+  reconcileDockLive(byExe)
+}
+
+/* 参考 Lucent：把「正在运行、但既没固定也不在最近区」的应用临时并入 Dock，
+   最后一个窗口关闭后自动移除；点击直接切到窗口，右键可固定。 */
+const DOCK_LIVE_MAX = 3
+// 临时运行区的稳定顺序（V5.6）：窗口列表按 z 序返回，切换焦点就会变，
+// 直接沿用会让临时图标互相换位。这里按「第一次出现」的位置固定，退出时才摘掉。
+let dockLiveOrder = []
+function dockLiveRank() {
+  const rank = new Map()
+  dockLiveOrder.forEach((exe, i) => rank.set(exe, i))
+  return rank
+}
+function reconcileDockLive(byExe) {
+  const host = $('#dock')
+  const more = $('#dock-more')
+  if (!host || !more) return
+  // 已被固定区 / 最近区展示的应用：再进临时区就是重复图标（增量刷新最近区时会出现）
+  const shown = new Set()
+  for (const item of host.querySelectorAll('.dock-item:not(.dock-live)')) {
+    const m = dockMeta.get(item)
+    if (!m || !m.app) continue
+    const ex = appExeName(m.app)
+    if (ex) shown.add(ex)
+  }
+  // 先移除已经不再运行（或没有窗口）、或已被固定区 / 最近区接管的临时项，并从稳定顺序里摘掉
+  for (const item of [...host.querySelectorAll('.dock-live')]) {
+    const exe = item.dataset.exe || ''
+    if (!exe || !byExe.has(exe) || shown.has(exe)) {
+      item.remove()
+      if (exe) dockLiveOrder = dockLiveOrder.filter((k) => k !== exe)
+    }
+  }
+  // 待并入的候选按稳定顺序排：已记录过的按原位置，新出现的保持枚举顺序、追加到末尾
+  const rank = dockLiveRank()
+  const pending = []
+  for (const [exe, win] of byExe) {
+    if (!exe || shown.has(exe)) continue
+    pending.push([exe, win])
+  }
+  pending.sort((a, b) => {
+    const ra = rank.has(a[0]) ? rank.get(a[0]) : Infinity
+    const rb = rank.has(b[0]) ? rank.get(b[0]) : Infinity
+    if (ra !== rb) return ra - rb
+    return 0
+  })
+  let added = 0
+  for (const [exe, win] of pending) {
+    if (added >= DOCK_LIVE_MAX) break
+    const app = (state.apps || []).find((a) => appExeName(a) === exe)
+    if (!app) continue
+    shown.add(exe)
+    if (!rank.has(exe)) {
+      dockLiveOrder.push(exe)
+      rank.set(exe, dockLiveOrder.length - 1)
+    }
+    const item = mkDockItem(app)
+    item.classList.add('dock-live', 'dock-running')
+    if (win.active) item.classList.add('dock-active')
+    const liveTip = item.querySelector('.tip')
+    if (liveTip) liveTip.textContent = app.name + (win.active ? ' · 正在使用' : ' · 运行中')
+    item.dataset.hwnd = String(win.h)
+    item.dataset.exe = exe
+    dockMeta.set(item, { app, live: true })
+    // 插到第一个「排名更靠后」的临时项之前；没有就紧贴右端入口，保持整排顺序不变
+    const myRank = rank.get(exe)
+    let ref = null
+    for (const it of host.querySelectorAll('.dock-live')) {
+      const ex = it.dataset.exe || ''
+      const r = rank.has(ex) ? rank.get(ex) : Infinity
+      if (r > myRank) { ref = it; break }
+    }
+    host.insertBefore(item, ref || more)
+    added++
+  }
+  // 临时项与最近区之间加一条分隔线，视觉上区分「正在运行」
+  const liveItems = host.querySelectorAll('.dock-live')
+  let sep = document.getElementById('dock-live-sep')
+  if (liveItems.length) {
+    if (!sep) {
+      sep = el('div', 'dock-sep')
+      sep.id = 'dock-live-sep'
+      host.insertBefore(sep, liveItems[0])
+    }
+  } else if (sep) {
+    sep.remove()
   }
 }
 
@@ -338,24 +658,50 @@ function bindDockThumbs() {
   let showTimer = 0
   let current = null
   const hide = () => { clearTimeout(showTimer); if (pop) { pop.remove(); pop = null } current = null }
+  // 预览头部：真实窗口标题 + 运行状态（多开时带窗口数）。原来只写应用名，分不出开的是哪个窗口
+  const buildHead = (item) => {
+    const meta = dockMeta.get(item)
+    const name = (meta && meta.app && meta.app.name) || '窗口'
+    const winTitle = item.dataset.winTitle || ''
+    const count = Number(item.dataset.winCount || '1') || 1
+    const head = el('div', 'dt-head')
+    head.appendChild(elText('div', 'dt-title', winTitle || name))
+    const stateText = item.classList.contains('dock-active') ? '正在使用' : '运行中'
+    head.appendChild(elText('div', 'dt-sub', stateText + (count > 1 ? ' · ' + count + ' 个窗口' : '')))
+    return head
+  }
   const show = async (item) => {
     const h = item.dataset.hwnd
     if (!h) return
-    const meta = dockMeta.get(item)
-    const title = (meta && meta.app && meta.app.name) || '窗口'
+    if (document.body.classList.contains('dock-reordering')) return // 拖动重排中不弹预览
     const cached = dockState.thumbCache.get(h)
     pop = el('div', 'dock-thumb')
-    pop.appendChild(el('div', 'dt-title', title))
+    pop.appendChild(buildHead(item))
     if (cached) {
       const img = new Image(); img.src = cached; pop.appendChild(img)
     } else {
       pop.appendChild(el('div', 'dt-loading', '抓取缩略图…'))
     }
     document.body.appendChild(pop)
+    // 底部 Dock 弹在图标上方；左/右竖排 Dock 放在 Dock 侧面并垂直居中，否则缩略图会挤到屏幕角上
     const place = () => {
       const r = item.getBoundingClientRect()
-      pop.style.left = Math.round(Math.min(Math.max(8, r.left + r.width / 2 - 170), window.innerWidth - 348)) + 'px'
-      pop.style.top = Math.round(Math.max(8, r.top - (pop.offsetHeight || 130) - 10)) + 'px'
+      const dockEl = $('#dock')
+      const dr = dockEl ? dockEl.getBoundingClientRect() : r
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const w = pop.offsetWidth || 340
+      const hgt = pop.offsetHeight || 130
+      const side = document.body.classList.contains('dock-left') ? 'left'
+        : document.body.classList.contains('dock-right') ? 'right' : ''
+      if (side) {
+        const left = side === 'left' ? dr.right + 12 : dr.left - w - 12
+        pop.style.left = Math.round(Math.min(Math.max(8, left), vw - w - 8)) + 'px'
+        pop.style.top = Math.round(Math.min(Math.max(8, r.top + r.height / 2 - hgt / 2), vh - hgt - 8)) + 'px'
+        return
+      }
+      pop.style.left = Math.round(Math.min(Math.max(8, r.left + r.width / 2 - w / 2), vw - w - 8)) + 'px'
+      pop.style.top = Math.round(Math.min(Math.max(8, r.top - hgt - 10), vh - hgt - 8)) + 'px'
     }
     place()
     if (cached) return
@@ -365,14 +711,15 @@ function bindDockThumbs() {
       dockState.thumbCache.set(h, res.dataUrl)
       if (dockState.thumbCache.size > 24) dockState.thumbCache.delete(dockState.thumbCache.keys().next().value)
       pop.innerHTML = ''
-      pop.appendChild(el('div', 'dt-title', title))
+      pop.appendChild(buildHead(item))
       const img = new Image()
       img.onload = place
       img.src = res.dataUrl
       pop.appendChild(img)
+      place()
     } else {
       const tip = pop.querySelector('.dt-loading')
-      if (tip) tip.textContent = '缩略图不可用'
+      if (tip) tip.textContent = '缩略图不可用，点击可切换窗口'
     }
   }
   host.addEventListener('pointerover', (e) => {
@@ -391,6 +738,114 @@ function bindDockThumbs() {
   })
 }
 
+/* ── Dock 内拖拽重排（V5.6）────────────────────────────────
+   固定区 / 最近使用区各自内部调整顺序，松手落盘；用 pointer 事件而不是 HTML5 拖放，
+   与「从抽屉 / 桌面拖应用进 Dock 固定」的 drag 流程互不干扰。 */
+let dockReorder = null // { item, zone, startX, startY, moved }
+function bindDockReorder() {
+  const host = $('#dock')
+  if (!host || host.dataset.reorderBound) return
+  host.dataset.reorderBound = '1'
+  const isSide = () => document.body.classList.contains('dock-left') || document.body.classList.contains('dock-right')
+  const zoneOf = (item) => {
+    const m = dockMeta.get(item)
+    if (!m || !m.app) return ''
+    if (m.pinned) return 'pinned'
+    if (m.recent) return 'recent'
+    return '' // 临时运行项的顺序由窗口状态决定，不参与手动重排
+  }
+  const zoneItems = (zone) => [...host.querySelectorAll('.dock-item')].filter((it) => zoneOf(it) === zone)
+  const centerOf = (it) => {
+    const r = it.getBoundingClientRect()
+    return isSide() ? r.top + r.height / 2 : r.left + r.width / 2
+  }
+  // 把被拖项挪到指针所在位置：越过谁的中点就换到谁前面，最后一项之后紧跟该区末尾
+  const trackTo = (item, zone, ptr) => {
+    for (const it of zoneItems(zone)) {
+      if (it === item) continue
+      if (ptr < centerOf(it)) {
+        if (item.nextElementSibling !== it) host.insertBefore(item, it)
+        return
+      }
+    }
+    const list = zoneItems(zone)
+    const last = list[list.length - 1]
+    if (last && last !== item) host.insertBefore(item, last.nextElementSibling)
+  }
+  host.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return
+    const item = e.target.closest && e.target.closest('.dock-item')
+    if (!item || item.classList.contains('dock-more')) return
+    const zone = zoneOf(item)
+    if (!zone) return
+    dockReorder = { item, zone, startX: e.clientX, startY: e.clientY, moved: false }
+  })
+  host.addEventListener('pointermove', (e) => {
+    const d = dockReorder
+    if (!d) return
+    if (!d.moved) {
+      if (Math.abs(e.clientX - d.startX) < 6 && Math.abs(e.clientY - d.startY) < 6) return
+      d.moved = true
+      d.item.dataset.dockMoved = '1' // 松手后的 click 只用于收尾，不能启动应用
+      d.item.classList.add('dock-dragging')
+      document.body.classList.add('dock-reordering')
+      try { d.item.setPointerCapture(e.pointerId) } catch {}
+    }
+    trackTo(d.item, d.zone, isSide() ? e.clientY : e.clientX)
+  })
+  const finish = (commit) => {
+    const d = dockReorder
+    dockReorder = null
+    if (!d) return
+    d.item.classList.remove('dock-dragging')
+    document.body.classList.remove('dock-reordering')
+    if (!d.moved) return
+    // click 紧跟在 pointerup 后同步触发；这里兜底清标记，避免指针移出窗口松手时吞掉下一次点击
+    setTimeout(() => { delete d.item.dataset.dockMoved }, 60)
+    if (commit) saveDockOrder(d.zone).catch(() => {})
+    else renderDock()
+  }
+  window.addEventListener('pointerup', () => finish(true))
+  window.addEventListener('pointercancel', () => finish(false))
+}
+
+/** 按当前 DOM 顺序落盘：固定区写 dockPinned，最近区只重排 dockRecentOrder 里可见项的位置 */
+async function saveDockOrder(zone) {
+  const host = $('#dock')
+  if (!host) return
+  const keys = []
+  for (const it of host.querySelectorAll('.dock-item')) {
+    const m = dockMeta.get(it)
+    if (!m || !m.app) continue
+    if (zone === 'pinned' && !m.pinned) continue
+    if (zone === 'recent' && !m.recent) continue
+    keys.push(dockKeyOf(m.app))
+  }
+  if (!keys.length) { renderDock(); return }
+  if (zone === 'pinned') {
+    const old = Array.isArray(state.settings.dockPinned) ? state.settings.dockPinned : lastDockKeys
+    const tail = old.filter((k) => !keys.includes(k)) // 兜底：正常不会有多余 key 被漏掉
+    const list = keys.concat(tail)
+    state.settings.dockPinned = list
+    lastDockKeys = keys.slice()
+    const r = await desktopCall('settingsSet', { dockPinned: list })
+    if (!r || !r.ok) toast('Dock 顺序保存失败：' + ((r && r.error) || '未知错误'))
+  } else {
+    const order = await loadDockRecentOrder()
+    const slots = []
+    order.forEach((k, i) => { if (keys.includes(k)) slots.push(i) })
+    keys.forEach((k, i) => { if (slots[i] !== undefined) order[slots[i]] = k })
+    for (const k of keys) if (!order.includes(k)) order.push(k)
+    dockRecentOrder = order
+    state.settings.dockRecentOrder = order
+    try { await desktopCall('settingsSet', { dockRecentOrder: order }) } catch {}
+    // 同步重排缓存：重画时先用缓存铺底，顺序不会先退回旧样子再跳过来
+    const byKey = new Map(dockRecentCache.map((a) => [dockKeyOf(a), a]))
+    dockRecentCache = keys.map((k) => byKey.get(k)).filter(Boolean)
+  }
+  renderDock()
+}
+
 // 「最近使用」区已移除项的 key 列表（存的是 path，没有 path 的 UWP 存 name）：
 // 内存里的设置已经有了直接用，还没载入就现读一次
 async function loadDockRecentHidden() {
@@ -402,13 +857,30 @@ async function loadDockRecentHidden() {
   return list.filter((k) => typeof k === 'string')
 }
 
+// 「最近使用」区的稳定顺序（V5.6）：
+// 原先直接按 getRecentApps 的 MRU 顺序排，每次激活应用都会让整排图标往前窜一格，看起来「乱跳」。
+// 改成用 settings.dockRecentOrder 记住每个应用第一次出现的位置：老应用原地不动，只有新应用才追加到末尾。
+let dockRecentOrder = null // 内存里的 key 顺序；null 表示还没从设置里读过
+const DOCK_RECENT_ORDER_MAX = 80 // 顺序表上限，防 settings.json 无限增长
+async function loadDockRecentOrder() {
+  if (Array.isArray(dockRecentOrder)) return dockRecentOrder
+  let list = state.settings && state.settings.dockRecentOrder
+  if (!Array.isArray(list)) {
+    // 冷启动时 state.settings 可能还没载入，现读一次，避免用空的顺序覆盖用户已有排列
+    const s = await desktopCall('settingsGet')
+    list = s && Array.isArray(s.dockRecentOrder) ? s.dockRecentOrder : []
+  }
+  dockRecentOrder = list.filter((k) => typeof k === 'string')
+  return dockRecentOrder
+}
+
 async function appendDockRecent(seq, host, anchor, picked) {
   const recent = await desktopCall('getRecentApps')
   const hidden = await loadDockRecentHidden()
   // await 期间 Dock 可能被重画：只认最新一次渲染、且锚点还在 Dock 里，才追加
   if (seq !== dockRenderSeq || !anchor.isConnected) return
   const room = DOCK_MAX - picked.length
-  if (room <= 0) return
+  if (room <= 0) { dockRecentCache = []; fillDockRecent(host, anchor, []); return }
   const used = new Set(picked.map(dockKeyOf))
   const byKey = new Map()
   for (const a of state.apps) {
@@ -428,19 +900,47 @@ async function appendDockRecent(seq, host, anchor, picked) {
     if (!byKey.has(key) && !isAppFile) continue
     extras.push(byKey.get(key) || r)
   }
-  if (!extras.length) return
-  host.insertBefore(el('div', 'dock-sep'), anchor)
-  for (const app of extras) {
-    const item = mkDockItem(app)
-    item.classList.add('dock-recent')
-    dockMeta.set(item, { app, recent: true })
-    host.insertBefore(item, anchor)
+  if (!extras.length) { dockRecentCache = []; fillDockRecent(host, anchor, []); return }
+  // 稳定排序：按 dockRecentOrder 里记录的位置排，老应用不因再次使用而前移；新应用追加到末尾。
+  // 排序只发生在已选出的这几个应用之间，不改变「最近使用优先占位」的取数规则。
+  const order = await loadDockRecentOrder()
+  if (seq !== dockRenderSeq || !anchor.isConnected) return
+  const rank = new Map()
+  order.forEach((k, i) => rank.set(k, i))
+  const rows = extras.map((app, i) => ({ app, key: dockKeyOf(app), i }))
+  rows.sort((a, b) => {
+    const ra = rank.has(a.key) ? rank.get(a.key) : Infinity
+    const rb = rank.has(b.key) ? rank.get(b.key) : Infinity
+    if (ra !== rb) return ra - rb
+    return a.i - b.i // 都没记录过（或同一个 key）时保持原顺序
+  })
+  // 新露面的 key 追加到顺序表末尾，只在真正新增时写一次设置
+  const addedKeys = rows.filter((r) => !rank.has(r.key)).map((r) => r.key)
+  if (addedKeys.length) {
+    for (const k of addedKeys) { order.push(k); rank.set(k, order.length - 1) }
+    if (order.length > DOCK_RECENT_ORDER_MAX) order.splice(0, order.length - DOCK_RECENT_ORDER_MAX)
+    state.settings.dockRecentOrder = order
+    try { window.desktop.settingsSet({ dockRecentOrder: order }) } catch {}
   }
+  // 顺序和上次完全一致时保留原 DOM：图标不重建、运行态和缩略图缓存都不用重来，也就不会闪
+  const nextKeys = rows.map((r) => r.key)
+  const shownKeys = [...host.querySelectorAll('.dock-recent')].map((it) => {
+    const m = dockMeta.get(it)
+    return m && m.app ? dockKeyOf(m.app) : ''
+  })
+  if (nextKeys.length === shownKeys.length && nextKeys.every((k, i) => k === shownKeys[i])) {
+    dockRecentCache = rows.map((r) => r.app)
+    return
+  }
+  dockRecentCache = rows.map((r) => r.app)
+  fillDockRecent(host, anchor, dockRecentCache)
 }
 
 // 「从 Dock 移除」（仅最近使用区）：key 记进设置 dockRecentHidden，重画后最近区跳过它
 async function hideDockRecent(app) {
   const key = dockKeyOf(app)
+  // 先把这一项从最近区缓存里摘掉：重画时它不会先闪回来、再被异步结果删掉
+  dockRecentCache = dockRecentCache.filter((a) => dockKeyOf(a) !== key)
   const list = await loadDockRecentHidden()
   if (!list.includes(key)) list.push(key)
   if (list.length > 200) list.splice(0, list.length - 200) // 上限封顶，防 settings.json 无限增长
@@ -469,11 +969,37 @@ function mkIcon(url) {
   return box
 }
 
-function openFilePanel(title, items) {
-  $('#fm-title').textContent = `${title}（${items.length}）`
-  const grid = $('#fm-grid')
-  grid.innerHTML = ''
+// 文件面板按需加载图标：同一时间最多 4 个请求，避免一次打开大目录时并发提取拖慢界面
+const lazyIconQueue = []
+let lazyIconBusy = 0
+function queueLazyIcon(box, item) {
+  lazyIconQueue.push({ box, item })
+  pumpLazyIcons()
+}
+function pumpLazyIcons() {
+  while (lazyIconBusy < 4 && lazyIconQueue.length) {
+    const job = lazyIconQueue.shift()
+    if (!job.box.isConnected || job.item.icon) continue
+    lazyIconBusy++
+    window.desktop.iconOf(job.item.path).then((url) => {
+      if (url && job.box.isConnected) {
+        job.item.icon = url
+        job.box.innerHTML = ''
+        const img = new Image()
+        img.src = url
+        job.box.appendChild(img)
+      }
+    }).catch(() => {}).finally(() => {
+      lazyIconBusy--
+      pumpLazyIcons()
+    })
+  }
+}
 
+const FM_PAGE_SIZE = 24
+let fmView = null
+
+function openFilePanel(title, items) {
   // 面板内图标顺序（拖拽排序后记住）
   const savedOrder = (state.settings.fileOrder && state.settings.fileOrder[title]) || []
   const sorted = items.slice().sort((a, b) => {
@@ -481,8 +1007,26 @@ function openFilePanel(title, items) {
     const ib = savedOrder.indexOf(b.path)
     return (ia < 0 ? 9999 : ia) - (ib < 0 ? 9999 : ib)
   })
+  fmView = { title, items, sorted, page: 0 }
+  renderFilePanelPage()
+  $('#file-modal').classList.remove('hidden')
+}
 
-  for (const item of sorted) {
+/** 按页渲染文件面板：大目录不再一次性建全部 DOM（参考 OpenHarmony 大文件夹分页）。 */
+function renderFilePanelPage() {
+  if (!fmView) return
+  const { title, items, sorted } = fmView
+  const pages = Math.max(1, Math.ceil(sorted.length / FM_PAGE_SIZE))
+  if (fmView.page >= pages) fmView.page = pages - 1
+  if (fmView.page < 0) fmView.page = 0
+  $('#fm-title').textContent = `${title}（${items.length}）`
+  const grid = $('#fm-grid')
+  grid.innerHTML = ''
+  grid.scrollTop = 0
+
+  const start = fmView.page * FM_PAGE_SIZE
+  const slice = sorted.slice(start, start + FM_PAGE_SIZE)
+  for (const item of slice) {
     const tile = el('div', 'file-tile')
     const box = el('div', 'dk-icon')
     if (item.icon) {
@@ -491,9 +1035,11 @@ function openFilePanel(title, items) {
       box.appendChild(img)
     } else {
       box.appendChild(el('div', 'ph'))
+      // 启动时只预提取前 60 个图标；其余在打开面板时按需加载
+      if (item.path) queueLazyIcon(box, item)
     }
     tile.appendChild(box)
-    tile.appendChild(el('div', 'ft-name', item.name))
+    tile.appendChild(elText('div', 'ft-name', item.name))
     tile.title = `${item.fullName}（可拖拽调整顺序）`
     tile.addEventListener('click', () => launch({ name: item.fullName, path: item.path, icon: item.icon }))
 
@@ -530,13 +1076,32 @@ function openFilePanel(title, items) {
       map[title] = paths
       state.settings.fileOrder = map
       await window.desktop.settingsSet({ fileOrder: map })
-      openFilePanel(title, items)
+      fmView.sorted = paths.map((p) => sorted.find((x) => x.path === p)).filter(Boolean)
+      renderFilePanelPage()
       toast('已调整图标顺序')
     })
 
     grid.appendChild(tile)
   }
-  $('#file-modal').classList.remove('hidden')
+
+  // 分页条：目录超过一页时显示
+  const oldPager = $('#fm-pager')
+  if (oldPager) oldPager.remove()
+  if (pages > 1) {
+    const bar = el('div', 'fm-pager')
+    bar.id = 'fm-pager'
+    const prev = el('button', '', '上一页')
+    const next = el('button', '', '下一页')
+    prev.disabled = fmView.page === 0
+    next.disabled = fmView.page >= pages - 1
+    prev.addEventListener('click', () => { fmView.page--; renderFilePanelPage() })
+    next.addEventListener('click', () => { fmView.page++; renderFilePanelPage() })
+    bar.appendChild(prev)
+    bar.appendChild(el('span', 'fm-pageno', `${fmView.page + 1} / ${pages}`))
+    bar.appendChild(next)
+    const panel = $('#file-modal .fm-panel')
+    if (panel) panel.appendChild(bar)
+  }
 }
 
 
@@ -555,6 +1120,7 @@ async function loadIconLayout() {
       state.settings = state.settings || {}
       state.settings.iconPos = (r.iconPos && typeof r.iconPos === 'object') ? r.iconPos : {}
       iconLayout.displayId = r.displayId
+      applyDockPos() // 拿到本屏 displayId 后按屏重算 Dock 位置
       return r
     }
   } catch {}
@@ -569,6 +1135,7 @@ async function saveIconLayout(next) {
 
 /** 显示器变化后把越界的图标偏移夹回屏内（vw/vh 为新视口的 CSS 像素尺寸），有改动才落盘 */
 async function clampIconPosToViewport(vw, vh) {
+  if (deskLayoutMode() === 'auto') return false // 自动整理模式忽略手动位置，不做夹取，避免图标跳回旧位置
   const map = (state.settings && state.settings.iconPos) || {}
   const next = { ...map }
   let changed = false
@@ -647,16 +1214,72 @@ async function applyDisplayLayout(info) {
   cloudFit()
   niagaraWake()
 }
+/** 落点占位检查：与已手动摆放（有 translate）的图标重叠时，就近找空位。
+ *  参考 OpenHarmony PageDesktopModel 的 isPositionOccupied，避免新图标压住用户摆好的。 */
+function rectsOverlap(a, b, gap = 10) {
+  return a.left < b.right - gap && a.right > b.left + gap &&
+         a.top < b.bottom - gap && a.bottom > b.top + gap
+}
+function findFreeIconSpot(node, want, selfKey) {
+  node.style.transform = 'translate(' + want.x + 'px,' + want.y + 'px)'
+  const self = node.getBoundingClientRect()
+  const others = []
+  for (const [k, n] of iconNodes) {
+    if (k === selfKey || !n || !n.isConnected) continue
+    const t = n.style.transform || ''
+    if (!t.includes('translate(')) continue // 未手动摆放过的不参与占位
+    others.push(n.getBoundingClientRect())
+  }
+  if (!others.length) return want
+  const stepX = (self.width || 96) + 12
+  const stepY = (self.height || 104) + 12
+  const probe = (dx, dy) => ({ left: self.left + dx, right: self.right + dx, top: self.top + dy, bottom: self.bottom + dy })
+  const free = (r) => !others.some((o) => rectsOverlap(r, o))
+  if (free(probe(0, 0))) return want
+  const dirs = [[0, 1], [1, 0], [0, -1], [-1, 0], [1, 1], [-1, 1], [1, -1], [-1, -1]]
+  for (let ring = 1; ring <= 6; ring++) {
+    for (const [cx, cy] of dirs) {
+      const dx = cx * stepX * ring
+      const dy = cy * stepY * ring
+      if (free(probe(dx, dy))) return { x: Math.round(want.x + dx), y: Math.round(want.y + dy) }
+    }
+  }
+  return want
+}
+
+/* 桌面布局模式（V5.5）：free 自由摆放 / grid 网格吸附 / auto 自动整理（拖动后自动归位） */
+function deskLayoutMode() {
+  const m = state.settings && state.settings.deskLayout
+  return (m === 'grid' || m === 'auto') ? m : 'free'
+}
+
+async function setDeskLayout(mode) {
+  state.settings.deskLayout = mode
+  try { await window.desktop.settingsSet({ deskLayout: mode }) } catch {}
+  renderDesktopIcons()
+  toast('桌面布局：' + ({ free: '自由', grid: '网格吸附', auto: '自动整理' }[mode] || mode))
+}
+
+/** 整理桌面：清掉手动位置，回到默认的整齐排列 */
+async function resetDeskLayout() {
+  state.settings.iconPos = {}
+  await saveIconLayout({})
+  renderDesktopIcons()
+  toast('已重置图标位置：全部回到整齐排列')
+}
+
 function makeIconDraggable(node, key) {
   iconNodes.set(key, node)
   const map = () => (state.settings && state.settings.iconPos) || {}
   const pos = map()[key]
-  if (pos) {
+  // 自动整理模式忽略手动位置；切回自由布局时原位置还在
+  if (pos && deskLayoutMode() !== 'auto') {
     node.style.transform = 'translate(' + pos.x + 'px,' + pos.y + 'px)'
     node.style.position = 'relative'
     node.style.zIndex = '3'
   }
-  node.style.cursor = 'grab'
+  const restCursor = () => { node.style.cursor = deskLayoutMode() === 'auto' ? 'default' : 'grab' }
+  restCursor()
   // 短拖 = 自由摆放；长按 300ms 再拖 = HTML5 排序/归类。
   // draggable 默认 false：否则一按下 HTML5 拖拽会抢走 pointer 自由拖动。
   node.draggable = false
@@ -676,7 +1299,27 @@ function makeIconDraggable(node, key) {
     const base = map()[key] || { x: 0, y: 0 }
     let dragging = false
     let html5 = false
-    node.style.cursor = 'grabbing'
+    node.style.cursor = deskLayoutMode() === 'auto' ? 'default' : 'grabbing'
+    // 拖动占位：起手位置留一个虚线框，明确「从哪儿拿起来、会落回去」
+    const startRect = node.getBoundingClientRect()
+    // 边界（V5.5）：图标不能拖出屏幕。拖动过程与落点都夹在可视区内（留 8px 边距），
+    // 之前只做「不压住别的图标」，越界后图标会直接消失且无法找回。
+    const EDGE_PAD = 8
+    const natLeft = startRect.left - base.x
+    const natTop = startRect.top - base.y
+    const minX = EDGE_PAD - natLeft
+    const minY = EDGE_PAD - natTop
+    const maxX = Math.max(minX, window.innerWidth - (startRect.right - base.x) - EDGE_PAD)
+    const maxY = Math.max(minY, window.innerHeight - (startRect.bottom - base.y) - EDGE_PAD)
+    const clampPos = (x, y) => ({
+      x: Math.min(Math.max(x, minX), maxX),
+      y: Math.min(Math.max(y, minY), maxY),
+    })
+    let ghost = null
+    const dropGhost = () => {
+      if (ghost) { ghost.remove(); ghost = null }
+      node.classList.remove('dk-dragging')
+    }
     // 长按不动 → 武装 HTML5 拖拽（排序/归类）；先移动 → 自由摆放
     const armTimer = setTimeout(() => { if (!dragging) node.draggable = true }, 300)
     const detachPointer = () => {
@@ -684,29 +1327,60 @@ function makeIconDraggable(node, key) {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
+      window.removeEventListener('blur', onBlur)
     }
+    // 拖到一半切走窗口（Alt+Tab）收不到 pointerup，这里兜底清掉占位框与拖动态
+    const onBlur = () => { detachPointer(); dropGhost(); restCursor() }
+    window.addEventListener('blur', onBlur)
     const onMove = (ev) => {
       if (node.draggable) return // 已长按武装：交给 HTML5 拖拽
+      if (deskLayoutMode() === 'auto') return // 自动整理模式：不允许手动摆放
       const dx = ev.clientX - startX
       const dy = ev.clientY - startY
       if (!dragging && Math.hypot(dx, dy) < 6) return
-      dragging = true
-      clearTimeout(armTimer)
-      node.style.transform = 'translate(' + (base.x + dx) + 'px,' + (base.y + dy) + 'px)'
+      if (!dragging) {
+        dragging = true
+        clearTimeout(armTimer)
+        ghost = el('div', 'dk-ghost')
+        ghost.style.left = startRect.left + 'px'
+        ghost.style.top = startRect.top + 'px'
+        ghost.style.width = startRect.width + 'px'
+        ghost.style.height = startRect.height + 'px'
+        document.body.appendChild(ghost)
+        node.classList.add('dk-dragging')
+      }
+      const live = clampPos(base.x + dx, base.y + dy)
+      node.style.transform = 'translate(' + live.x + 'px,' + live.y + 'px)'
       node.style.zIndex = '30'
     }
     const onUp = async (ev) => {
       detachPointer()
+      dropGhost()
       node.removeEventListener('dragstart', onDragStart)
       node.removeEventListener('dragend', onDragEnd)
       node.draggable = false
-      node.style.cursor = 'grab'
+      restCursor()
       if (!dragging || html5) return
       suppressClick = true
       const dx = ev.clientX - startX
       const dy = ev.clientY - startY
+      let want = clampPos(Math.round(base.x + dx), Math.round(base.y + dy))
+      // 网格布局：落点先吸附到统一步长，图标之间自然对齐（相对原始位置对齐，不需要绝对定位）
+      if (deskLayoutMode() === 'grid') {
+        const stepX = (node.offsetWidth || 92) + 12
+        const stepY = (node.offsetHeight || 96) + 12
+        want = clampPos(Math.round(want.x / stepX) * stepX, Math.round(want.y / stepY) * stepY)
+      }
+      // 找空位后仍要夹回边界：边界优先于「不重叠」，宁可轻微重叠也不让图标出屏
+      const raw = findFreeIconSpot(node, want, key)
+      const final = clampPos(raw.x, raw.y)
+      const spot = { x: Math.round(final.x), y: Math.round(final.y) }
+      node.style.transform = 'translate(' + spot.x + 'px,' + spot.y + 'px)'
+      // 吸附缓动（V5.5）：落点不再硬切，给 260ms 的归位动画；拖动过程中不加过渡，避免跟手变钝
+      node.classList.add('dk-settling')
+      window.setTimeout(() => node.classList.remove('dk-settling'), 280)
       const next = { ...map() }
-      next[key] = { x: Math.round(base.x + dx), y: Math.round(base.y + dy) }
+      next[key] = spot
       state.settings.iconPos = next
       await saveIconLayout(next)
       node.style.zIndex = '3'
@@ -720,7 +1394,7 @@ function makeIconDraggable(node, key) {
       node.removeEventListener('dragstart', onDragStart)
       node.removeEventListener('dragend', onDragEnd)
       node.draggable = false
-      node.style.cursor = 'grab'
+      restCursor()
       suppressClick = true
     }
     node.addEventListener('dragstart', onDragStart)
@@ -734,6 +1408,9 @@ function makeIconDraggable(node, key) {
 async function renderDesktopIcons() {
   const host = $('#desktop-icons')
   if (!host) return
+  const s = state.settings || {}
+  // 「查看 → 显示桌面图标」：隐藏后仍可在桌面空白处右键重新打开
+  if (s.deskIconsHidden) { host.innerHTML = ''; return }
   let items = []
   try {
     items = await window.desktop.getDesktopItems()
@@ -774,7 +1451,7 @@ async function renderDesktopIcons() {
   for (const item of shown) {
     const node = el('div', 'dk-item')
     node.appendChild(mkIcon(item.icon))
-    node.appendChild(el('div', 'dk-name', item.name))
+    node.appendChild(elText('div', 'dk-name', item.name))
     node.title = item.fullName
     makeIconDraggable(node, item.path)
     node.addEventListener('click', (e) => {
@@ -943,10 +1620,10 @@ async function renderDesktopIcons() {
         node.appendChild(mkIcon(a.icon))
       } else {
         const box = el('div', 'dk-icon')
-        box.appendChild(el('div', 'pin-letter', (a.name || '?').slice(0, 1)))
+        box.appendChild(elText('div', 'pin-letter', (a.name || '?').slice(0, 1)))
         node.appendChild(box)
       }
-      node.appendChild(el('div', 'dk-name', a.name))
+      node.appendChild(elText('div', 'dk-name', a.name))
       const pinKey = 'pin:' + (a.path || a.uwp || a.name)
       makeIconDraggable(node, pinKey)
       node.title = (a.path || a.name) + '（双击打开 · 右键可移除）'
@@ -995,10 +1672,10 @@ async function renderDesktopIcons() {
 
       appWrap.appendChild(node)
     })
-    host.appendChild(appWrap)
+    if (!s.deskAppsHidden) host.appendChild(appWrap)
   }
 
-  if (packWrap.children.length) host.appendChild(packWrap)
+  if (!s.deskPacksHidden && packWrap.children.length) host.appendChild(packWrap)
 
   // 桌面接收「应用」拖入 → 钉成图标
   const homeEl = $('#home')
@@ -1050,16 +1727,10 @@ async function renderDesktopIcons() {
       if (!payload || payload.kind !== 'app') return
       e.preventDefault()
       e.stopPropagation()
-      const list = Array.isArray(state.settings.desktopApps) ? state.settings.desktopApps.slice() : []
-      const key = payload.path || payload.uwp || payload.name
-      if (list.some((x) => (x.path || x.uwp || x.name) === key)) { toast('这个应用已经在桌面上了'); return }
-      list.push({ name: payload.name, path: payload.path || '', icon: payload.icon || '', uwp: payload.uwp || '' })
-      state.settings.desktopApps = list
-      await window.desktop.settingsSet({ desktopApps: list })
-      // 放下后收起抽屉/遮罩，让新图标直接可见
-      try { if (panel.current) panel.close() } catch {}
-      renderDesktopIcons()
-      toast('已把「' + payload.name + '」放到桌面')
+      // 桌面落点已由 #home 自己的 drop 处理，这里不再重复钉桌面（否则会多弹一次「已在桌面上」）。
+      // 落在面板 / 遮罩 / Dock 上只给一次提示，落点语义保持单一。
+      if (isDesktopDropZone(e.target)) return
+      if (!dragHintShown) { dragHintShown = true; toast('拖到桌面空白处或 Dock 才能固定') }
     })
   }
 
@@ -1153,6 +1824,7 @@ async function refreshNotifications(requestAccess = false, preset = null) {
       }
     } catch {}
     rememberNotiIds(items)
+    let prevApp = null
     for (const n of items) {
       const item = el('div', 'noti-item')
       item.appendChild(el('span', 'noti-dot'))
@@ -1164,11 +1836,15 @@ async function refreshNotifications(requestAccess = false, preset = null) {
       }
       const body = el('div', 'noti-body')
       const top = el('div', 'noti-top')
-      top.appendChild(el('span', 'noti-app', n.app || '应用'))
-      top.appendChild(el('span', 'noti-title', n.title || '(无标题)'))
+      const appName = n.app || '应用'
+      // 连续同一应用的通知不再重复应用名，降低信息噪点（V5.5）
+      if (appName === prevApp) item.classList.add('noti-same-app')
+      else top.appendChild(elText('span', 'noti-app', appName))
+      prevApp = appName
+      top.appendChild(elText('span', 'noti-title', n.title || '(无标题)'))
       body.appendChild(top)
       if (n.body && n.body.trim() && n.body.trim() !== '\\n\\t\\t') {
-        body.appendChild(el('div', 'noti-text', n.body))
+        body.appendChild(elText('div', 'noti-text', n.body))
       }
       item.appendChild(body)
       // 快捷回复入口：收起通知中心，在灵动岛上列出预设短语（点一条 = 复制并打开来源应用）
@@ -1283,6 +1959,40 @@ async function restoreNotifications() {
 }
 
 /* ── 抽屉一：大文件夹 ────────────────────────────────── */
+/** 文件夹封面（V5.5）：只选图并保存到 settings.folderCovers[分类id]，不改壁纸 */
+async function pickFolderCover(cat) {
+  let r = null
+  try { r = await window.desktop.folderPickCover() } catch {}
+  if (!r || !r.ok || !r.url) return
+  const next = { ...((state.settings && state.settings.folderCovers) || {}) }
+  next[cat.id] = r.url
+  state.settings.folderCovers = next
+  try { await window.desktop.settingsSet({ folderCovers: next }) } catch {}
+  renderFolders()
+  toast('封面已更新')
+}
+
+async function clearFolderCover(cat) {
+  const next = { ...((state.settings && state.settings.folderCovers) || {}) }
+  delete next[cat.id]
+  state.settings.folderCovers = next
+  try { await window.desktop.settingsSet({ folderCovers: next }) } catch {}
+  renderFolders()
+  toast('已恢复默认封面')
+}
+
+const coverWarned = new Set() // 同一分类的失效封面只提示一次，避免每次渲染刷屏
+
+/** 文件夹卡片默认预览：4 宫格应用图标（无封面或封面失效时使用） */
+function fillFolderPreview(preview, apps) {
+  for (let i = 0; i < 4; i++) {
+    const mini = el('div', 'mini')
+    if (apps[i]) mini.appendChild(iconNode(apps[i]))
+    else mini.appendChild(el('div', 'ph'))
+    preview.appendChild(mini)
+  }
+}
+
 function renderFolders() {
   const host = $('#drawer-folders')
   host.innerHTML = ''
@@ -1296,11 +2006,26 @@ function renderFolders() {
 
     const card = el('div', 'folder')
     const preview = el('div', 'folder-preview')
-    for (let i = 0; i < 4; i++) {
-      const mini = el('div', 'mini')
-      if (apps[i]) mini.appendChild(iconNode(apps[i]))
-      else mini.appendChild(el('div', 'ph'))
-      preview.appendChild(mini)
+    const cover = ((state.settings && state.settings.folderCovers) || {})[cat.id]
+    if (cover) {
+      // 自定义封面：铺满预览区；图片被移动 / 删除时自动回退到 4 图标，不留下空卡片
+      preview.classList.add('has-cover')
+      const img = new Image()
+      img.draggable = false
+      img.alt = ''
+      img.addEventListener('error', () => {
+        preview.classList.remove('has-cover')
+        img.remove()
+        fillFolderPreview(preview, apps)
+        if (!coverWarned.has(cat.id)) {
+          coverWarned.add(cat.id)
+          toast(`「${cat.name}」封面图片已失效，已暂时显示默认图标`)
+        }
+      })
+      img.src = cover
+      preview.appendChild(img)
+    } else {
+      fillFolderPreview(preview, apps)
     }
     const foot = el('div', 'folder-foot')
     const name = el('div', 'folder-name')
@@ -1314,6 +2039,15 @@ function renderFolders() {
     card.appendChild(preview)
     card.appendChild(foot)
     card.addEventListener('click', () => openFolderDetail(cat, apps))
+    card.addEventListener('contextmenu', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      showMenuAt(e.clientX, e.clientY, (add) => {
+        add('打开文件夹', () => openFolderDetail(cat, apps))
+        add('更换封面…', () => pickFolderCover(cat))
+        if (cover) add('恢复默认封面', () => clearFolderCover(cat))
+      })
+    })
     host.appendChild(card)
   }
 }
@@ -1337,21 +2071,60 @@ function appTile(app) {
     }))
     e.dataTransfer.effectAllowed = 'copy'
   })
+  // 右键：抽屉里也能一步固定到 Dock（拖放需要 Dock 可见，菜单不受面板遮挡影响）
+  tile.addEventListener('contextmenu', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    showMenuAt(e.clientX, e.clientY, (add) => {
+      add('打开', () => launch(app))
+      add('固定到 Dock', () => pinAppToDock(app))
+    })
+  })
   return tile
+}
+
+let folderDetailApps = []
+let folderDetailOpen = false // 详情区是否处于「某个文件夹」模式（外层搜索结果也共用这块区域）
+
+/** 文件夹内搜索（V5.5）：只过滤当前文件夹内的应用，不改动外层分类 */
+function renderFolderDetail(filter) {
+  if (!folderDetailOpen) return // 外层搜索结果占用详情区时，文件夹内搜索不生效
+  const grid = $('#dd-grid')
+  grid.innerHTML = ''
+  const q = String(filter || '').trim().toLowerCase()
+  const list = q ? folderDetailApps.filter((a) => String(a.name || '').toLowerCase().includes(q)) : folderDetailApps
+  if (!list.length) {
+    grid.appendChild(el('div', 'dd-empty', q ? '没有匹配的应用' : '文件夹为空'))
+    return
+  }
+  list.forEach((a) => grid.appendChild(appTile(a)))
 }
 
 function openFolderDetail(cat, apps) {
   $('#dd-title').textContent = cat.name
-  const grid = $('#dd-grid')
-  grid.innerHTML = ''
-  apps.forEach((a) => grid.appendChild(appTile(a)))
+  folderDetailApps = apps.slice()
+  folderDetailOpen = true
+  const input = $('#dd-search')
+  if (input) { input.value = ''; input.classList.remove('hidden') }
+  renderFolderDetail('')
   $('#drawer-detail').classList.remove('hidden')
+  // 进入文件夹即可直接输入；等展开动画后再聚焦，避免抽屉位移时输入框跳动
+  if (input) setTimeout(() => {
+    // 抽屉若已收起就不再抢焦点，避免按键打进看不见的输入框
+    if (panel.current === 'drawer' && input.isConnected) { try { input.focus({ preventScroll: true }) } catch {} }
+  }, 80)
 }
 
-function closeFolderDetail() { $('#drawer-detail').classList.add('hidden') }
+function closeFolderDetail() {
+  $('#drawer-detail').classList.add('hidden')
+  folderDetailApps = []
+  folderDetailOpen = false
+  const input = $('#dd-search')
+  if (input) { input.value = ''; input.classList.add('hidden') }
+}
 
 /* ── 抽屉二：Niagara 波浪列表 ────────────────────────── */
-const niagara = { items: [], scroll: 0, target: 0, spacing: 66, dragging: false, moved: false, lastY: 0, raf: 0, idle: 0, dragNode: null }
+const niagara = { items: [], scroll: 0, target: 0, spacing: 66, dragging: false, moved: false, lastY: 0, raf: 0, idle: 0, dragNode: null, filter: '' }
 
 function letterOf(name) {
   const c = (name || '').trim().charAt(0).toUpperCase()
@@ -1360,10 +2133,12 @@ function letterOf(name) {
 
 function buildNiagara() {
   const host = $('#niagara')
-  host.querySelectorAll('.ni-item, .ni-letter').forEach((n) => n.remove())
+  host.querySelectorAll('.ni-item, .ni-letter, .ni-empty').forEach((n) => n.remove())
   niagara.items = []
 
-  const sorted = [...state.apps].sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
+  const sorted = [...state.apps]
+    .filter((a) => !niagara.filter || String(a.name || '').toLowerCase().includes(niagara.filter))
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
   sorted.forEach((app) => {
     const node = el('div', 'ni-item')
     node.appendChild(iconNode(app))
@@ -1389,12 +2164,26 @@ function buildNiagara() {
     niagara.items.push({ node, app, letter: letterOf(app.name) })
   })
 
+  // 搜索无结果时给明确提示，避免面对一片空白不知道是过滤掉了还是没装应用
+  if (!sorted.length) {
+    host.appendChild(el('div', 'ni-empty', niagara.filter ? '没有匹配的应用' : '没有扫描到应用'))
+  }
+
   const letter = el('div', 'ni-letter')
   letter.id = 'ni-letter'
   host.appendChild(letter)
   niagara.scroll = 0
   niagara.target = 0
   niagaraWake()
+}
+
+/** 清空 Niagara 搜索（面板关闭后复位，避免下次打开还停在过滤结果） */
+function resetNiagaraFilter() {
+  const input = $('#ni-search')
+  if (input) input.value = ''
+  if (!niagara.filter) return
+  niagara.filter = ''
+  buildNiagara()
 }
 
 /** 确保布局循环在跑（已停稳时循环会自己停下，见 niagaraLoop） */
@@ -1412,7 +2201,7 @@ function niagaraLoop() {
   const centerY = window.innerHeight / 2
   const rightX = host.clientWidth - 86
 
-  niagara.scroll += (niagara.target - niagara.scroll) * 0.22
+  niagara.scroll += (niagara.target - niagara.scroll) * 0.26
   if (Math.abs(niagara.target - niagara.scroll) < 0.002) niagara.scroll = niagara.target
 
   for (let i = 0; i < niagara.items.length; i++) {
@@ -1663,9 +2452,16 @@ async function refreshWindowList() {
     return
   }
   for (const w of list) {
-    const btn = el('button', 'tb-win', w.title)
-    btn.title = w.title
-    btn.addEventListener('click', () => window.desktop.windowsActivate(w.h))
+    // 状态用两种颜色区分：窗口没最小化 = 蓝色（正在运行）；最小化到后台 = 灰色。
+    // active（真正在前台）在蓝色里再加深阴影，属于同一色系，不引入第三种颜色。
+    const cls = 'tb-win' + (w.min ? ' min' : ' running') + (w.active ? ' active' : '')
+    const btn = elText('button', cls, w.title)
+    btn.title = w.title + (w.active ? ' · 正在使用' : w.min ? ' · 已最小化（后台运行）' : ' · 正在运行（后台）')
+    // 点击已在前台的窗口 = 最小化；其余（含最小化窗口）= 激活（与系统任务栏一致）
+    btn.addEventListener('click', () => {
+      if (w.active) window.desktop.windowsMinimize(w.h)
+      else window.desktop.windowsActivate(w.h)
+    })
     host.appendChild(btn)
   }
 }
@@ -1813,7 +2609,7 @@ function renderTrayPop(r) {
       img.draggable = false
       b.appendChild(img)
     } else {
-      b.appendChild(el('span', 'tp-ph', (t.name || '?').slice(0, 1).toUpperCase()))
+      b.appendChild(elText('span', 'tp-ph', (t.name || '?').slice(0, 1).toUpperCase()))
     }
     // 点图标：有可见窗口直接置前，否则发托盘双击消息唤起后台应用
     b.addEventListener('click', async () => {
@@ -1837,10 +2633,10 @@ function renderTrayPop(r) {
       img.draggable = false
       row.appendChild(img)
     } else {
-      row.appendChild(el('span', 'tp-ph', (w.title || '?').slice(0, 1)))
+      row.appendChild(elText('span', 'tp-ph', (w.title || '?').slice(0, 1)))
     }
     const tx = el('div', 'tp-text')
-    tx.appendChild(el('div', 'tp-name', w.title))
+    tx.appendChild(elText('div', 'tp-name', w.title))
     tx.appendChild(el('div', 'tp-sub', (w.min ? '已最小化' : '后台运行') + ' · pid ' + w.pid))
     row.appendChild(tx)
     row.addEventListener('click', async () => {
@@ -1864,7 +2660,7 @@ if (tbTrayBtn) {
 document.addEventListener('pointerdown', (e) => {
   if (!trayPop.open) return
   const t = e.target
-  if (t && t.closest && (t.closest('#traypop') || t.closest('#tb-tray') || t.closest('#dock-tray') || t.closest('#cmenu'))) return // 点右键菜单不算点到浮层外面
+  if (t && t.closest && (t.closest('#traypop') || t.closest('#tb-tray') || t.closest('#cmenu'))) return // 点右键菜单不算点到浮层外面
   closeTrayPop()
 }, true)
 document.addEventListener('keydown', (e) => {
@@ -2074,6 +2870,14 @@ const cloud = {
   songDur: 0,
   dropPrev: null,
   lyricTimer: 0,
+  // 多活动堆叠：媒体 / 壳任务 / 最小化第三方应用
+  minApps: [], // 最近一轮轮询到的「已最小化」应用窗口
+  acts: [], // 合成后的活动队列（媒体优先，其次任务，最后后台应用）
+  actIndex: 0, // 当前显示第几个活动
+  pinnedKey: '', // 用户点角标手动切换后的活动 key，直到它失效
+  actBusy: false,
+  taskInfo: null, // 壳任务（cloudTask）留存的数据，避免切走再切回时丢失
+  appWin: null, // 当前应用卡对应的窗口 { h, title }
 }
 
 function cloudSet(state, title, sub, opts = {}) {
@@ -2084,6 +2888,10 @@ function cloudSet(state, title, sub, opts = {}) {
   const changed = el0.dataset.state !== state
   el0.dataset.state = state
   cloud.state = state // 补上状态归集（旧版漏赋值，停播后岛不回落）
+  // 告诉主进程当前云里有没有内容：空态（idle）时顶部中段手势回退到控制中心
+  if (ISLAND_MODE && window.desktop && window.desktop.reportCloudState) {
+    try { window.desktop.reportCloudState(state) } catch {}
+  }
   cloud.last = { state, title, sub, opts } // 拖入投放结束后可恢复
   $('#fc-title').textContent = title || '桌面外壳'
   $('#fc-sub').textContent = sub || ''
@@ -2140,9 +2948,26 @@ const CLOUD_SPRING = { stiffness: 230, damping: 22, mass: 1 }
 // 高度不再写死，改为「固定宽度下量一次内容高度」，避免歌词/暂存架被裁切
 const CLOUD_EXPANDED = { width: 520 }
 let cloudSpringRaf = 0
-let cloudSpringTimer = 0
+// 动画中只更新目标值，不重启积分（原先 160ms 防抖会让每次展开都晚一拍）
+let cloudSpringTarget = null
 // 连续重定向时保留速度，弹簧才能连续，而不是每次从零速重新起跳
 let cloudSpringVel = { w: 0, h: 0 }
+let cloudAnimatingGen = 0
+let islandClickThroughTimer = 0
+/* 动画期间让岛窗口整块穿透：窗口已预撑到最终尺寸，透明区域不该接住点击。
+   收敛后必须恢复；另加 1.2s 兜底，防止回调缺失导致岛永久点不到 */
+function setIslandClickThrough(on) {
+  if (!ISLAND_MODE) return
+  clearTimeout(islandClickThroughTimer)
+  islandClickThroughTimer = 0
+  try { window.desktop.islandIgnoreMouse(!!on) } catch {}
+  if (on) islandClickThroughTimer = setTimeout(() => setIslandClickThrough(false), 1200)
+}
+/* 弹簧收敛后提前结束「动画中」状态：均衡档下毛玻璃只在动画期间关闭 */
+function endCloudAnimating() {
+  endAnimating(cloudAnimatingGen)
+  setIslandClickThrough(false)
+}
 
 /* 展开态目标尺寸：宽度固定，高度按「固定宽度下的内容高度」量一次 */
 function cloudExpandedTarget(inner) {
@@ -2170,54 +2995,59 @@ function cloudExpandedTarget(inner) {
 }
 
 function cloudSpringSize(inner, targetW, targetH) {
-  // 160ms 内的多次目标变化合并成最后一次，避免展开/收起抖动叠加
-  if (cloudSpringTimer) clearTimeout(cloudSpringTimer)
-  cloudSpringTimer = setTimeout(() => {
-    cloudSpringTimer = 0
-    if (cloudSpringRaf) { cancelAnimationFrame(cloudSpringRaf); cloudSpringRaf = 0 }
-    // 起点用布局宽高（inline px → offset），不能用 getBoundingClientRect：
-    // 那会被 fcMorph 入场动画的 scale 放大（520 量成 536），弹簧会凭空反向弹一下
-    let w = parseFloat(inner.style.width) || inner.offsetWidth
-    let h = parseFloat(inner.style.height) || inner.offsetHeight
-    let vw = cloudSpringVel.w
-    let vh = cloudSpringVel.h
-    // 系统开启「减少动态效果」时直接落位，不做弹跳
-    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      inner.style.width = targetW + 'px'
-      inner.style.height = targetH + 'px'
+  // 目标变化只更新目标值；首帧立即启动，动画中不打断、不再等 160ms
+  cloudSpringTarget = { w: targetW, h: targetH }
+  if (cloudSpringRaf) return
+  cloudSpringRaf = -1 // 占位：本帧已计划启动，避免重复排队
+  // 起点用布局宽高（inline px → offset），不能用 getBoundingClientRect：
+  // 那会被 fcMorph 入场动画的 scale 放大（520 量成 536），弹簧会凭空反向弹一下
+  let w = parseFloat(inner.style.width) || inner.offsetWidth
+  let h = parseFloat(inner.style.height) || inner.offsetHeight
+  let vw = cloudSpringVel.w
+  let vh = cloudSpringVel.h
+  // 系统开启「减少动态效果」时直接落位，不做弹跳
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    inner.style.width = targetW + 'px'
+    inner.style.height = targetH + 'px'
+    cloudSpringVel = { w: 0, h: 0 }
+    cloudSpringRaf = 0
+    endCloudAnimating()
+    return
+  }
+  let last = performance.now()
+  const step = (now) => {
+    // 动画中内容刷新可能改目标：始终追最新值，不重启积分
+    const goalW = cloudSpringTarget ? cloudSpringTarget.w : targetW
+    const goalH = cloudSpringTarget ? cloudSpringTarget.h : targetH
+    // 掉帧时限制步长，避免积分发散
+    const dt = Math.min((now - last) / 1000, 1 / 30)
+    last = now
+    const { stiffness: k, damping: c, mass: m } = CLOUD_SPRING
+    vw += ((-k * (w - goalW) - c * vw) / m) * dt
+    vh += ((-k * (h - goalH) - c * vh) / m) * dt
+    w += vw * dt
+    h += vh * dt
+    const settled = Math.abs(w - goalW) < 0.4 && Math.abs(vw) < 6 &&
+      Math.abs(h - goalH) < 0.4 && Math.abs(vh) < 6
+    if (settled) {
+      inner.style.width = goalW + 'px'
+      inner.style.height = goalH + 'px'
+      cloudSpringRaf = 0
       cloudSpringVel = { w: 0, h: 0 }
+      endCloudAnimating()
       return
     }
-    let last = performance.now()
-    const step = (now) => {
-      // 掉帧时限制步长，避免积分发散
-      const dt = Math.min((now - last) / 1000, 1 / 30)
-      last = now
-      const { stiffness: k, damping: c, mass: m } = CLOUD_SPRING
-      vw += ((-k * (w - targetW) - c * vw) / m) * dt
-      vh += ((-k * (h - targetH) - c * vh) / m) * dt
-      w += vw * dt
-      h += vh * dt
-      const settled = Math.abs(w - targetW) < 0.4 && Math.abs(vw) < 6 &&
-        Math.abs(h - targetH) < 0.4 && Math.abs(vh) < 6
-      if (settled) {
-        inner.style.width = targetW + 'px'
-        inner.style.height = targetH + 'px'
-        cloudSpringRaf = 0
-        cloudSpringVel = { w: 0, h: 0 }
-        return
-      }
-      cloudSpringVel = { w: vw, h: vh }
-      inner.style.width = Math.max(0, w).toFixed(2) + 'px'
-      inner.style.height = Math.max(0, h).toFixed(2) + 'px'
-      cloudSpringRaf = requestAnimationFrame(step)
-    }
+    cloudSpringVel = { w: vw, h: vh }
+    inner.style.width = Math.max(0, w).toFixed(2) + 'px'
+    inner.style.height = Math.max(0, h).toFixed(2) + 'px'
     cloudSpringRaf = requestAnimationFrame(step)
-  }, 160)
+  }
+  cloudSpringRaf = requestAnimationFrame(step)
 }
 
 /* 宽高由 auto 改显式像素值，交给弹簧积分插值（morph 核心） */
 function cloudFit() {
+  if (islandPull.active) return // 跟手期间由手势直接写尺寸，弹簧不参与
   const node = document.getElementById('fluid-cloud')
   const inner = node && node.querySelector('.fc-inner')
   if (!inner) return
@@ -2231,6 +3061,10 @@ function cloudFit() {
   const fromW = parseFloat(inner.style.width) || inner.offsetWidth
   const fromH = parseFloat(inner.style.height) || inner.offsetHeight
   try {
+    // 岛模式下窗口宽度会反过来夹住内容：先按 max-content 量一次，
+    // 否则内容被窗口挤窄 → flex 换行 → 变高 → 窗口再缩，越收越小（媒体胶囊会变成窄高条）
+    const prevHostW = node.style.width
+    node.style.width = 'max-content'
     // 同步量收起态尺寸：同一任务内读完立即还原，浏览器不会把中间态画出来
     inner.style.width = ''
     inner.style.height = ''
@@ -2238,11 +3072,13 @@ function cloudFit() {
     inner.style.width = targetW + 'px'
     // 宽度落定后再量高度，否则量到换行态的旧高度
     const targetH = inner.offsetHeight + 1
+    node.style.width = prevHostW
     inner.style.width = fromW ? fromW + 'px' : ''
     inner.style.height = fromH ? fromH + 'px' : ''
     cloudSpringSize(inner, targetW, targetH)
   } catch {
     // 降级：退回原来的两帧测量写法，保证极端情况下仍能展开
+    node.style.width = ''
     inner.style.width = ''
     inner.style.height = ''
     requestAnimationFrame(() => {
@@ -2313,7 +3149,9 @@ function cloudLyricTick(force) {
     if (!cloud.lyrics || !cloud.lyrics.length) {
       if (host.dataset.idx !== 'none') {
         host.dataset.idx = 'none'
-        host.innerHTML = '<div class="fc-ly-line cur">暂无歌词 · ' + (m.artist || '未知歌手') + '</div>'
+        // 歌手名来自播放器：走 textContent，不拼 innerHTML
+        host.innerHTML = ''
+        host.appendChild(elText('div', 'fc-ly-line cur', '暂无歌词 · ' + (m.artist || '未知歌手')))
         cloudFit()
       }
       return
@@ -2323,7 +3161,7 @@ function cloudLyricTick(force) {
     host.innerHTML = ''
     for (let i = idx - 1; i <= idx + 1; i++) {
       const l = cloud.lyrics[i]
-      host.appendChild(el('div', 'fc-ly-line' + (i === idx ? ' cur' : ''), l ? l.text : ' '))
+      host.appendChild(elText('div', 'fc-ly-line' + (i === idx ? ' cur' : ''), l ? l.text : ' '))
     }
     cloudFit()
   }
@@ -2446,6 +3284,9 @@ async function pollMedia() {
 
   const playing = m && m.hasMedia && (m.status === 'Playing' || m.status === 'Paused')
 
+  // 用户已手动切到某张后台应用卡：媒体轮询只更新数据，不抢当前卡片
+  if (cloud.pinnedKey && cloud.pinnedKey !== 'media') { cloudActsSync(); refreshMediaWidget(); return }
+
   if (playing && m.status === 'Playing') {
     cloud.pollAt = Date.now()
     cloudEnsureLyrics(m)
@@ -2463,6 +3304,7 @@ async function pollMedia() {
         { icon: '↗', title: '打开 ' + (m.source || '播放器'), run: () => cloudOpenSource() },
       ],
     })
+    cloudActsSync()
   } else if (playing && m.status === 'Paused' && cloud.state === 'media') {
     // 暂停：波形停、换播放键，卡片保留
     cloudSet('media', m.title || m.source || '已暂停', m.artist || m.album || '', {
@@ -2475,9 +3317,10 @@ async function pollMedia() {
         { icon: '↗', title: '打开 ' + (m.source || '播放器'), run: () => cloudOpenSource() },
       ],
     })
+    cloudActsSync()
   } else if (cloud.state === 'media') {
-    // 停止播放后回到默认
-    cloudIdle()
+    // 停止播放后回主活动（还有最小化应用时继续挂它们的卡，而不是直接回到时钟）
+    cloudRenderPrimary()
   }
   refreshMediaWidget()
 }
@@ -2513,6 +3356,163 @@ function cloudIdle() {
   cloudSet('idle', '桌面外壳', t)
 }
 
+/* ── 流体云 · 多活动堆叠（参考 ColorOS 流体云多实况）───────────────
+   同时挂着：正在播放的媒体、壳内任务、被最小化仍在运行的第三方应用。
+   主卡显示当前活动，右上角「第几张/共几张」角标点一下循环切换；
+   点击应用卡 = 还原并切到那个窗口。媒体 / 任务沿用原有状态机，
+   这里只负责合成队列、维护角标与后台应用卡，不重写原有逻辑。 */
+const ACT_POLL_MS = 6000 // 后台窗口轮询间隔（每次约 300ms 的 PowerShell，别太勤）
+const ACT_MAX_APPS = 6
+// 不算「用户后台应用」的进程：壳自身 / 资源管理器 / 系统外壳与输入法
+// 注意保留 applicationframehost：大量 UWP 应用（照片 / 计算器 / 商店）挂在它下面
+const ACT_EXE_SKIP = /^(explorer|desktopshell|textinputhost|searchapp|startmenuexperiencehost|shellexperiencehost)$/i
+
+/* 合成活动队列：媒体 > 任务 > 最小化应用 */
+function cloudActivityList() {
+  const out = []
+  const m = cloud.media
+  if (m && m.hasMedia) {
+    out.push({
+      key: 'media',
+      kind: 'media',
+      title: m.title || m.source || '正在播放',
+      sub: m.artist || m.album || (m.status === 'Paused' ? '已暂停' : '正在播放'),
+    })
+  }
+  const t = cloud.taskInfo
+  if (t) out.push({ key: 'task', kind: 'task', title: t.title, sub: t.sub, pct: t.pct })
+  for (const w of cloud.minApps) {
+    out.push({
+      key: 'app:' + w.h,
+      kind: 'app',
+      hwnd: w.h,
+      title: w.title || '后台应用',
+      sub: '已最小化' + (w.exe ? ' · ' + w.exe : ''),
+    })
+    if (out.length >= 3 + ACT_MAX_APPS) break
+  }
+  return out
+}
+
+/* 刷新角标与「堆叠」外观：活动数 ≥ 2 才露出影子卡 */
+function cloudRefreshStack() {
+  const badge = $('#fc-stack-count')
+  const inner = document.querySelector('#fluid-cloud .fc-inner')
+  if (!badge || !inner) return
+  const n = cloud.acts.length
+  badge.classList.toggle('hidden', n < 2)
+  inner.classList.toggle('has-stack', n >= 2)
+  if (n >= 2) badge.textContent = (cloud.actIndex + 1) + '/' + n
+}
+
+/* 显示某条活动：媒体交回 pollMedia，任务 / 应用直接落卡 */
+function cloudShowActivity(a) {
+  if (!a) return
+  if (a.kind === 'media') { pollMedia(); return }
+  if (a.kind === 'task') {
+    cloudSet('task', a.title, a.sub, { progress: typeof a.pct === 'number' ? a.pct : undefined })
+    return
+  }
+  cloud.appWin = { h: a.hwnd, title: a.title }
+  cloudSet('app', a.title, a.sub, {
+    actions: [{ icon: '↗', title: '切到 ' + a.title, run: () => cloudActivate(a) }],
+  })
+}
+
+/* 回到主活动：任务 / 应用卡 / 空闲时钟（媒体由 pollMedia 自己负责） */
+function cloudRenderPrimary() {
+  cloud.pinnedKey = ''
+  cloud.actIndex = 0
+  cloudRefreshStack()
+  const a = cloud.acts[0]
+  if (!a) { cloudIdle(); return }
+  cloudShowActivity(a)
+}
+
+/* 队列有变化时校正当前索引；当前卡失效就回主活动 */
+function cloudActsSync() {
+  const list = cloudActivityList()
+  const prevKey = cloud.acts[cloud.actIndex] ? cloud.acts[cloud.actIndex].key : ''
+  cloud.acts = list
+  let idx = list.findIndex((a) => a.key === cloud.pinnedKey)
+  if (idx < 0) idx = list.findIndex((a) => a.key === prevKey)
+  if (idx < 0) idx = 0
+  cloud.actIndex = idx
+  // 固定的活动已经不存在（窗口还原 / 媒体停了）：解除固定，回主活动
+  if (cloud.pinnedKey && !list.some((a) => a.key === cloud.pinnedKey)) {
+    cloudRenderPrimary()
+    return
+  }
+  cloudRefreshStack()
+  // 正显示后台应用卡：数据刷新（标题变化 / 窗口消失）时重绘；消失则回主活动
+  if (cloud.state === 'app') {
+    const cur = cloud.appWin && list.find((a) => a.kind === 'app' && a.hwnd === cloud.appWin.h)
+    if (!cur) { cloudRenderPrimary(); return }
+    if (!cloud.last || cur.title !== cloud.last.title || cur.sub !== cloud.last.sub) cloudShowActivity(cur)
+    return
+  }
+  // 空闲时自动把第一张应用卡挂上去（通知 / 暂存 / 回复等临时态不抢）
+  if (!cloud.pinnedKey && cloud.state === 'idle' && list.length && list[0].kind === 'app') {
+    cloudShowActivity(list[0])
+  }
+}
+
+/* 轮询最小化窗口，重建后台应用卡；全屏休眠时不跑 PowerShell */
+async function pollBackgroundApps() {
+  if (sleep.on || cloud.actBusy) return
+  cloud.actBusy = true
+  try {
+    let wins = []
+    try { wins = await window.desktop.windowsList() } catch {}
+    const seen = new Set()
+    const apps = []
+    for (const w of wins) {
+      if (!w || !w.min || !w.title) continue
+      const exe = String(w.exe || '')
+      if (ACT_EXE_SKIP.test(exe)) continue
+      // 同一应用多个窗口只挂一张卡；UWP 共用 ApplicationFrameHost 的 pid，按窗口去重
+      const dedupeKey = /^applicationframehost$/i.test(exe) ? 'h:' + w.h : 'p:' + w.pid
+      if (seen.has(dedupeKey)) continue
+      seen.add(dedupeKey)
+      apps.push({ h: String(w.h), title: w.title, exe: exe })
+      if (apps.length >= ACT_MAX_APPS) break
+    }
+    cloud.minApps = apps
+    cloudActsSync()
+  } finally {
+    cloud.actBusy = false
+  }
+}
+
+/* 点角标：循环切换活动 */
+function cloudCycleActivity() {
+  if (cloud.acts.length < 2) return
+  cloud.actIndex = (cloud.actIndex + 1) % cloud.acts.length
+  const a = cloud.acts[cloud.actIndex]
+  cloud.pinnedKey = a.key
+  cloudShowActivity(a)
+  cloudRefreshStack()
+  setTimeout(reportIslandSize, 20)
+  setTimeout(reportIslandSize, 300)
+}
+
+/* 点应用卡 / 卡上「↗」：还原并切到该窗口，然后回到主活动 */
+async function cloudActivate(a) {
+  if (!a || !a.hwnd) return
+  try { await window.desktop.windowsActivate(a.hwnd) } catch {}
+  cloud.pinnedKey = ''
+  cloud.minApps = (cloud.minApps || []).filter((w) => String(w.h) !== String(a.hwnd))
+  const fc = document.getElementById('fluid-cloud')
+  if (fc && fc.dataset.expanded === 'true') {
+    fc.dataset.expanded = 'false'
+    cloud.view = ''
+    cloudRenderExtra()
+    cloudFit()
+  }
+  cloudActsSync()
+  setTimeout(pollBackgroundApps, 900)
+}
+
 
 /* 流体云点击：展开/收起（歌词 / 暂存架 / 媒体控制）；双击：打开对应应用 */
 /** 唤醒流体云：先请主进程把壳抬到应用之上，再展开暂存架视图（已展开则只抬壳）。顶边中间手势与助手全局手势共用 */
@@ -2527,17 +3527,33 @@ function wakeCloud() {
   setTimeout(() => { try { refreshPassThrough() } catch {} }, 120)
 }
 
+/* 收起已展开的流体云（悬停上滑 / 点空白处共用）：已收起则不动，返回是否真的执行了收起 */
+function collapseCloud() {
+  const fc = document.getElementById('fluid-cloud')
+  if (!fc || fc.dataset.expanded !== 'true') return false
+  cloudToggleExpand()
+  if (ISLAND_MODE) {
+    setTimeout(reportIslandSize, 20)
+    setTimeout(reportIslandSize, 420)
+  }
+  return true
+}
+
 function cloudToggleExpand(forceView) {
   const el0 = document.getElementById('fluid-cloud')
   if (!el0) return
-  markAnimating(460) // 云展开/收起期间关毛玻璃（均衡档）
+  cloudAnimatingGen = markAnimating(2000) // 云展开/收起期间关毛玻璃（均衡档）；弹簧收敛后提前解除
+  setIslandClickThrough(true) // 动画期间整块穿透，透明区域不接点击
   const next = el0.dataset.expanded === 'true' ? 'false' : 'true'
   el0.dataset.expanded = next
   clearTimeout(cloud.expandTimer)
   if (next === 'true') {
-    cloud.view = forceView || (cloud.state === 'media' ? 'media' : (cloud.shelf.length ? 'shelf' : 'main'))
+    // 应用活动卡不挂歌词 / 暂存架内容，展开只显示主信息
+    cloud.view = forceView || (cloud.state === 'media' ? 'media' : cloud.state === 'app' ? 'main' : (cloud.shelf.length ? 'shelf' : 'main'))
     if (cloud.media && cloud.media.hasMedia) pollMedia() // 展开时刷新一次，保证封面/标题最新
     cloudRenderExtra()
+    // 动画期间窗口保持不动：先把岛窗口一次性撑到展开后的最终尺寸，避免 80ms 轮询与弹簧抢跑
+    if (ISLAND_MODE) presizeIslandForExpanded(el0)
     cloudFit()
     // 6 秒无操作自动收回，避免长期占屏；指针正停在云里、或处于「只留流体云」模式时不计时
     if (!cloud.hover && !document.body.classList.contains('shell-above')) cloud.expandTimer = setTimeout(() => {
@@ -2579,7 +3595,7 @@ function cloudNotify(app, title, body, id, aumid) {
       state.settings.hiddenNotiIds = hid
       try { await window.desktop.settingsSet({ hiddenNotiIds: hid }) } catch {}
       refreshNotifications()
-      cloudIdle()
+      cloudRenderPrimary()
     },
   })
   cloudSet('notify', title || app || '新通知', body || app || '', {
@@ -2588,17 +3604,24 @@ function cloudNotify(app, title, body, id, aumid) {
   })
   clearTimeout(cloud.timer)
   cloud.timer = setTimeout(() => {
-    cloudIdle()
-    pollMedia()
+    // 通知卡收起后回到主活动（媒体 / 任务 / 最小化应用），没有活动才回时钟
+    cloudRenderPrimary()
   }, 5200)
 }
 
 /* 任务进度（如扫描、安装） */
 function cloudTask(title, sub, pct) {
+  // 留存任务数据：切到后台应用卡再切回来时任务卡不丢
+  cloud.taskInfo = { title, sub, pct }
   cloudSet('task', title, sub, { progress: typeof pct === 'number' ? pct : undefined })
+  cloudActsSync()
   clearTimeout(cloud.timer)
   if (pct === undefined || pct >= 100) {
-    cloud.timer = setTimeout(() => { cloudIdle(); pollMedia() }, 2600)
+    cloud.timer = setTimeout(() => {
+      cloud.taskInfo = null
+      cloudActsSync()
+      cloudRenderPrimary()
+    }, 2600)
   }
 }
 
@@ -2817,8 +3840,8 @@ function cloudRenderShelf() {
     ic.style.color = t.color
     tile.appendChild(ic)
     const meta = el('div', 'fc-shelf-meta')
-    meta.appendChild(el('div', 'fc-shelf-name', isText ? '(文本) ' + (item.text || '').slice(0, 24) : (item.name || '')))
-    meta.appendChild(el('div', 'fc-shelf-sub', t.label + (item.size ? ' · ' + fmtSize(item.size) : '')))
+    meta.appendChild(elText('div', 'fc-shelf-name', isText ? '(文本) ' + (item.text || '').slice(0, 24) : (item.name || '')))
+    meta.appendChild(elText('div', 'fc-shelf-sub', t.label + (item.size ? ' · ' + fmtSize(item.size) : '')))
     tile.appendChild(meta)
     const ops = el('div', 'fc-shelf-ops')
     const mk = (icon, title, run) => {
@@ -2879,7 +3902,8 @@ const widgets = { list: [], root: null }
 
 function widgetLoad() {
   const raw = (state.settings && state.settings.widgets) || null
-  if (Array.isArray(raw) && raw.length) {
+  // 注意：空数组是合法状态（用户删光了所有组件），不能当作“没配置过”而回填默认组件
+  if (Array.isArray(raw)) {
     widgets.list = raw.filter((w) => WIDGET_KINDS[w.kind])
   } else {
     widgets.list = [
@@ -3078,6 +4102,11 @@ function makeWidgetMovable(card, w, tools, head) {
 function renderWidgets() {
   const host = $('#widgets')
   if (!host) return
+  // 组件被删光/重排时也要停掉上一轮的定时器，避免已移除卡片继续跑 interval
+  clearInterval(worldClockTimer)
+  worldClockTimer = 0
+  clearInterval(clockTimer)
+  clockTimer = null
   host.innerHTML = ''
   host.scrollTop = 0
 
@@ -3241,7 +4270,7 @@ function renderCustomWidgetCards(host) {
     const card = el('div', 'widget wg-custom')
     card.dataset.customId = cw.id
     const head = el('div', 'wg-head')
-    head.appendChild(el('span', 'wg-title', (cw.icon || '🧩') + ' ' + cw.name))
+    head.appendChild(elText('span', 'wg-title', (cw.icon || '🧩') + ' ' + cw.name))
     const tools = el('div', 'wg-tools')
     const del = el('button', 'wg-tool', '×')
     del.title = '隐藏组件（文件仍保留在组件目录）'
@@ -3343,7 +4372,7 @@ async function renderStationWidget(body) {
     if (it.kind === 'text') text = String(it.text || '')
     else if (it.kind === 'image') text = '图片 ' + (it.w || '?') + '×' + (it.h || '?')
     else text = String(it.path || '').split('\\').pop()
-    main.appendChild(el('div', 'wg-station-text', text))
+    main.appendChild(elText('div', 'wg-station-text', text))
     main.appendChild(el('div', 'wg-station-sub', relTime(it.time)))
     row.appendChild(main)
     row.addEventListener('click', async () => {
@@ -3427,12 +4456,12 @@ async function renderWeatherWidget(body) {
   }
 
   const row = el('div', 'wg-weather')
-  row.appendChild(el('div', 'wg-wx-icon', w.icon || '🌤️'))
+  row.appendChild(elText('div', 'wg-wx-icon', w.icon || '🌤️'))
 
   const main = el('div', 'wg-wx-main')
-  main.appendChild(el('div', 'wg-wx-temp', `${w.temp}°`))
-  main.appendChild(el('div', 'wg-wx-text', `${w.text} · 体感 ${w.feels}°`))
-  main.appendChild(el('div', 'wg-wx-city', w.city || ''))
+  main.appendChild(elText('div', 'wg-wx-temp', `${w.temp}°`))
+  main.appendChild(elText('div', 'wg-wx-text', `${w.text} · 体感 ${w.feels}°`))
+  main.appendChild(elText('div', 'wg-wx-city', w.city || ''))
   row.appendChild(main)
   body.appendChild(row)
 
@@ -3481,8 +4510,8 @@ function renderMediaWidget(body) {
   row.appendChild(cover)
 
   const meta = el('div', 'wg-meta')
-  meta.appendChild(el('div', 'wg-media-title', m.title || '未在播放'))
-  meta.appendChild(el('div', 'wg-media-artist', m.artist || (m.hasMedia ? m.source : '打开任意播放器即可显示')))
+  meta.appendChild(elText('div', 'wg-media-title', m.title || '未在播放'))
+  meta.appendChild(elText('div', 'wg-media-artist', m.artist || (m.hasMedia ? m.source : '打开任意播放器即可显示')))
   const bar = el('div', 'wg-media-bar')
   const fill = document.createElement('i')
   const pct = m.duration > 0 ? Math.min(100, (m.position / m.duration) * 100) : 0
@@ -3509,6 +4538,19 @@ function refreshMediaWidget() {
   if (body) renderMediaWidget(body)
 }
 
+/** 去掉末尾「整周都不属于本月」的行：cells 按周排列，每 7 个一周。
+ *  否则 6 行日历会溢出卡片底部（2026-12 就是这种情况）。 */
+function trimTrailingOtherWeeks(cells) {
+  const list = Array.isArray(cells) ? cells.slice() : []
+  if (list.length % 7 !== 0) return list
+  while (list.length >= 7) {
+    const week = list.slice(-7)
+    if (week.some((c) => !c.other)) break
+    list.length -= 7
+  }
+  return list
+}
+
 async function renderCalendarWidget(body) {
   body.innerHTML = ''
   const now = new Date()
@@ -3525,7 +4567,7 @@ async function renderCalendarWidget(body) {
   let cells = []
   try {
     const data = await window.desktop.lunarMonth(y, m)
-    cells = (data && data.cells) || []
+    cells = trimTrailingOtherWeeks((data && data.cells) || [])
   } catch {}
 
   // 详情区（默认显示今天），点任意日期切换
@@ -3857,6 +4899,10 @@ const UI_TUNE_DEFS = [
   { key: 'folderAlpha', group: '大文件夹', name: '不透明度', min: 40, max: 100, def: 86, unit: '%',
     own: ['--folder-bg', '--folder-bg-solid'],
     css: (v) => (v === 86 ? { '--folder-bg': '' } : { '--folder-bg': `rgba(20, 27, 40, ${v / 100})`, '--folder-bg-solid': `rgba(17, 26, 40, ${v / 100})` }) },
+  { key: 'folderSize', group: '大文件夹', name: '尺寸', min: 130, max: 230, def: 180, unit: 'px',
+    css: (v) => (v === 180 ? {} : { '--folder-size': v + 'px' }) },
+  { key: 'dockGap', group: 'Dock', name: '图标间距', min: 2, max: 24, def: 10, unit: 'px', own: ['--dock-gap'],
+    css: (v) => (v === 10 ? {} : { '--dock-gap': v + 'px' }) },
 ]
 
 // 取某个参数的当前值：没存过 / 存坏了（非数字、null、布尔、越界）一律回默认
@@ -4023,7 +5069,7 @@ async function refreshRecent() {
       for (const f of files) {
         const row = el('div', 'rf-item')
         row.appendChild(el('span', 'rf-dot'))
-        row.appendChild(el('span', 'rf-name', f.name))
+        row.appendChild(elText('span', 'rf-name', f.name))
         row.appendChild(el('span', 'rf-time', relTime(f.at)))
         row.title = `${f.name}（双击打开）`
         // 单击选中 / 双击打开（与桌面一致）
@@ -4080,7 +5126,8 @@ async function renderCalendar(year, month) {
     return
   }
 
-  for (const c of data.cells) {
+  const cells = trimTrailingOtherWeeks(data.cells)
+  for (const c of cells) {
     const cell = el('div', 'cal-day' + (c.other ? ' other' : '') + (c.isToday ? ' today' : ''))
     cell.appendChild(el('div', null, String(c.day)))
     const sub = c.jieQi || c.festival || (c.day === 1 ? `${c.lunarMonth}月` : c.lunarDay)
@@ -4160,11 +5207,18 @@ function onGestureProgress(ev) {
     } else if (ev.phase === 'end') {
       document.body.classList.remove('gesture-tracking')
       gestureTrack.zone = ''
-      // 回弹到关闭位置；若这次是「提交」，panel:open 会立刻加 .open（!important）覆盖掉内联 transform
+      clearTimeout(gestureTrack.timer)
+      // 助手已判定提交：直接交给 .open，不再先回弹一次（避免“回弹→展开”双段动画）
+      if (ev.committed) {
+        el.style.transition = ''
+        el.style.transform = ''
+        if (scrim) scrim.style.opacity = ''
+        return
+      }
+      // 未提交：回弹到关闭位置
       el.style.transition = 'transform .26s cubic-bezier(.2,.86,.24,1)'
       el.style.transform = def.axis === 'y' ? `translateY(${def.sign * 102}%)` : `translateX(${def.sign * 102}%)`
       if (scrim) scrim.style.opacity = ''
-      clearTimeout(gestureTrack.timer)
       gestureTrack.timer = setTimeout(() => {
         el.style.transition = ''
         el.style.transform = ''
@@ -4182,15 +5236,28 @@ function applyPerfTier() {
   return tier
 }
 let animatingTimer = 0
+let animatingGen = 0
+/* 标记「动画中」：返回世代号，供弹簧收敛时提前解除 */
 function markAnimating(ms = 420) {
+  const gen = ++animatingGen
   document.body.classList.add('animating')
   clearTimeout(animatingTimer)
-  animatingTimer = setTimeout(() => document.body.classList.remove('animating'), ms)
+  animatingTimer = setTimeout(() => {
+    if (gen === animatingGen) document.body.classList.remove('animating')
+  }, ms)
+  return gen
+}
+/* 只有当前世代才允许解除；期间有新动画接管时不抢 */
+function endAnimating(gen) {
+  if (!gen || gen !== animatingGen) return
+  clearTimeout(animatingTimer)
+  document.body.classList.remove('animating')
 }
 
 /* ── 主题包（阶段 4）：内置四套配色 + 导出/导入 JSON ───────── */
 const THEMES = [
   { key: 'deep', name: '深空' },
+  { key: 'light', name: '雾光' },
   { key: 'minimal', name: '极简' },
   { key: 'warm', name: '暖砂' },
   { key: 'contrast', name: '高对比' },
@@ -4288,7 +5355,7 @@ const panel = {
     this.current = name
     document.body.classList.add('panel-open') // 面板打开时收起底栏，避免两条栏叠在一起
     window.desktop.panelOpen(name)
-    if (name === 'niagara') $('#ni-label').classList.remove('hidden')
+    if (name === 'niagara') { $('#ni-label').classList.remove('hidden'); resetNiagaraFilter() }
     if (name === 'shade') { refreshStats(); refreshRecent(); refreshNotifications() }
     if (name === 'clip') clipPanelOpen()
   },
@@ -4369,6 +5436,28 @@ function scrollBlocksPanelClose(target, name) {
   return false
 }
 
+/** 指针是否落在当前展开的面板块内：控制中心手势只在这一整块上生效 */
+function insidePanel(x, y, name) {
+  try {
+    const def = panel.defs[name]
+    const el = def && def.el
+    if (!el || !el.getBoundingClientRect) return false
+    const r = el.getBoundingClientRect()
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+  } catch { return false }
+}
+
+/** 下滑唤岛方向：指针下的可滚动内容还能往上滚时，这一轮先滚内容，不抢手势 */
+function scrollBlocksCloudWake(target) {
+  for (let node = target instanceof Element ? target : null; node; node = node.parentElement) {
+    if (!node.matches(SCROLL_EXEMPT)) continue
+    const cs = getComputedStyle(node)
+    if (cs.overflowY !== 'auto' && cs.overflowY !== 'scroll') continue
+    if (node.scrollTop > 1) return true
+  }
+  return false
+}
+
 // 面板已打开时的滚轮：沿用 tp 累积器的阈值 / 事件数 / 窗口 / 冷却，反向滑动达到阈值就 panel.close()
 function onPanelWheelClose(e) {
   if (e.ctrlKey) return // 捏合缩放交给页面
@@ -4387,7 +5476,6 @@ function onPanelWheelClose(e) {
   if (tp.fired) { e.preventDefault(); return } // 刚把面板打开的那一轮还在惯性滑行：吞掉，免得把刚打开的面板内容带着滚
   if (now < tp.cool) return // 触发后 600ms 冷却，防连发误触
   if (tp.n < 4 || now - tp.start > 500) return
-  if (tpClose.blocked) return // 内容还能滚：等滚到头之后开始的新一轮手势才收起
 
   const ax = Math.abs(tp.x)
   const ay = Math.abs(tp.y)
@@ -4395,6 +5483,19 @@ function onPanelWheelClose(e) {
   const vertical = ay >= TH && ay > ax * 1.5
   const horizontal = ax >= TH && ax > ay * 1.5
   const cur = panel.current
+  const inShade = cur === 'shade' && insidePanel(e.clientX, e.clientY, 'shade')
+
+  // 控制中心整块区域下滑：只唤岛流体云，不关面板、不开其它面板（与手势唤岛同一条主进程链路）
+  if (inShade && vertical && tp.y < 0 && !scrollBlocksCloudWake(e.target)) {
+    tp.fired = true
+    tp.cool = now + 600
+    e.preventDefault()
+    try { window.desktop.islandSummon() } catch {}
+    return
+  }
+
+  if (tpClose.blocked) return // 内容还能滚：等滚到头之后开始的新一轮手势才收起
+
   let close = false
   if (cur === 'drawer' && vertical && tp.y < 0) close = true         // 双指下滑：收起抽屉
   else if (cur === 'shade' && vertical && tp.y > 0) close = true     // 双指上滑：收起控制中心
@@ -4405,6 +5506,15 @@ function onPanelWheelClose(e) {
   tp.cool = now + 600
   e.preventDefault()
   panel.close()
+  // 控制中心里上滑：收起抽屉的同时唤岛，回到打开前的状态
+  if (inShade) { try { window.desktop.islandSummon() } catch {} }
+}
+
+// Dock / 托盘浮层 / 右键菜单 / 弹窗属于交互控件区：不参与边缘手势。
+// 否则在 Dock 托盘里滚动查看后台应用时，会被底边热区误判成「上滑开抽屉」，
+// 把应用抽屉意外唤出来（用户反馈的“托盘里看后台应用却被唤醒”）。
+function gestureExempt(target) {
+  return !!(target && target.closest && target.closest('#dock, #traypop, .dk-item, #timebar, .tb, #cmenu, #palette, #file-modal, #about-modal, #guide-modal, #recover'))
 }
 
 function gestureZone(x, y) {
@@ -4412,8 +5522,10 @@ function gestureZone(x, y) {
   const H = window.innerHeight
   if (y > H - ZONE.bottom) return 'drawer'
   if (x > W - ZONE.right) return 'niagara'
-  // 顶边中间 360px（灵动岛所在位置）单独成区：手势用来唤醒流体云，两侧才是控制中心（与助手 CLOUD_BAND_PX 一致）
-  if (y < ZONE.top) return Math.abs(x - W / 2) <= 180 ? 'cloud' : 'shade'
+  // 顶边热区高度参考 OpenHarmony：状态栏区域约占屏幕高 7%（launcher 手势在此排除，交给系统）
+  // 中间 560px 只唤醒流体云，两侧才是控制中心（与助手 CLOUD_BAND_PX 一致）
+  const top = Math.max(ZONE.top, Math.round(H * 0.07))
+  if (y < top) return Math.abs(x - W / 2) <= 280 ? 'cloud' : 'shade'
   if (x < ZONE.left) return 'clip'
   return null
 }
@@ -4432,6 +5544,7 @@ function applyProgress(name, p) {
 function onPointerDown(e) {
   gesture.active = null
   gesture.capturing = false
+  if (gestureExempt(e.target)) return // Dock / 托盘 / 菜单里的按下不算边缘手势
   // 右缘手势区内的卡片：按下拖动是移动卡片，不当成边缘手势（滚轮 / 双指不受影响）
   if (inRightEdgeZone(e.clientX) && e.target.closest && e.target.closest('.widget')) return
   if (inScrollable(e.target, e.clientX)) return // 可滚动容器上的拖动交给滚动/内部拖拽
@@ -4572,7 +5685,7 @@ async function palRender(q) {
   items.forEach((it, i) => {
     const row = el('div', 'pal-item' + (i === pal.sel ? ' sel' : ''))
     row.appendChild(palItemIcon(it))
-    row.appendChild(el('span', 'pi-name', it.label))
+    row.appendChild(elText('span', 'pi-name', it.label))
     row.appendChild(el('span', 'pi-kind', it.kind === 'app' ? '应用' : it.kind === 'file' ? (it.file.dir ? '文件夹' : '文件') : '计算'))
     row.addEventListener('mouseenter', () => { pal.sel = i; palHighlight() })
     row.addEventListener('click', () => palActivate(i))
@@ -4699,7 +5812,7 @@ function clipRender() {
     if (it.kind === 'text') {
       row.appendChild(el('div', 'clip-thumb', 'T'))
       const main = el('div', 'clip-main')
-      main.appendChild(el('div', 'clip-text', it.text))
+      main.appendChild(elText('div', 'clip-text', it.text))
       main.appendChild(el('div', 'clip-meta', (it.pinned ? '已置顶 · ' : '') + fmtClipTime(it.time) + ' · ' + it.text.length + ' 字 · 可拖出为 txt'))
       row.appendChild(main)
       // 文本拖出：主进程落成临时 .txt 再走 OLE 拖拽（拖到编辑器 / 聊天框即得文件）
@@ -4734,7 +5847,8 @@ function clipRender() {
       row.appendChild(main)
       bindFileDragOut(row, () => clipMultiPaths(it.file))
       ops.appendChild(clipOp(it.pinned ? '★' : '☆', it.pinned ? '取消置顶' : '置顶', async () => {
-        await window.desktop.clipPin(it.id, !it.pinned).catch(() => {})
+        const r = await window.desktop.clipPin(it.id, !it.pinned).catch(() => null)
+        if (r && r.ok === false && r.error === 'pin-full') toast('置顶图片空间已满（128MB），请先取消部分置顶')
         clipLoad()
       }))
       ops.appendChild(clipOp('×', '删除这条', async () => {
@@ -4754,8 +5868,8 @@ function clipRender() {
       row.appendChild(el('div', 'clip-thumb', 'F'))
       const main = el('div', 'clip-main')
       const count = (it.paths && it.paths.length) || 1
-      main.appendChild(el('div', 'clip-name', (it.path || '').split('\\').pop() + (count > 1 ? '  等 ' + count + ' 个文件' : '')))
-      main.appendChild(el('div', 'clip-meta', it.path + ' · 可拖出'))
+      main.appendChild(elText('div', 'clip-name', (it.path || '').split('\\').pop() + (count > 1 ? '  等 ' + count + ' 个文件' : '')))
+      main.appendChild(elText('div', 'clip-meta', it.path + ' · 可拖出'))
       row.appendChild(main)
       row.title = it.path
       bindFileDragOut(row, () => clipMultiPaths(it.path))
@@ -4963,6 +6077,10 @@ function bindPalette() {
       if (name === 'guide') openGuide()
     })
   }
+  // 主进程要求收起面板（应用切到前台 / 云手势顶替面板）：走原有收起动画，close() 内会回 layer:panelClose
+  if (window.desktop.onPanelDismiss) {
+    window.desktop.onPanelDismiss(() => { if (panel.current) panel.close() })
+  }
   // 通知实时推送：灵动岛即时弹出，不用等打开通知中心
   if (window.desktop.onNotifyChanged) window.desktop.onNotifyChanged(onNotifyChanged)
   // 未捕获异常回报主进程（写 boot log）：静默失败时至少留下线索
@@ -5006,6 +6124,11 @@ function bindSearch() {
       const grid = $('#dd-grid')
       grid.innerHTML = ''
       hits.forEach((a) => grid.appendChild(appTile(a)))
+      // 这里展示的是外层搜索结果：退出文件夹模式，隐藏文件夹内搜索框，避免两个搜索打架
+      folderDetailOpen = false
+      folderDetailApps = []
+      const ddInput = $('#dd-search')
+      if (ddInput) { ddInput.value = ''; ddInput.classList.add('hidden') }
       $('#drawer-detail').classList.remove('hidden')
     }, 140)
   })
@@ -5137,24 +6260,67 @@ async function setWallMode(mode) {
   toast('已切换到：' + (names[mode] || mode))
 }
 
-/* ── 桌面图标右键菜单 ───────────────────────────────── */
-function showFileMenu(x, y, item) {
+/* ── 桌面图标右键菜单 ─────────────────────────────────
+   2026-12-09：补齐资源管理器同款条目（打开方式 / 复制剪切 / 快捷方式 / 发送到 /
+   固定到任务栏 / 开始屏幕 / 共享 / 压缩为 ZIP），全部走主进程的 fs:* 原生能力。 */
+async function showFileMenu(x, y, item) {
   const menu = $('#cmenu')
   if (!menu) return
   menu.innerHTML = ''
 
-  const add = (label, run) => {
-    const node = el('div', 'cmenu-item', label)
-    node.addEventListener('click', async (e) => {
-      e.stopPropagation()
-      hideContextMenu()
-      await run()
-    })
-    menu.appendChild(node)
+  const add = (label, run, opts) => menu.appendChild(mkMenuItem(label, run, opts))
+  const addSep = () => menu.appendChild(el('div', 'cmenu-sep'))
+
+  const isDir = !!item.isDir
+  const ext = String(item.ext || '').toLowerCase()
+  // 可提权 / 可固定的类型：与资源管理器菜单出现条件一致
+  const runnable = !isDir && ['.exe', '.lnk', '.bat', '.cmd', '.msi', '.com', '.ps1', '.vbs'].includes(ext)
+  const pinnable = !isDir && ['.exe', '.lnk'].includes(ext)
+  // 发送到目标列表（读系统 SendTo 目录，失败就留空）
+  let sendTo = []
+  try { const r = await window.desktop.fsSendToTargets(); sendTo = (r && r.targets) || [] } catch {}
+
+  const toastResult = (r, okText, failText) => {
+    if (r && r.ok) toast(okText)
+    else toast((failText || '操作失败') + '：' + ((r && r.error) || '未知错误'))
   }
 
   add('打开', () => launch({ name: item.fullName, path: item.path, icon: item.icon }))
-  add('打开所在位置', () => window.desktop.fsShowInFolder(item.path))
+  if (!isDir) {
+    add('打开方式…', async () => {
+      toastResult(await window.desktop.fsInvokeVerb(item.path, 'openas'), '已打开「打开方式」', '此项目不支持「打开方式」')
+    })
+  }
+  if (runnable) {
+    add('以管理员身份运行', async () => {
+      toastResult(await window.desktop.runAsAdmin(item.path), '已以管理员身份启动', '启动失败')
+    })
+  }
+  addSep()
+
+  add('复制', async () => {
+    toastResult(await window.desktop.fsCopyToClipboard(item.path, false), '已复制')
+  })
+  add('剪切', async () => {
+    toastResult(await window.desktop.fsCopyToClipboard(item.path, true), '已剪切')
+  })
+  add('创建快捷方式', async () => {
+    const r = await window.desktop.fsCreateShortcut(item.path)
+    if (r && r.ok) { renderDesktopIcons(); toast('已创建快捷方式') }
+    else toast('创建失败：' + ((r && r.error) || '未知错误'))
+  })
+  add('发送到', null, {
+    submenu: (addSub) => {
+      if (!sendTo.length) { addSub('（没有可用的发送目标）', () => {}); return }
+      for (const t of sendTo) {
+        addSub(t, async () => {
+          toastResult(await window.desktop.fsSendTo(t, item.path), '已发送到「' + t + '」', '发送失败')
+        })
+      }
+    },
+  })
+  addSep()
+
   add('重命名…', async () => {
     const next = window.prompt('重命名', item.fullName)
     if (!next || next === item.fullName) return
@@ -5167,8 +6333,38 @@ function showFileMenu(x, y, item) {
     const r = await window.desktop.fsTrash(item.path)
     if (r && r.ok) { toast('已移到回收站'); renderDesktopIcons() }
     else toast('删除失败：' + ((r && r.error) || '未知错误'))
+  }, { danger: true })
+  add('压缩为 ZIP', async () => {
+    const r = await window.desktop.fsZip(item.path)
+    if (r && r.ok) { renderDesktopIcons(); toast('已压缩为：' + (r.path || '').split('\\').pop()) }
+    else toast('压缩失败：' + ((r && r.error) || '未知错误'))
   })
+  addSep()
+
+  if (pinnable) {
+    add('固定到任务栏', async () => {
+      toastResult(await window.desktop.fsInvokeVerb(item.path, 'pintaskbar'), '已固定到任务栏', '此项目不支持固定到任务栏')
+    })
+    add('固定到「开始」屏幕', async () => {
+      toastResult(await window.desktop.fsInvokeVerb(item.path, 'pinstart'), '已固定到开始屏幕', '此项目不支持固定到开始屏幕')
+    })
+  }
+  if (!isDir) {
+    add('共享', async () => {
+      toastResult(await window.desktop.fsInvokeVerb(item.path, 'share'), '已打开共享面板', '此项目不支持共享')
+    })
+  }
+  addSep()
+
+  add('打开所在位置', () => window.desktop.fsShowInFolder(item.path))
   add('属性', () => window.desktop.fsProperties(item.path))
+  addSep()
+  // 系统原生「经典」菜单：第三方 Shell 扩展（VS / Git Bash / 压缩 / 网盘等）都在这里
+  add('显示更多选项', async () => {
+    const r = await window.desktop.nativeMenu(item.path)
+    if (r && r.ok) { if (r.fallback === 'explorer') toast('已在资源管理器中打开') }
+    else toast('无法打开系统菜单：' + ((r && r.error) || '未知错误'))
+  })
 
   menu.classList.remove('hidden')
   const rect = menu.getBoundingClientRect()
@@ -5178,6 +6374,7 @@ function showFileMenu(x, y, item) {
 
 /* ── 桌面右键菜单 ───────────────────────────────────── */
 function hideContextMenu() {
+  closeSubmenus()
   $('#cmenu')?.classList.add('hidden')
 }
 
@@ -5186,38 +6383,152 @@ function showDesktopMenu(x, y) {
   if (!menu) return
   menu.innerHTML = ''
 
-  const addItem = (label, active, run) => {
-    const item = el('div', 'cmenu-item' + (active ? ' active' : ''), label)
-    item.addEventListener('click', async (e) => {
-      e.stopPropagation()
-      hideContextMenu()
-      await run()
-    })
-    menu.appendChild(item)
-  }
+  const addItem = (label, run, opts) => menu.appendChild(mkMenuItem(label, run, opts))
   const addSep = () => menu.appendChild(el('div', 'cmenu-sep'))
-  const addLabel = (text) => menu.appendChild(el('div', 'cmenu-label', text))
+  const addLabel = (text) => {
+    const node = el('div', 'cmenu-label')
+    node.textContent = text
+    menu.appendChild(node)
+  }
 
-  addLabel('桌面壁纸')
-  addItem('跟随系统壁纸', wall.mode === 'system', () => setWallMode('system'))
-  addItem('选择图片…', wall.mode === 'custom', async () => {
-    const r = await window.desktop.wallPickImage()
-    if (r && r.ok) { wall.mode = 'custom'; wall.url = r.url; await window.desktop.wallSetMode('custom'); await applyWallpaper() }
+  const s = state.settings || {}
+  // 桌面组件显隐（对应 Windows「查看」：显示 / 隐藏桌面图标）
+  const toggleFlag = async (key, name) => {
+    const next = !state.settings[key]
+    state.settings[key] = next
+    await window.desktop.settingsSet({ [key]: next })
+    renderDesktopIcons()
+    toast((next ? '已隐藏' : '已显示') + name)
+  }
+
+  // 排序方式：把结果写成 deskOrder，沿用现有的图标顺序持久化
+  const applySort = async (key) => {
+    const names = { name: '名称', size: '大小', type: '项目类型', date: '修改日期' }
+    let items = []
+    try { items = await window.desktop.getDesktopItems() } catch {}
+    const folders = items.filter((i) => i.isDir)
+    const byName = (a, b) => a.fullName.localeCompare(b.fullName, 'zh-Hans-CN')
+    const cmp = {
+      name: byName,
+      size: (a, b) => (b.size || 0) - (a.size || 0),
+      type: (a, b) => String(a.ext || '').localeCompare(String(b.ext || '')) || byName(a, b),
+      date: (a, b) => (b.mtime || 0) - (a.mtime || 0),
+    }
+    folders.sort(cmp[key] || byName)
+    const order = folders.map((f) => f.path)
+    state.settings.deskSort = key
+    state.settings.deskOrder = order
+    await window.desktop.settingsSet({ deskSort: key, deskOrder: order })
+    renderDesktopIcons()
+    toast('已按「' + (names[key] || key) + '」排序')
+  }
+
+  // 桌面壁纸子菜单
+  const wallMenu = (add, sep) => {
+    add('跟随系统壁纸', () => setWallMode('system'), { active: wall.mode === 'system' })
+    add('选择图片…', async () => {
+      const r = await window.desktop.wallPickImage()
+      if (r && r.ok) { wall.mode = 'custom'; wall.url = r.url; await window.desktop.wallSetMode('custom'); await applyWallpaper() }
+    }, { active: wall.mode === 'custom' })
+    add(`选择文件夹轮播…（${wall.list.length || 0} 张）`, async () => {
+      const r = await window.desktop.wallPickFolder()
+      if (r && r.ok) { wall.mode = 'slideshow'; wall.list = r.list; await applyWallpaper() }
+    }, { active: wall.mode === 'slideshow' })
+    add('选择视频壁纸…（mp4/webm）', async () => {
+      const r = await window.desktop.wallPickVideo()
+      if (r && r.ok) { wall.mode = 'video'; wall.video = r.url; await applyWallpaper() }
+    }, { active: wall.mode === 'video' })
+    sep()
+    add('透明模式（Wallpaper Engine 可见）', () => setWallMode('transparent'), { active: wall.mode === 'transparent' })
+  }
+
+  // ── 与 Windows 原生桌面菜单合并 ──────────────────────────────
+  addItem('查看', null, {
+    submenu: (add) => {
+      add((s.deskIconsHidden ? '' : '✓ ') + '显示桌面图标', () => toggleFlag('deskIconsHidden', '桌面图标'))
+      add((s.deskPacksHidden ? '' : '✓ ') + '显示分类卡片', () => toggleFlag('deskPacksHidden', '分类卡片'))
+      add((s.deskAppsHidden ? '' : '✓ ') + '显示钉选应用', () => toggleFlag('deskAppsHidden', '钉选应用'))
+    },
   })
-  addItem(`选择文件夹轮播…（${wall.list.length || 0} 张）`, wall.mode === 'slideshow', async () => {
-    const r = await window.desktop.wallPickFolder()
-    if (r && r.ok) { wall.mode = 'slideshow'; wall.list = r.list; await applyWallpaper() }
+  addItem('排序方式', null, {
+    submenu: (add) => {
+      const cur = s.deskSort || 'name'
+      add((cur === 'name' ? '✓ ' : '') + '名称', () => applySort('name'))
+      add((cur === 'size' ? '✓ ' : '') + '大小', () => applySort('size'))
+      add((cur === 'type' ? '✓ ' : '') + '项目类型', () => applySort('type'))
+      add((cur === 'date' ? '✓ ' : '') + '修改日期', () => applySort('date'))
+    },
   })
-  addItem('选择视频壁纸…（mp4/webm）', wall.mode === 'video', async () => {
-    const r = await window.desktop.wallPickVideo()
-    if (r && r.ok) { wall.mode = 'video'; wall.video = r.url; await applyWallpaper() }
+  // 桌面布局三模式（V5.5）：自由 / 网格吸附 / 自动整理
+  addItem('桌面布局', null, {
+    submenu: (add) => {
+      const cur = deskLayoutMode()
+      add((cur === 'free' ? '✓ ' : '') + '自由布局（任意摆放）', () => setDeskLayout('free'))
+      add((cur === 'grid' ? '✓ ' : '') + '网格布局（自动吸附）', () => setDeskLayout('grid'))
+      add((cur === 'auto' ? '✓ ' : '') + '自动整理（按分类整齐排列）', () => setDeskLayout('auto'))
+    },
+  })
+  addItem('整理桌面（重置图标位置）', () => resetDeskLayout())
+  addItem('刷新', () => renderDesktopIcons())
+  addItem('粘贴', async () => {
+    const r = await window.desktop.pasteToDesktop()
+    if (r && r.ok) {
+      renderDesktopIcons()
+      const failed = Array.isArray(r.failed) ? r.failed.length : 0
+      toast(failed ? `已粘贴 ${r.count} 项，${failed} 项失败` : '已粘贴到桌面')
+    } else {
+      toast('粘贴失败：' + ((r && r.error) || '剪贴板里没有可粘贴的文件'))
+    }
+  })
+  addItem('新建', null, {
+    submenu: (add) => {
+      add('文件夹', async () => {
+        const r = await desktopCall('newFolder')
+        if (r && r.ok) { renderDesktopIcons(); toast('已新建文件夹') }
+        else toast('新建文件夹失败：' + ((r && r.error) || '未知错误'))
+      })
+      add('文本文档', async () => {
+        const r = await window.desktop.newTextFile()
+        if (r && r.ok) { renderDesktopIcons(); toast('已新建文本文档') }
+        else toast('新建文本文档失败：' + ((r && r.error) || '未知错误'))
+      })
+      add('快捷方式…', async () => {
+        const target = window.prompt('输入要创建快捷方式的目标（程序 / 文件 / 文件夹的完整路径）', '')
+        if (!target || !target.trim()) return
+        const r = await window.desktop.fsCreateShortcut(target.trim(), 'desktop')
+        if (r && r.ok) { renderDesktopIcons(); toast('已创建快捷方式') }
+        else toast('创建快捷方式失败：' + ((r && r.error) || '目标不存在'))
+      })
+    },
   })
   addSep()
-  addLabel('动态壁纸')
-  addItem('透明模式（Wallpaper Engine 可见）', wall.mode === 'transparent', () => setWallMode('transparent'))
+  addItem('显示设置', () => openSettingsAction('ms-settings:display'))
+  addItem('个性化', () => openSettingsAction('ms-settings:personalization'))
+  addItem('在终端中打开', async () => {
+    const r = await window.desktop.openTerminal()
+    if (r && !r.ok) toast('打开终端失败：' + (r.error || '未知错误'))
+  })
+  // 系统原生「经典」桌面菜单：第三方 Shell 扩展（Git / VS / 网盘等）都在这里
+  addItem('显示更多选项', async () => {
+    const r = await window.desktop.nativeMenu('desktop')
+    if (r && r.ok) { if (r.fallback === 'explorer') toast('已在资源管理器中打开') }
+    else toast('无法打开系统菜单：' + ((r && r.error) || '未知错误'))
+  })
   addSep()
-  addLabel('桌面接管（准 Shell）')
-  addItem('接管桌面（隐藏原生图标 + 任务栏）', false, async () => {
+
+  // ── 桌面外壳自身设置 ─────────────────────────────────────────
+  addLabel('桌面外壳')
+  addItem('桌面壁纸', null, { submenu: wallMenu })
+  addItem('Dock 位置', null, {
+    submenu: (add) => {
+      const pos = (state.settings && state.settings.dockPos) || 'bottom'
+      add((pos === 'bottom' ? '✓ ' : '') + '屏幕底部', () => setDockPos('bottom'))
+      add((pos === 'left' ? '✓ ' : '') + '屏幕左侧', () => setDockPos('left'))
+      add((pos === 'right' ? '✓ ' : '') + '屏幕右侧', () => setDockPos('right'))
+    },
+  })
+  addItem((s.dockAutoHide ? '✓ ' : '') + '自动隐藏 Dock', () => toggleDockAutoHide())
+  addItem('接管桌面（隐藏原生图标 + 任务栏）', async () => {
     const r = await window.desktop.takeover(true)
     if (r && r.ok) {
       toast('已接管桌面：原生图标与系统任务栏已隐藏')
@@ -5226,7 +6537,7 @@ function showDesktopMenu(x, y) {
       toast('接管失败：' + ((r && r.error) || '未知错误'))
     }
   })
-  addItem('还原原生桌面', false, async () => {
+  addItem('还原原生桌面', async () => {
     const r = await window.desktop.takeover(false)
     if (r && r.ok) {
       toast('已还原原生桌面：图标与系统任务栏已恢复')
@@ -5236,19 +6547,8 @@ function showDesktopMenu(x, y) {
     }
   })
   addSep()
-  addItem('刷新桌面图标', false, () => renderDesktopIcons())
-  // 新建文件夹：名称与资源管理器一致（「新建文件夹」「新建文件夹 (2)」…自动避让），成功后刷新桌面图标
-  addItem('新建文件夹', false, async () => {
-    const r = await desktopCall('newFolder')
-    if (r && r.ok) { renderDesktopIcons(); toast('已新建文件夹') }
-    else toast('新建文件夹失败：' + ((r && r.error) || '未知错误'))
-  })
-  addSep()
-  addItem('显示设置', false, openSettingsAction('ms-settings:display'))
-  addItem('个性化', false, openSettingsAction('ms-settings:personalization'))
-  addSep()
   // 退出走 shell:quit → app.quit，before-quit 会还回系统任务栏与原生图标
-  addItem('退出桌面外壳', false, () => window.desktop.quit())
+  addItem('退出桌面外壳', () => window.desktop.quit())
 
   menu.classList.remove('hidden')
   const rect = menu.getBoundingClientRect()
@@ -5263,14 +6563,50 @@ function showDesktopMenu(x, y) {
    文案一律走 textContent：应用名 / 窗口标题来自别的进程，不能当 HTML 解析 */
 function mkMenuItem(label, run, opts) {
   const o = opts || {}
-  const item = el('div', 'cmenu-item' + (o.danger ? ' danger' : ''))
+  const item = el('div', 'cmenu-item' + (o.danger ? ' danger' : '') + (o.active ? ' active' : '') + (o.submenu ? ' has-sub' : ''))
   item.textContent = label
+  // 子菜单（查看 / 排序方式 / 新建 / 桌面壁纸用）：悬停展开，右侧放不下时翻到左侧
+  if (typeof o.submenu === 'function') {
+    item.appendChild(el('span', 'cmenu-arrow', '›'))
+    const sub = el('div', 'cmenu-sub')
+    o.submenu(
+      (l, r, oo) => sub.appendChild(mkMenuItem(l, r, oo)),
+      () => sub.appendChild(el('div', 'cmenu-sep')),
+      (text) => {
+        const node = el('div', 'cmenu-label')
+        node.textContent = text
+        sub.appendChild(node)
+      },
+    )
+    item.appendChild(sub)
+    const open = () => {
+      closeSubmenus()
+      sub.classList.add('open')
+      sub.style.left = ''
+      sub.style.right = ''
+      sub.style.top = '-6px'
+      const r = sub.getBoundingClientRect()
+      if (r.right > window.innerWidth - 8) { sub.style.left = 'auto'; sub.style.right = '100%' }
+      if (r.bottom > window.innerHeight - 8) sub.style.top = (-6 - (r.bottom - (window.innerHeight - 8))) + 'px'
+      if (r.top < 8) sub.style.top = (-6 + (8 - r.top)) + 'px'
+    }
+    item.addEventListener('mouseenter', open)
+    item.addEventListener('mouseleave', () => sub.classList.remove('open'))
+    sub.addEventListener('mouseleave', () => sub.classList.remove('open'))
+    item.addEventListener('click', (e) => e.stopPropagation())
+    return item
+  }
   item.addEventListener('click', async (e) => {
     e.stopPropagation()
     if (!o.keepOpen) hideContextMenu() // keepOpen：由条目自己决定何时收起（两步确认用）
     try { await run(item) } catch (err) { toast('操作失败：' + String((err && err.message) || err)) }
   })
   return item
+}
+
+// 关闭所有二级菜单（主菜单收起 / 悬停到别的条目时）
+function closeSubmenus() {
+  document.querySelectorAll('.cmenu-sub.open').forEach((n) => n.classList.remove('open'))
 }
 
 // 菜单文案截断：条目是单行不换行的，窗口标题 / 应用名可能很长
@@ -5351,12 +6687,63 @@ async function showInFolderFromTray(path) {
 }
 
 /* Dock 图标右键：打开 / 以管理员身份运行 / 打开文件位置 / 从 Dock 移除（仅「最近使用」区） */
+/* Dock 位置（V5.5）：底 / 左 / 右；按显示器独立保存，主屏与副屏互不干扰 */
+function applyDockPos() {
+  if (!document.body) return
+  const id = iconLayout.displayId
+  const by = (state.settings && state.settings.dockPosByDisplay) || {}
+  const pos = (id && by[id]) || (state.settings && state.settings.dockPos) || 'bottom'
+  document.body.classList.toggle('dock-left', pos === 'left')
+  document.body.classList.toggle('dock-right', pos === 'right')
+}
+async function setDockPos(pos) {
+  const id = iconLayout.displayId || 'default'
+  const by = { ...((state.settings && state.settings.dockPosByDisplay) || {}) }
+  by[id] = pos
+  state.settings.dockPosByDisplay = by
+  state.settings.dockPos = pos // 兼容旧字段，同时作为新显示器的默认值
+  applyDockPos() // 先落地视觉，再异步落盘，避免开关看起来延迟
+  try { await window.desktop.settingsSet({ dockPos: pos, dockPosByDisplay: by }) } catch {}
+  toast('Dock 已移到' + ({ bottom: '底部', left: '左侧', right: '右侧' }[pos] || '底部'))
+}
+
+/* Dock 自动隐藏（V5.5）：鼠标离开底部区域时收起，接近屏幕底部再滑出。
+   纯渲染层实现，不动窗口尺寸与命中测试，避免影响拖拽/边缘手势。 */
+let dockAutoHideBound = false
+function onDockAutoHideMove(e) {
+  if (!state.settings || !state.settings.dockAutoHide) return
+  // 唤醒边跟着 Dock 位置走：底部看纵向距离，左 / 右看横向距离（否则侧边 Dock 永远唤不醒）
+  const id = iconLayout.displayId
+  const by = (state.settings && state.settings.dockPosByDisplay) || {}
+  const pos = (id && by[id]) || (state.settings && state.settings.dockPos) || 'bottom'
+  const reveal = pos === 'left' ? e.clientX < 90
+    : pos === 'right' ? (window.innerWidth - e.clientX) < 90
+    : (window.innerHeight - e.clientY) < 90
+  document.body.classList.toggle('dock-revealed', reveal)
+}
+function applyDockAutoHide() {
+  const on = !!(state.settings && state.settings.dockAutoHide)
+  document.body.classList.toggle('dock-autohide', on)
+  if (!on) document.body.classList.remove('dock-revealed')
+  if (on && !dockAutoHideBound) {
+    dockAutoHideBound = true
+    window.addEventListener('pointermove', onDockAutoHideMove, { passive: true })
+  }
+  if (!on && dockAutoHideBound) {
+    dockAutoHideBound = false
+    window.removeEventListener('pointermove', onDockAutoHideMove)
+  }
+}
+
 function showDockMenu(x, y, itemEl) {
-  const meta = dockMeta.get(itemEl)
+  const meta = itemEl ? dockMeta.get(itemEl) : null
   const app = meta && meta.app
-  if (!app) return // 托盘入口 / Dock 空白：没有应用可操作，不弹菜单
+  if (!app) { showDockSettingsMenu(x, y); return } // Dock 空白 / 右端 ⚙ 入口：弹 Dock 设置
   showMenuAt(x, y, (addItem) => {
-    addItem('打开', () => launch(app))
+    const hwnd = itemEl.dataset.hwnd
+    // 运行中并入的项：菜单第一项直接切窗口，避免又开一个新实例
+    if (meta.live && hwnd) addItem('切换窗口', () => window.desktop.windowsActivate(Number(hwnd)))
+    else addItem('打开', () => launch(app))
     // UWP / 没有 path 的项没有可提权、可定位的文件：这两项不显示
     if (app.path && !app.uwp) {
       addItem('以管理员身份运行', async () => {
@@ -5369,8 +6756,109 @@ function showDockMenu(x, y, itemEl) {
         if (!r || !r.ok) toast('打不开文件位置：' + ((r && r.error) || '未知错误'))
       })
     }
-    if (meta.recent) addItem('从 Dock 移除', () => hideDockRecent(app))
+    if (meta.recent) {
+      addItem('固定到程序坞', () => pinDockApp(app))
+      addItem('从 Dock 移除', () => hideDockRecent(app))
+    } else if (meta.live) {
+      addItem('固定到程序坞', () => pinDockApp(app))
+    } else {
+      addItem('取消固定', () => unpinDockApp(app))
+    }
   })
+}
+
+/* ── Dock 图标尺寸分档（V5.6）：小 / 中 / 大三档 ─────────────────
+   容器与图标尺寸都走 CSS 变量（--dock-item-size / --dock-img-size），
+   Dock 在左 / 右竖排时自动跟着变，不在各处写死像素 */
+const DOCK_SIZE_DEFS = [
+  { key: 'sm', name: '小', item: 44, img: 28 },
+  { key: 'md', name: '中', item: 52, img: 34 },
+  { key: 'lg', name: '大', item: 60, img: 40 },
+]
+function dockSizeKey() {
+  const raw = state.settings && state.settings.dockIconSize
+  return DOCK_SIZE_DEFS.some((d) => d.key === raw) ? raw : 'md'
+}
+function applyDockIconSize() {
+  const def = DOCK_SIZE_DEFS.find((d) => d.key === dockSizeKey()) || DOCK_SIZE_DEFS[1]
+  const root = document.documentElement.style
+  root.setProperty('--dock-item-size', def.item + 'px')
+  root.setProperty('--dock-img-size', def.img + 'px')
+}
+async function setDockIconSize(key) {
+  const def = DOCK_SIZE_DEFS.find((d) => d.key === key)
+  if (!def) return
+  state.settings.dockIconSize = key
+  applyDockIconSize()
+  try { await window.desktop.settingsSet({ dockIconSize: key }) } catch {}
+  toast('Dock 图标大小：' + def.name)
+}
+
+// Dock 图标间距：复用 UI 微调里的 dockGap（同一个变量，两处设置互相同步）
+const DOCK_GAP_DEFS = [
+  { value: 6, name: '紧凑' }, { value: 10, name: '标准' }, { value: 14, name: '宽松' }, { value: 18, name: '舒展' },
+]
+function dockGapValue() {
+  const raw = state.settings && state.settings.uiTune && state.settings.uiTune.dockGap
+  const n = Number(raw)
+  return Number.isFinite(n) ? n : 10
+}
+async function setDockGap(v) {
+  if (!state.settings.uiTune || typeof state.settings.uiTune !== 'object') state.settings.uiTune = {}
+  state.settings.uiTune.dockGap = v
+  applyUiTune()
+  try { await window.desktop.settingsSet({ uiTune: { ...state.settings.uiTune } }) } catch {}
+  toast('Dock 图标间距：' + v + 'px')
+}
+
+/** Dock 自动隐藏开关：桌面右键菜单与 Dock 菜单共用 */
+async function toggleDockAutoHide() {
+  const next = !(state.settings && state.settings.dockAutoHide)
+  state.settings.dockAutoHide = next
+  try { await window.desktop.settingsSet({ dockAutoHide: next }) } catch {}
+  applyDockAutoHide()
+  toast(next ? 'Dock 已设为自动隐藏：鼠标靠近边缘滑出' : 'Dock 已恢复固定显示')
+}
+
+/* Dock 设置菜单：右键 Dock 空白 / 点右端 ⚙ 入口都走这里 */
+function showDockSettingsMenu(x, y) {
+  const size = dockSizeKey()
+  const gap = dockGapValue()
+  const pos = (state.settings && state.settings.dockPosByDisplay && iconLayout.displayId
+    && state.settings.dockPosByDisplay[iconLayout.displayId])
+    || (state.settings && state.settings.dockPos) || 'bottom'
+  const auto = !!(state.settings && state.settings.dockAutoHide)
+  showMenuAt(x, y, (addItem, addSep, addLabel) => {
+    addLabel('Dock 设置')
+    addItem('图标大小', null, {
+      submenu: (add) => {
+        for (const d of DOCK_SIZE_DEFS) add((size === d.key ? '✓ ' : '') + d.name, () => setDockIconSize(d.key))
+      },
+    })
+    addItem('图标间距', null, {
+      submenu: (add) => {
+        for (const g of DOCK_GAP_DEFS) add((gap === g.value ? '✓ ' : '') + g.name + '（' + g.value + 'px）', () => setDockGap(g.value))
+      },
+    })
+    addItem('位置', null, {
+      submenu: (add) => {
+        add((pos === 'bottom' ? '✓ ' : '') + '屏幕底部', () => setDockPos('bottom'))
+        add((pos === 'left' ? '✓ ' : '') + '屏幕左侧', () => setDockPos('left'))
+        add((pos === 'right' ? '✓ ' : '') + '屏幕右侧', () => setDockPos('right'))
+      },
+    })
+    addItem((auto ? '✓ ' : '') + '自动隐藏', () => toggleDockAutoHide())
+  })
+}
+
+/** 点右端 ⚙：菜单贴着入口弹出（placeMenuAt 会把超出的部分夹回视口内） */
+function openDockSettings(anchor) {
+  if (!anchor) return
+  const r = anchor.getBoundingClientRect()
+  const side = document.body.classList.contains('dock-left') || document.body.classList.contains('dock-right')
+  const x = side ? Math.round(r.right + 8) : Math.round(r.left)
+  const y = Math.round(r.top)
+  showDockSettingsMenu(x, y)
 }
 
 let trayMenuSeq = 0 // 托盘浮层每次右键 +1：等窗口列表期间又右键了别处，旧请求作废
@@ -5452,12 +6940,100 @@ let islandLastW = 0
 let islandLastH = 0
 let islandSizeTimer = 0
 
+/* 展开前把岛窗口一次性撑到最终尺寸：动画期间窗口不再变化，
+   避免内容被裁切和台阶式跳动。量完立即还原样式，同一任务内不会画出中间态。 */
+function presizeIslandForExpanded(node, target) {
+  const inner = node && node.querySelector('.fc-inner')
+  if (!inner) return
+  const prevW = inner.style.width
+  const prevH = inner.style.height
+  const s = target || cloudExpandedTarget(inner)
+  try {
+    inner.style.width = s.w + 'px'
+    inner.style.height = s.h + 'px'
+    const w = Math.ceil(node.offsetWidth) + 10
+    const h = Math.ceil(node.offsetHeight) + 10
+    try { window.desktop.islandResize(w, h) } catch {}
+  } finally {
+    inner.style.width = prevW
+    inner.style.height = prevH
+  }
+  // 收敛后的下一次上报一定重新对齐，覆盖预留尺寸的误差
+  islandLastW = 0
+  islandLastH = 0
+}
+
+/* 全屏应用顶部中间下拉：助手推来的跟手进度（0..1）。
+   窗口在 begin 时一次性撑到展开尺寸，之后只改内容尺寸，手指到哪云长到哪。 */
+const islandPull = { active: false, baseW: 0, baseH: 0, target: null }
+
+/* 量一次「暂存架展开态」的最终尺寸：临时切到展开 + shelf 视图，量完还原，同一任务内不会闪 */
+function measureIslandExpandedTarget(node, inner) {
+  const prevExpanded = node.dataset.expanded
+  const prevView = cloud.view
+  node.dataset.expanded = 'true'
+  cloud.view = 'shelf'
+  try {
+    cloudRenderExtra()
+    return cloudExpandedTarget(inner)
+  } finally {
+    cloud.view = prevView
+    node.dataset.expanded = prevExpanded === 'true' ? 'true' : 'false'
+    cloudRenderExtra()
+  }
+}
+
+function onIslandGestureProgress(ev) {
+  if (!ISLAND_MODE || !ev || ev.zone !== 'cloud') return
+  const node = document.getElementById('fluid-cloud')
+  const inner = node && node.querySelector('.fc-inner')
+  if (!node || !inner) return
+  const p = Math.max(0, Math.min(1, Number(ev.progress) || 0))
+  if (ev.phase === 'begin' || ev.phase === 'move') {
+    if (cloud.view === 'reply' || node.dataset.expanded === 'true') return
+    if (!islandPull.active) {
+      // 打断可能还在跑的上一次弹簧，避免和手写尺寸互相覆盖
+      if (cloudSpringRaf) { cancelAnimationFrame(cloudSpringRaf); cloudSpringRaf = 0 }
+      cloudSpringVel = { w: 0, h: 0 }
+      islandPull.active = true
+      islandPull.baseW = parseFloat(inner.style.width) || inner.offsetWidth
+      islandPull.baseH = parseFloat(inner.style.height) || inner.offsetHeight
+      islandPull.target = measureIslandExpandedTarget(node, inner)
+      presizeIslandForExpanded(node, islandPull.target)
+      setIslandClickThrough(true)
+    }
+    const t = islandPull.target
+    if (!t) return
+    inner.style.width = (islandPull.baseW + (t.w - islandPull.baseW) * p).toFixed(1) + 'px'
+    inner.style.height = (islandPull.baseH + (t.h - islandPull.baseH) * p).toFixed(1) + 'px'
+    return
+  }
+  if (ev.phase === 'end') {
+    if (!islandPull.active) return
+    islandPull.active = false
+    islandPull.target = null
+    if (ev.committed) {
+      // 主进程随后发 island:open 接原有展开动画；若被冷却吞掉，300ms 后回到收起态
+      setTimeout(() => {
+        const n = document.getElementById('fluid-cloud')
+        if (n && n.dataset.expanded !== 'true') cloudFit()
+      }, 300)
+    } else {
+      cloudFit() // 没到阈值：弹簧回落到收起态
+    }
+  }
+}
+
 function reportIslandSize() {
   const node = document.getElementById('fluid-cloud')
   if (!node) return
-  const r = node.getBoundingClientRect()
-  const w = Math.ceil(r.width) + 10
-  const h = Math.ceil(r.height) + 10
+  // 跟手期间窗口保持展开尺寸，等提交/回落后再对齐
+  if (islandPull.active) return
+  // 弹簧期间窗口保持不动：展开前已预留最终尺寸，收起后由收敛后的下一次上报缩回
+  if (cloudSpringRaf) return
+  // 用布局尺寸：getBoundingClientRect 会把 translate / scale 一并算入，动画期上报值会抖
+  const w = Math.ceil(node.offsetWidth) + 10
+  const h = Math.ceil(node.offsetHeight) + 10
   if (w === islandLastW && h === islandLastH) return
   islandLastW = w
   islandLastH = h
@@ -5469,12 +7045,14 @@ function bindCloudIsland() {
   if (!fc) return
   fc.addEventListener('click', (e) => {
     if (e.target && e.target.closest && e.target.closest('.fc-shelf-item, button, input, .fc-reply-chip')) return
+    // 应用活动卡：点卡片 = 还原并切到该窗口（和手机点实况一致）
+    if (cloud.state === 'app' && cloud.appWin) { cloudActivate({ hwnd: cloud.appWin.h, title: cloud.appWin.title }); return }
     if (cloud.state === 'notify' && cloud.notifySource) { openNotifySource(cloud.notifySource); return }
     cloudToggleExpand()
     setTimeout(reportIslandSize, 20)
     setTimeout(reportIslandSize, 420)
   })
-  fc.addEventListener('dblclick', (e) => { e.stopPropagation(); cloudOpenSource() })
+  fc.addEventListener('dblclick', (e) => { e.stopPropagation(); if (cloud.state === 'app') return; cloudOpenSource() })
   fc.addEventListener('pointerenter', () => { cloud.hover = true; clearTimeout(cloud.expandTimer) })
   fc.addEventListener('pointerleave', () => {
     cloud.hover = false
@@ -5491,6 +7069,27 @@ function bindCloudIsland() {
   })
   const badge = document.getElementById('fc-badge')
   if (badge) badge.addEventListener('click', (e) => { e.stopPropagation(); cloudToggleExpand('shelf') })
+  // 多活动数量角标：点一下循环切换当前活动卡
+  const stackBadge = document.getElementById('fc-stack-count')
+  if (stackBadge) stackBadge.addEventListener('click', (e) => { e.stopPropagation(); cloudCycleActivity() })
+
+  // 指针悬停在流体云里向上滑（触控板双指上滑 / 滚轮上滚）：回到收起态
+  window.addEventListener('wheel', (e) => {
+    if (!e.deltaY || e.deltaY >= 0) return
+    if (fc.dataset.expanded !== 'true') return
+    if (cloud.view === 'reply') return // 快捷回复里先不误收，避免丢掉草稿
+    e.preventDefault()
+    const now = Date.now()
+    if (now < (cloud.wheelCollapseAt || 0)) return
+    cloud.wheelCollapseAt = now + 400
+    collapseCloud()
+  }, { passive: false })
+
+  // 点云卡片以外的空白区域：同样回到收起态
+  document.addEventListener('click', (e) => {
+    if (e.target && e.target.closest && e.target.closest('#fluid-cloud')) return
+    collapseCloud()
+  })
 
   // 拖文件到岛上暂存（与主壳同一套行为：只记路径，不复制文件）
   fc.addEventListener('dragover', (e) => {
@@ -5552,10 +7151,15 @@ async function bootIsland() {
   bindCloudIsland()
   pollMedia()
   scheduleMediaPoll(4000)
+  // 后台应用活动：最小化的第三方窗口定时取样（与媒体轮询错开，避免同时起两个 PowerShell）
+  pollBackgroundApps()
+  setInterval(pollBackgroundApps, ACT_POLL_MS)
   setInterval(cloudProgressTick, 1000)
   cloud.lyricTimer = setInterval(() => cloudLyricTick(false), 1000)
   // 通知：岛上同样要能弹出并点回来源应用
   try { window.desktop.onNotifyChanged(onNotifyChanged) } catch {}
+  // 顶部中间下拉：全屏应用下由助手推跟手进度，岛跟着手指长
+  try { window.desktop.onGestureProgress(onIslandGestureProgress) } catch {}
   // 手势唤出：展开暂存架视图，6 秒无操作自动收起
   try {
     window.desktop.onIslandOpen(() => {
@@ -5601,6 +7205,8 @@ async function bootSecondaryDisplay() {
     state.categories = data.categories || []
   } catch {}
   try { await renderDesktopIcons() } catch {}
+  // 启动就把越界图标夹回屏内：之前存过界外位置的话，不必等窗口缩放才恢复
+  try { await clampIconPosToViewport(window.innerWidth, window.innerHeight) } catch {}
   // 空白处右键 = 桌面菜单（换壁纸等）；图标上的右键由 renderDesktopIcons 自己处理
   document.addEventListener('contextmenu', (e) => {
     if (e.target && e.target.closest && e.target.closest('#desktop-icons .dk-item')) return
@@ -5647,9 +7253,19 @@ async function boot() {
   await applyUsageLearning()
 
   renderDock()
+  // 最近使用一有变化就重画：覆盖桌面图标 / 文件面板 / Dock 激活 / UWP 启动等所有入口
+  if (window.desktop && window.desktop.onRecentChanged) {
+    let recentTimer = 0
+    window.desktop.onRecentChanged(() => {
+      clearTimeout(recentTimer)
+      recentTimer = setTimeout(() => { refreshRecent(); refreshDockRecentOnly() }, 200)
+    })
+  }
   bindDockThumbs()
+  bindDockReorder() // Dock 内拖拽重排（固定区 / 最近区各自内部）
   refreshDockRunning()
-  setInterval(() => { refreshDockRunning() }, 5000) // Dock 运行态：每 5 秒对一次窗口列表（全屏休眠内自行跳过）
+  // Dock 运行态：10 秒对一次窗口列表（走常驻助手，毫秒级；全屏休眠内自行跳过）
+  setInterval(() => { refreshDockRunning() }, 10000)
   setTimeout(() => { refreshTrayPop() }, 2500) // 首屏稳定后预取一次，避免首次点击托盘才冷启动两个 PowerShell
   renderFolders()
   await loadIconLayout() // 本屏自己的图标布局（主屏 / 副屏各自独立）
@@ -5662,7 +7278,10 @@ async function boot() {
   // 流体云 + 卡片栏
   widgetLoad()
   document.body.dataset.widgetTheme = (state.settings && state.settings.widgetTheme) || 'glass'
-  applyTheme() // 主题包（深空 / 极简 / 暖砂 / 高对比）
+  applyTheme() // 主题包（深空 / 雾光 / 极简 / 暖砂 / 高对比）
+  applyDockAutoHide() // Dock 自动隐藏（用户上次的选择）
+  applyDockPos() // Dock 位置（底 / 左 / 右）
+  applyDockIconSize() // Dock 图标尺寸分档（小 / 中 / 大）
   applyPerfTier() // 性能档：高/均衡/省电（决定动画期间是否关毛玻璃）
   applyUiTune() // 外观参数（圆角 / 不透明度 / 展开宽度 / 阻尼）要在第一次展开灵动岛之前就位
   applyWidgetLayout((state.settings && state.settings.widgetLayout) || 'right', false)
@@ -5705,7 +7324,7 @@ async function boot() {
       if (cloud.state === 'notify' && cloud.notifySource) { openNotifySource(cloud.notifySource); return }
       cloudToggleExpand()
     })
-    fc.addEventListener('dblclick', (e) => { e.stopPropagation(); cloudOpenSource() })
+    fc.addEventListener('dblclick', (e) => { e.stopPropagation(); if (cloud.state === 'app') return; cloudOpenSource() })
     fc.addEventListener('mouseenter', () => { clearTimeout(cloud.expandTimer); cloudFit() })
     fc.addEventListener('mouseleave', () => cloudFit())
     // 展开前指针就已经在云里时，展开后不会再触发 mouseenter，6 秒自动收回会把正在看的云「弹回去」：
@@ -5845,7 +7464,43 @@ async function boot() {
   $('#edge-top').addEventListener('click', () => panel.open('shade'))
   $('#drawer-close').addEventListener('click', () => panel.close())
   $('#scrim').addEventListener('click', () => panel.close())
+  bindDockDrop() // Dock 接收拖放：把应用图标拖进来即固定
+  bindDragSession() // 拖拽会话：标出可落点 + 面板内拖应用时自动收起面板
   $('#dd-back').addEventListener('click', closeFolderDetail)
+  // 文件夹内搜索：输入即过滤当前文件夹，不触发外层重新分类
+  const ddSearch = $('#dd-search')
+  // 默认隐藏：只有进入某个文件夹后才出现，避免与外层搜索框同时出现
+  if (ddSearch) {
+    ddSearch.classList.add('hidden')
+    ddSearch.addEventListener('input', (e) => renderFolderDetail(e.target.value))
+  }
+  // Niagara 搜索：输入即过滤，↑↓ 选中，回车启动，Esc 清空
+  const niSearch = $('#ni-search')
+  if (niSearch) {
+    let niTimer = 0
+    niSearch.addEventListener('input', (e) => {
+      clearTimeout(niTimer)
+      const v = e.target.value.trim().toLowerCase()
+      niTimer = setTimeout(() => { niagara.filter = v; buildNiagara() }, 120)
+    })
+    niSearch.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault(); e.stopPropagation()
+        const cur = currentNode()
+        if (cur && cur.app) launch(cur.app)
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault(); niagara.target -= 1; clampNiagara(); niagaraWake()
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault(); niagara.target += 1; clampNiagara(); niagaraWake()
+      } else if (e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation()
+        // 已经没有过滤词时，Esc 直接收起面板，符合「Esc 关掉当前面板」的习惯
+        if (!niagara.filter) { panel.close(); return }
+        resetNiagaraFilter()
+        e.target.blur()
+      }
+    })
+  }
   $('#noti-clear').addEventListener('click', clearAllNotifications)
   // 恢复按钮：仅有隐藏通知时显示，点击恢复全部（补上 restoreNotifications 的接线）
   const notiRestore = el('button', 'noti-btn hidden', '恢复')
@@ -5865,8 +7520,273 @@ async function boot() {
   })
   $('#cal-back').addEventListener('click', closeCalDetail)
 
+/* ── 开始菜单（V5.6）────────────────────────────────────
+   把 Windows 开始里最常用的「文档 / 图片 / 设置 / 电源」搬进桌面壳，
+   关机不再需要按 Win 键回到原生任务栏。只复用现有能力，不改抽屉与桌面。 */
+const startMenu = { open: false, powerMode: false, powerArm: '', armTimer: 0 }
+
+function startMenuItems() {
+  return [
+    { icon: '📄', label: '文档', hint: '打开「文档」文件夹', run: () => window.desktop.openUri('shell:Personal') },
+    { icon: '🖼', label: '图片', hint: '打开「图片」文件夹', run: () => window.desktop.openUri('shell:My Pictures') },
+    { icon: '⚙️', label: '设置', hint: '打开系统设置', run: openSettingsAction('ms-settings:') },
+    { icon: '▦', label: '所有应用', hint: '打开应用抽屉', run: () => { closeStartMenu(); panel.open('drawer') } },
+    { icon: '⏻', label: '电源', hint: '锁定 / 睡眠 / 重启 / 关机', power: true },
+  ]
+}
+
+function powerMenuItems() {
+  const confirm = (a) => startMenu.powerArm === a ? '再次点击确认' : ''
+  return [
+    { icon: '🔒', label: '锁定', hint: '锁定当前账户', run: () => doPower('lock') },
+    { icon: '🌙', label: '睡眠', hint: '让电脑进入睡眠', run: () => doPower('sleep') },
+    { icon: '🔄', label: '重启' + confirm('restart'), hint: '重新启动电脑', run: () => doPower('restart') },
+    { icon: '⏻', label: '关机' + confirm('shutdown'), hint: '关闭电脑', run: () => doPower('shutdown') },
+    { icon: '🚪', label: '注销' + confirm('logoff'), hint: '注销当前账户', run: () => doPower('logoff') },
+    { icon: '‹', label: '返回', hint: '回到开始菜单', run: () => { startMenu.powerMode = false; renderStartMenu() } },
+  ]
+}
+
+function renderStartMenu() {
+  const host = $('#startmenu')
+  if (!host) return
+  host.innerHTML = ''
+  const list = startMenu.powerMode ? powerMenuItems() : startMenuItems()
+  for (const it of list) {
+    const row = el('button', 'sm-item')
+    row.appendChild(el('span', 'sm-icon', it.icon))
+    const body = el('span', 'sm-body')
+    body.appendChild(el('span', 'sm-label', it.label))
+    body.appendChild(el('span', 'sm-hint', it.hint || ''))
+    row.appendChild(body)
+    if (it.power) row.appendChild(el('span', 'sm-arrow', '›'))
+    row.addEventListener('click', async (e) => {
+      e.stopPropagation()
+      if (it.power) { startMenu.powerMode = true; renderStartMenu(); return }
+      await it.run()
+      if (!startMenu.powerMode) closeStartMenu()
+    })
+    host.appendChild(row)
+  }
+  // 危险动作的「再次点击确认」只保留 4 秒
+  if (startMenu.powerArm) {
+    clearTimeout(startMenu.armTimer)
+    startMenu.armTimer = setTimeout(() => {
+      startMenu.powerArm = ''
+      if (startMenu.open && startMenu.powerMode) renderStartMenu()
+    }, 4000)
+  }
+}
+
+async function doPower(action) {
+  const danger = action === 'shutdown' || action === 'restart' || action === 'logoff'
+  if (danger && startMenu.powerArm !== action) {
+    startMenu.powerArm = action
+    renderStartMenu()
+    return
+  }
+  startMenu.powerArm = ''
+  clearTimeout(startMenu.armTimer)
+  closeStartMenu()
+  const r = await window.desktop.power(action).catch((e) => ({ ok: false, error: String(e && e.message || e) }))
+  if (!r || !r.ok) toast('电源操作失败：' + ((r && r.error) || '系统未响应'))
+}
+
+function openStartMenu() {
+  const host = $('#startmenu')
+  if (!host) return
+  if (panel.current) panel.close(true)
+  startMenu.open = true
+  startMenu.powerMode = false
+  startMenu.powerArm = ''
+  renderStartMenu()
+  host.classList.remove('hidden')
+  window.desktop.panelOpen('startmenu') // 抬起壳，浮层不被应用窗口挡住
+}
+
+function closeStartMenu() {
+  const host = $('#startmenu')
+  startMenu.open = false
+  startMenu.powerMode = false
+  startMenu.powerArm = ''
+  clearTimeout(startMenu.armTimer)
+  if (host) host.classList.add('hidden')
+}
+
+function toggleStartMenu() {
+  if (startMenu.open) closeStartMenu()
+  else openStartMenu()
+}
+
+/* ── 任务栏自定义（V5.6）────────────────────────────────
+   右键任务栏打开：勾选显示哪些按钮、托盘区上下调序、一键恢复默认。
+   结果存 settings.taskbarItems，启动时按它还原。开始按钮固定保留，
+   否则用户会失去打开开始菜单的唯一入口。 */
+const TASKBAR_ITEMS = [
+  { id: 'start', label: '开始按钮', sel: '#tb-start', fixed: true },
+  { id: 'search', label: '搜索', sel: '#tb-search' },
+  { id: 'tray', label: '托盘图标', sel: '#tb-tray' },
+  { id: 'noti', label: '通知中心', sel: '#tb-noti' },
+  { id: 'vol', label: '音量', sel: '#tb-vol' },
+  { id: 'batt', label: '电源设置', sel: '#tb-batt' },
+  { id: 'clock', label: '时钟', sel: '#tb-clock' },
+]
+const TASKBAR_TRAY_IDS = ['tray', 'noti', 'vol', 'batt', 'clock']
+
+/** 读取配置：保留用户排序，缺项按默认显示补到末尾（升级新增按钮不会凭空消失） */
+function taskbarCfg() {
+  const raw = (state.settings && Array.isArray(state.settings.taskbarItems)) ? state.settings.taskbarItems : []
+  const known = new Set(TASKBAR_ITEMS.map((i) => i.id))
+  const list = []
+  for (const r of raw) {
+    if (!r || !known.has(r.id)) continue
+    if (list.some((x) => x.id === r.id)) continue
+    list.push({ id: r.id, show: r.show !== false })
+  }
+  for (const it of TASKBAR_ITEMS) {
+    if (!list.some((x) => x.id === it.id)) list.push({ id: it.id, show: true })
+  }
+  return list
+}
+
+/** 应用配置：显隐走 tb-off，托盘区按配置顺序重排（只在原父容器内移动，不改结构） */
+function applyTaskbarLayout() {
+  const cfg = taskbarCfg()
+  for (const it of TASKBAR_ITEMS) {
+    const node = $(it.sel)
+    if (!node) continue
+    const entry = cfg.find((c) => c.id === it.id)
+    const show = it.fixed ? true : !entry || entry.show !== false
+    node.classList.toggle('tb-off', !show)
+  }
+  const tray = document.querySelector('#taskbar .tb-tray')
+  if (!tray) return
+  const selOf = { tray: '#tb-tray', noti: '#tb-noti', vol: '#tb-vol', batt: '#tb-batt', clock: '#tb-clock' }
+  for (const c of cfg) {
+    if (!TASKBAR_TRAY_IDS.includes(c.id)) continue
+    const node = $(selOf[c.id])
+    if (node && node.parentElement === tray) tray.appendChild(node)
+  }
+}
+
+async function saveTaskbarCfg(cfg) {
+  state.settings.taskbarItems = cfg
+  try { await window.desktop.settingsSet({ taskbarItems: cfg }) } catch {}
+  applyTaskbarLayout()
+}
+
+function renderTaskbarCustom() {
+  const host = $('#tb-custom')
+  if (!host) return
+  host.innerHTML = ''
+  host.appendChild(el('div', 'tbc-title', '任务栏设置'))
+  const cfg = taskbarCfg()
+  for (const entry of cfg) {
+    const item = TASKBAR_ITEMS.find((i) => i.id === entry.id)
+    if (!item) continue
+    const row = el('div', 'tbc-row')
+    if (item.fixed) {
+      const lock = el('div', 'tbc-check on', '✓')
+      lock.title = '开始按钮固定保留'
+      row.appendChild(lock)
+    } else {
+      const box = el('div', 'tbc-check' + (entry.show !== false ? ' on' : ''), '✓')
+      box.title = entry.show !== false ? '点击隐藏' : '点击显示'
+      box.addEventListener('click', async () => {
+        entry.show = entry.show === false
+        await saveTaskbarCfg(cfg)
+        renderTaskbarCustom()
+      })
+      row.appendChild(box)
+    }
+    row.appendChild(el('span', 'tbc-name', item.label))
+    if (item.fixed) {
+      row.appendChild(el('span', 'tbc-fixed', '固定'))
+    } else if (TASKBAR_TRAY_IDS.includes(item.id)) {
+      const up = el('button', 'tbc-btn', '↑')
+      up.title = '前移'
+      up.addEventListener('click', async (e) => {
+        e.stopPropagation()
+        const i = cfg.findIndex((c) => c.id === item.id)
+        if (i <= 0) return
+        const prevTray = cfg.slice(0, i).reverse().find((c) => TASKBAR_TRAY_IDS.includes(c.id))
+        if (!prevTray) return
+        const j = cfg.indexOf(prevTray)
+        cfg.splice(i, 1)
+        cfg.splice(j, 0, entry)
+        await saveTaskbarCfg(cfg)
+        renderTaskbarCustom()
+      })
+      const down = el('button', 'tbc-btn', '↓')
+      down.title = '后移'
+      down.addEventListener('click', async (e) => {
+        e.stopPropagation()
+        const i = cfg.findIndex((c) => c.id === item.id)
+        const nextTray = cfg.slice(i + 1).find((c) => TASKBAR_TRAY_IDS.includes(c.id))
+        if (!nextTray) return
+        const j = cfg.indexOf(nextTray)
+        cfg.splice(i, 1)
+        cfg.splice(j, 0, entry)
+        await saveTaskbarCfg(cfg)
+        renderTaskbarCustom()
+      })
+      row.appendChild(up)
+      row.appendChild(down)
+    }
+    host.appendChild(row)
+  }
+  const foot = el('div', 'tbc-foot')
+  const reset = el('button', '', '恢复默认')
+  reset.addEventListener('click', async () => {
+    const def = TASKBAR_ITEMS.map((i) => ({ id: i.id, show: true }))
+    await saveTaskbarCfg(def)
+    renderTaskbarCustom()
+    toast('任务栏已恢复默认')
+  })
+  const done = el('button', '', '完成')
+  done.addEventListener('click', closeTaskbarCustom)
+  foot.appendChild(reset)
+  foot.appendChild(done)
+  host.appendChild(foot)
+}
+
+function openTaskbarCustom() {
+  const host = $('#tb-custom')
+  if (!host) return
+  renderTaskbarCustom()
+  host.classList.remove('hidden')
+  window.desktop.panelOpen('tbcustom')
+}
+
+function closeTaskbarCustom() {
+  const host = $('#tb-custom')
+  if (!host) return
+  host.classList.add('hidden')
+}
+
+function toggleTaskbarCustom() {
+  const host = $('#tb-custom')
+  if (!host) return
+  if (host.classList.contains('hidden')) openTaskbarCustom()
+  else closeTaskbarCustom()
+}
+
   // 沉浸式底栏按钮
-  $('#tb-start').addEventListener('click', () => panel.open('drawer'))
+  $('#tb-start').addEventListener('click', (e) => { e.stopPropagation(); toggleStartMenu() })
+  // 点浮层外部 / 按 Esc 收起开始菜单与任务栏设置（捕获阶段，先于其他手势判定）
+  document.addEventListener('mousedown', (e) => {
+    const t = e.target
+    if (startMenu.open && !(t && t.closest && (t.closest('#startmenu') || t.closest('#tb-start')))) closeStartMenu()
+    const tc = $('#tb-custom')
+    if (tc && !tc.classList.contains('hidden') && !(t && t.closest && (t.closest('#tb-custom') || t.closest('#taskbar')))) closeTaskbarCustom()
+  }, true)
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return
+    if (startMenu.open) { e.preventDefault(); e.stopPropagation(); closeStartMenu(); return }
+    const tc = $('#tb-custom')
+    if (tc && !tc.classList.contains('hidden')) { e.preventDefault(); e.stopPropagation(); closeTaskbarCustom() }
+  }, true)
+  applyTaskbarLayout() // 按保存的配置还原任务栏按钮显隐与顺序
   $('#tb-search').addEventListener('click', () => {
     panel.open('drawer')
     setTimeout(() => { const s = $('#drawer-search'); if (s) s.focus() }, 420)
@@ -5882,6 +7802,7 @@ async function boot() {
   // 鼠标滚轮在边缘区直接开抽屉（笔记本无触屏时的主力交互）
   document.addEventListener('wheel', (e) => {
     if (panel.current) return
+    if (gestureExempt(e.target)) return // 托盘 / Dock 里滚动查看后台应用，不开抽屉
     // 全屏应用整屏盖住壳时：顶边 / 侧缘手势归助手所有（区域表与触发条件在 DesktopSvc），
     // 渲染层不再重复认，否则同一次双击滑动会被两边各开一次面板
     if (sleep.on) return
@@ -5890,6 +7811,7 @@ async function boot() {
     if (!zone) return
     if (zone === 'drawer' && e.deltaY < 0) { e.preventDefault(); panel.open('drawer') }
     else if (zone === 'cloud' && e.deltaY > 0) { e.preventDefault(); wakeCloud() }
+    else if (zone === 'cloud' && e.deltaY < 0) { if (collapseCloud()) e.preventDefault() } // 云里上滑：回到收起态
     else if (zone === 'shade' && e.deltaY > 0) { e.preventDefault(); panel.open('shade') }
     else if (zone === 'niagara') {
       // 右缘只认「向左」的水平意图：垂直滚动不再误开列表；向右滑留给双指手势开中转站
@@ -5920,6 +7842,7 @@ async function boot() {
     if (panel.current) { onPanelWheelClose(e); return } // 面板已打开：交给「反向滑动收起」，不再一刀切忽略
     // 全屏应用盖住壳时，边缘手势由助手独占；面板已打开时仍走上面的反向滑动收起
     if (sleep.on) return
+    if (gestureExempt(e.target)) return // Dock / 托盘 / 菜单里的双指滚动不触边缘手势
     if (e.ctrlKey) return // 捏合缩放交给页面
     if (inScrollable(e.target, e.clientX)) return // 滚动豁免：卡片上双指只滚动，不出手势（右缘手势区除外）
     if (Math.abs(e.deltaY) >= 80 || Math.abs(e.deltaX) >= 80) { tp.fired = true; tp.src = 'mouse'; return } // 鼠标滚轮
@@ -5966,6 +7889,8 @@ async function boot() {
     // 注意从右键落点的 target 找图标：dockHit 是 #dock 容器自身，从它身上 closest 永远找不到 .dock-item
     if (dockHit) { showDockMenu(e.clientX, e.clientY, target.closest('.dock-item')); return }
     if (target && target.closest('#traypop')) { showTrayPopMenu(e.clientX, e.clientY, target); return }
+    // 右键任务栏 → 任务栏设置（显隐 / 排序 / 恢复默认）
+    if (target && target.closest('#taskbar')) { openTaskbarCustom(); return }
     if (panel.current) return
     showDesktopMenu(e.clientX, e.clientY)
   })
@@ -6030,6 +7955,12 @@ async function boot() {
     }
     if (e.key === 'ArrowUp' && panel.current === 'niagara') { niagara.target -= 1; clampNiagara(); niagaraWake() }
     if (e.key === 'ArrowDown' && panel.current === 'niagara') { niagara.target += 1; clampNiagara(); niagaraWake() }
+    // 列表键盘启动：↑↓ 选中，回车打开（与清单类应用一致）
+    if (e.key === 'Enter' && panel.current === 'niagara') {
+      e.preventDefault()
+      const cur = currentNode()
+      if (cur && cur.app) launch(cur.app)
+    }
   })
 
   console.log('PANEL_KEY=' + PANEL_KEY + ' search=' + location.search)
@@ -6216,7 +8147,7 @@ document.addEventListener('mousemove', (e) => {
 document.addEventListener('pointerdown', (e) => {
   try {
     // 托盘入口由 openTrayPop 自己抬窗；右侧组件只做内容交互。两者都不进入「只留流体云」，避免背景闪回
-    if (e.target && e.target.closest && e.target.closest('#dock-tray, #tb-tray, .widget, #widget-add')) return
+    if (e.target && e.target.closest && e.target.closest('#tb-tray, .widget, #widget-add')) return
     if (e.target && e.target.closest && e.target.closest(SHELL_HIT)) {
       window.desktop.raise().catch(() => {})
       // 抬起后层级变了，稍后重新判一次穿透与「只留流体云」模式
