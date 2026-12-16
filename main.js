@@ -2130,8 +2130,6 @@ function lunarDay(year, month, day) {
 // ── 窗口 ────────────────────────────────────────────────────────────────
 let win = null
 let tray = null
-let trayHost = null // 原生托盘宿主（TrayHost.exe）：见 createTray 注释
-let trayHostStopped = false
 
 // ── 兜底：界面层救不回来时退回原生桌面 ────────────────────────────────
 // 触发：渲染层 60s 内连续崩溃 RENDER_FALLBACK_STREAK 次，或页面加载失败。
@@ -3103,12 +3101,6 @@ function loadTrayIcon() {
 }
 
 function createTray() {
-  // Electron 44 的 Tray 在本机 Windows 10 上 Shell_NotifyIcon(NIM_ADD) 失败
-  // （Chromium 日志 notify_icon.cc:60 Unable to create status tray icon），托盘图标完全不出现。
-  // 改由原生小宿主 TrayHost.exe（WinForms NotifyIcon）承载：左键切桌面、右键由主进程弹原生菜单。
-  const hostExe = path.join(ROOT, 'tools', 'TrayHost.exe')
-  if (process.platform === 'win32' && fs.existsSync(hostExe) && startTrayHost(hostExe)) return
-  // 回退：标准 Electron Tray（TrayHost 缺失 / 启动失败时；功能一致，只是本机 Win10 上可能不显示）
   // 16×16 圆点图标（内联 PNG，免额外资源）
   const png = 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAYklEQVR42mNgGAWjYBSMglEwCkbBKBgFo2AUjIJRMApGwSgYBaNgFIyCUTAKRsEoGAWjYBSMglEwCkbBKBgFo2AUjIJRMApGwSgYBaNgFIyCUTAKRsEoGAWjYBSMglEwCkbBKBgFgwEAcOoAAT4Ck5wAAAAASUVORK5CYII='
   // 优先项目应用图标（见 loadTrayIcon），找不到图标文件时回退内联圆点
@@ -3116,80 +3108,11 @@ function createTray() {
   tray.setToolTip(trayShellLabel())
   tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenu()))
   tray.on('click', toggleDesktop)
-  // 托盘偏好子键（NotifyIconSettings）只有 Win11 有；Win10 上跳过无意义的重试
+  // 图标注册后 explorer 才建托盘偏好子键：异步把它固定到通知区可见区，失败只写日志不影响启动。
+  // NotifyIconSettings 只有 Win11 有；Win10 上跳过无意义的重试。
   try {
     if (Number((os.release().split('.')[2] || 0)) >= 22000) promoteTrayIcon(1)
   } catch (e) { bootLog('tray: promote failed: ' + (e && e.message)) }
-}
-
-/** 向托盘宿主写一行命令：tip / balloon / quit（文本走 base64，避免分隔符冲突） */
-function traySend(parts) {
-  try {
-    if (trayHost && trayHost.stdin && !trayHost.stdin.destroyed) trayHost.stdin.write(parts.join('\t') + '\n')
-  } catch {}
-}
-
-/** 右键托盘图标：菜单在弹出时即时构建（运行 / 更新状态永远是最新的） */
-function popupTrayMenu() {
-  const menu = Menu.buildFromTemplate(buildTrayMenu())
-  const owner = win && !win.isDestroyed() ? win : undefined
-  if (owner) menu.popup({ window: owner, callback: () => {} })
-  else menu.popup({ callback: () => {} })
-}
-
-/** 启动原生托盘宿主；成功返回 true。shim 让 tray.setToolTip / setContextMenu / displayBalloon / isDestroyed 旧调用点保持可用 */
-function startTrayHost(exe) {
-  try {
-    const ico = path.join(ROOT, 'build', 'icon.ico')
-    const child = spawn(exe, ['--icon', ico, '--parent-pid', String(process.pid), '--log', path.join(DATA_DIR, 'trayhost.log')], {
-      stdio: ['pipe', 'pipe', 'ignore'],
-      windowsHide: true,
-    })
-    trayHost = child
-    let buf = ''
-    child.stdout.setEncoding('utf8')
-    child.stdout.on('data', (chunk) => {
-      buf += chunk
-      let idx
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, idx).trim()
-        buf = buf.slice(idx + 1)
-        if (!line) continue
-        if (line === 'ready') bootLog('tray: native host ready')
-        else if (line === 'click') { try { toggleDesktop() } catch {} }
-        else if (line === 'menu') { try { popupTrayMenu() } catch (e) { bootLog('tray: popup failed: ' + ((e && e.message) || e)) } }
-        else bootLog('tray: host ' + line)
-      }
-    })
-    child.on('error', (e) => bootLog('tray: host spawn error: ' + ((e && e.message) || e)))
-    child.on('exit', (code, sig) => {
-      bootLog('tray: host exit code=' + code + ' sig=' + sig)
-      if (trayHost === child) trayHost = null
-      try { if (child.stdin) child.stdin.destroy() } catch {}
-      // 宿主被外部结束 / 崩溃时自动拉起，别让托盘图标从此消失
-      if (!trayHostStopped) setTimeout(() => { if (!trayHost && !trayHostStopped && fs.existsSync(exe)) startTrayHost(exe) }, 3000)
-    })
-    tray = {
-      isDestroyed: () => !trayHost,
-      setToolTip: (text) => traySend(['tip', Buffer.from(String(text == null ? '' : text), 'utf8').toString('base64')]),
-      setContextMenu: () => {},
-      on: () => {},
-      displayBalloon: (opts) => {
-        const o = opts || {}
-        traySend([
-          'balloon',
-          Buffer.from(String(o.title || ''), 'utf8').toString('base64'),
-          Buffer.from(String(o.content || ''), 'utf8').toString('base64'),
-        ])
-      },
-    }
-    bootLog('tray: native host spawned pid=' + child.pid)
-    return true
-  } catch (e) {
-    bootLog('tray: native host start failed: ' + ((e && e.message) || e))
-    trayHost = null
-    return false
-  }
 }
 
 /** 托盘上展示的版本标识：区分 Electron 版（0.6.8）与 Tauri 版 */
@@ -6375,9 +6298,6 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 app.on('will-quit', () => {
   bootLog('quit: will-quit')
   globalShortcut.unregisterAll()
-  // 托盘宿主随主进程收走（它自己也会盯父进程，双保险）
-  trayHostStopped = true
-  if (trayHost) { try { traySend(['quit']); trayHost.kill() } catch {} trayHost = null }
   // 常驻通知监听随主进程退出（它处于 Chromium Job 内，硬杀时也会一并结束）
   if (notifyWatcher) { try { notifyWatcher.kill() } catch {} notifyWatcher = null }
 })
