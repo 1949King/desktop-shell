@@ -9,8 +9,8 @@ tauri/src-tauri/gen/
 # 运行期数据（设置、缓存、日志，含本机状态，不入库）
 data/
 
-# 助手构建的待替换产物（目标 exe 被占用时生成，壳下次启动自动换上）
-tools/DesktopSvc.pending.exe
+# 原生 exe 构建的待替换产物（目标被占用时生成，壳下次启动自动换上）
+tools/*.pending.exe
 
 # 测试用临时数据目录与旧版备份
 _ud-test/

@@ -87,14 +87,19 @@ function init(opts) {
 }
 
 /** 构建时若 exe 被占用（壳正在跑 / 其他会话持有），build-helper 会留下 .pending.exe；
- *  这里在壳启动、助手尚未运行时把它换上，用户不必手动关壳再编译。 */
+ *  这里在壳启动、旧进程尚未运行时把它换上，用户不必手动关壳再编译。
+ *  同时处理 DesktopSvc 与 TrayHost 两个原生 exe。 */
 function promotePendingHelper() {
   try {
-    const pending = path.join(path.dirname(exePath), 'DesktopSvc.pending.exe')
-    if (!fs.existsSync(pending)) return
-    try { fs.rmSync(exePath, { force: true }) } catch { return } // 仍被占用：下次启动再试
-    fs.renameSync(pending, exePath)
-    log('helper: promoted pending build')
+    const dir = path.dirname(exePath)
+    for (const name of ['DesktopSvc', 'TrayHost']) {
+      const pending = path.join(dir, name + '.pending.exe')
+      const target = path.join(dir, name + '.exe')
+      if (!fs.existsSync(pending)) continue
+      try { fs.rmSync(target, { force: true }) } catch { continue } // 仍被占用：下次启动再试
+      fs.renameSync(pending, target)
+      log('helper: promoted pending build: ' + name)
+    }
   } catch (e) {
     log('helper: promote pending failed ' + String((e && e.message) || e))
   }

@@ -32,11 +32,14 @@ title 桌面外壳 · 自动重启看护
 echo [%date% %time%] 启动桌面外壳...
 "%~dp0electron.exe" "%~dp0resources\\app" --no-sandbox
 set "CODE=!errorlevel!"
+if "!CODE!"=="0" goto done
 echo [%date% %time%] 已退出（代码 !CODE!），恢复桌面后 2 秒重启...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\\desktop-takeover.ps1" -Action show >nul 2>&1
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\\shellctl.ps1" -Action taskbar-show >nul 2>&1
 timeout /t 2 /nobreak >nul
 goto loop
+:done
+exit /b 0
 `
 
 // 开机自启：放到 Startup 目录（不需要管理员）
