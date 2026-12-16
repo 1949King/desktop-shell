@@ -149,6 +149,10 @@ contextBridge.exposeInMainWorld('desktop', {
   power: (action) => ipcRenderer.invoke('shell:power', action),
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   settingsSet: (p) => ipcRenderer.invoke('settings:set', p),
+  settingsOpenFile: () => ipcRenderer.invoke('settings:openFile'),
+  settingsOpenFolder: () => ipcRenderer.invoke('settings:openFolder'),
+  settingsResetAll: () => ipcRenderer.invoke('settings:resetAll'),
+  clearRecentApps: () => ipcRenderer.invoke('shell:clearRecentApps'),
   // 主题包导出 / 导入（JSON，包含配色 / 卡片主题 / 性能档 / 布局 / 外观微调）
   themeExport: (json) => ipcRenderer.invoke('theme:export', json),
   themeImport: () => ipcRenderer.invoke('theme:import'),

@@ -5812,6 +5812,45 @@ app.whenReady().then(async () => {
     if (patch.iconPos && displaySig) rememberIconPos(displaySig, patch.iconPos, true)
     return { ok: true }
   })
+  // 设置中心「系统」页：打开 settings.json / 配置目录 / 恢复默认（清空设置并重启外壳）
+  ipcMain.handle('settings:openFile', async () => {
+    try {
+      const err = await shell.openPath(settingsFile())
+      return err ? { ok: false, error: String(err) } : { ok: true }
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) }
+    }
+  })
+  ipcMain.handle('settings:openFolder', () => {
+    try {
+      shell.showItemInFolder(settingsFile())
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) }
+    }
+  })
+  ipcMain.handle('settings:resetAll', () => {
+    try {
+      fs.rmSync(settingsFile(), { force: true })
+      setTimeout(() => {
+        try { app.relaunch() } catch {}
+        app.quit()
+      }, 250)
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) }
+    }
+  })
+  // 设置中心 Dock 页「最近使用记录」：清空主进程里记住的最近应用，并广播重画
+  ipcMain.handle('shell:clearRecentApps', () => {
+    try {
+      saveRecentApps([])
+      broadcastRecentChanged()
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) }
+    }
+  })
 
   // ── 系统控制：亮度（WMI，笔记本内屏可用）─────────────────────────
   // 回归 seam：DESKTOP_SHELL_NO_BRIGHTNESS=1 模拟无内屏亮度接口，供异常路径回归使用

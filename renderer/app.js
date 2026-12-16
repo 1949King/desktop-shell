@@ -77,6 +77,11 @@ const ICON_PATHS = {
   play: '<path d="m6 4 14 8-14 8z"/>',
   pause: '<path d="M6 4v16M18 4v16"/>',
   next: '<path d="m5 4 10 8-10 8V4z"/><path d="M19 5v14"/>',
+  palette: '<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2a10 10 0 1 0 0 20c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.4A4.6 4.6 0 0 0 22 10.8C22 6 17.5 2 12 2z"/>',
+  taskbar: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20"/><path d="M6 6.5h.01M10 6.5h.01"/>',
+  cards: '<rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/>',
+  cpu: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/>',
+  info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
 }
 /** 线框 SVG 字符串；未知名返回空串 */
 function svgIcon(name) {
@@ -6820,287 +6825,6 @@ async function toggleDockAutoHide() {
   toast(next ? 'Dock 已设为自动隐藏：鼠标靠近边缘滑出' : 'Dock 已恢复固定显示')
 }
 
-/* ── 设置中心（Tauri 风格）：外观 / Dock ───────────────────────
-   右键 Dock 空白、点 Dock 右端齿轮都打开这里；所有项直接落到既有字段
-   （theme / perfTier / wall / uiTune / dock*），改了立即生效并持久化。 */
-const sc = { tab: 'appearance', open: false }
-
-const SC_THEME_META = {
-  deep: { desc: '深蓝夜色，默认', swatch: 'linear-gradient(135deg,#16233d,#0c1830)' },
-  light: { desc: '浅色磨砂', swatch: 'linear-gradient(135deg,#f4f7fc,#dfe7f3)' },
-  minimal: { desc: '纯灰无装饰', swatch: 'linear-gradient(135deg,#23262c,#15171b)' },
-  warm: { desc: '暖棕米色', swatch: 'linear-gradient(135deg,#4a3a2c,#2a211b)' },
-  contrast: { desc: '纯黑高可读', swatch: 'linear-gradient(135deg,#0b0d10,#000)' },
-}
-
-function scSave(patch) {
-  try { window.desktop.settingsSet(patch).catch(() => {}) } catch {}
-}
-
-function scRow(label, desc, control, opts = {}) {
-  const row = el('div', 'st-row' + (opts.block ? ' st-row--block' : ''))
-  if (!opts.noText) {
-    const text = el('div', 'st-text')
-    text.appendChild(el('div', 'st-label', label))
-    if (desc) text.appendChild(el('div', 'st-desc', desc))
-    row.appendChild(text)
-  }
-  if (control) row.appendChild(control)
-  return row
-}
-
-function scSeg(options, current, onChange) {
-  const seg = el('div', 'st-seg')
-  for (const o of options) {
-    const b = el('button', current === o.value ? 'on' : '', o.label)
-    b.type = 'button'
-    b.addEventListener('click', () => onChange(o.value))
-    seg.appendChild(b)
-  }
-  return seg
-}
-
-function scToggle(checked, onChange) {
-  const b = el('button', 'st-switch' + (checked ? ' on' : ''))
-  b.type = 'button'
-  b.setAttribute('role', 'switch')
-  b.setAttribute('aria-checked', checked ? 'true' : 'false')
-  b.appendChild(el('span', 'st-knob'))
-  b.addEventListener('click', () => onChange(!checked))
-  return b
-}
-
-function scSlider({ min, max, step = 1, value, unit = '', onInput }) {
-  const wrap = el('div', 'st-slider')
-  const range = document.createElement('input')
-  range.type = 'range'
-  range.min = min
-  range.max = max
-  range.step = step
-  range.value = value
-  const val = el('span', 'st-slider-value', value + unit)
-  range.addEventListener('input', () => {
-    val.textContent = range.value + unit
-    onInput(Number(range.value))
-  })
-  wrap.appendChild(range)
-  wrap.appendChild(val)
-  return wrap
-}
-
-function scTune(key, value) {
-  if (!state.settings.uiTune || typeof state.settings.uiTune !== 'object') state.settings.uiTune = {}
-  state.settings.uiTune[key] = value
-  applyUiTune()
-  cloudFit()
-  uiTuneScheduleSave()
-}
-
-function scRenderAppearance(list) {
-  // 主题（五套配色卡片）
-  const curTheme = (state.settings && state.settings.theme) || 'deep'
-  const grid = el('div', 'st-themes')
-  for (const t of THEMES) {
-    const meta = SC_THEME_META[t.key] || { desc: '', swatch: '#222' }
-    const card = el('button', 'st-theme' + (curTheme === t.key ? ' on' : ''))
-    card.type = 'button'
-    const sw = el('div', 'st-theme-swatch')
-    sw.style.background = meta.swatch
-    card.appendChild(sw)
-    card.appendChild(el('div', 'st-theme-name', t.name))
-    card.appendChild(el('div', 'st-theme-desc', meta.desc))
-    if (curTheme === t.key) card.appendChild(el('span', 'st-theme-check', '✓'))
-    card.addEventListener('click', () => {
-      state.settings.theme = t.key
-      applyTheme()
-      scSave({ theme: t.key })
-      scRender()
-      toast('主题：' + t.name)
-    })
-    grid.appendChild(card)
-  }
-  list.appendChild(scRow('主题', '整套配色与背景，立刻生效', grid, { block: true }))
-
-  // 性能档位
-  const curPerf = (state.settings && state.settings.perfTier) || 'balanced'
-  list.appendChild(scRow('性能档位', '省电档会关闭模糊与动效，低配机更顺',
-    scSeg([
-      { value: 'high', label: '流畅优先' },
-      { value: 'balanced', label: '平衡' },
-      { value: 'low', label: '省电' },
-    ], curPerf, (v) => {
-      state.settings.perfTier = v
-      applyPerfTier()
-      scSave({ perfTier: v })
-      scRender()
-    })))
-
-  // 壁纸
-  const wpBtn = el('button', 'st-btn', '选择图片')
-  wpBtn.type = 'button'
-  wpBtn.addEventListener('click', async () => {
-    try {
-      const r = await window.desktop.wallPickImage()
-      if (r && r.ok) {
-        wall.mode = 'custom'
-        wall.url = r.url
-        await window.desktop.wallSetMode('custom')
-        await applyWallpaper()
-      }
-    } catch {}
-    scRender()
-  })
-  list.appendChild(scRow('壁纸', '选一张本地图片，或让第三方动态壁纸透出来', wpBtn))
-
-  // 透明壁纸模式
-  const transparent = wall.mode === 'transparent'
-  list.appendChild(scRow('透明壁纸模式', '不画自己的壁纸，给 Wallpaper Engine 等让位',
-    scToggle(transparent, async (next) => {
-      await setWallMode(next ? 'transparent' : 'system')
-      scRender()
-    })))
-
-  // 外观微调（对应 Tauri 外观页：Dock 间距 + 灵动岛四项）
-  const wanted = ['dockGap', 'islandRadius', 'islandAlpha', 'islandWidth', 'islandDamping']
-  for (const key of wanted) {
-    const def = UI_TUNE_DEFS.find((d) => d.key === key)
-    if (!def) continue
-    const label = key === 'dockGap' ? 'Dock 图标间距' : '灵动岛' + def.name
-    const desc = key === 'islandDamping' ? '小 = 回弹明显，大 = 干脆利落' : ''
-    list.appendChild(scRow(label, desc, scSlider({
-      min: def.min,
-      max: def.max,
-      step: 1,
-      value: uiTuneValue(def),
-      unit: def.unit || '',
-      onInput: (v) => scTune(key, v),
-    })))
-  }
-}
-
-function scRenderDock(list) {
-  const pos = (() => {
-    const id = iconLayout.displayId
-    const by = (state.settings && state.settings.dockPosByDisplay) || {}
-    return (id && by[id]) || (state.settings && state.settings.dockPos) || 'bottom'
-  })()
-  list.appendChild(scRow('位置', '贴边方向，多屏按显示器分别记忆',
-    scSeg([
-      { value: 'bottom', label: '屏幕底部' },
-      { value: 'left', label: '屏幕左侧' },
-      { value: 'right', label: '屏幕右侧' },
-    ], pos, async (v) => {
-      await setDockPos(v)
-      scRender()
-    })))
-
-  const size = dockSizeKey()
-  list.appendChild(scRow('图标尺寸', '',
-    scSeg(DOCK_SIZE_DEFS.map((d) => ({ value: d.key, label: d.name + '（' + d.item + '）' })), size, async (v) => {
-      await setDockIconSize(v)
-      scRender()
-    })))
-
-  list.appendChild(scRow('图标间距', '', scSlider({
-    min: 2,
-    max: 24,
-    step: 1,
-    value: dockGapValue(),
-    unit: 'px',
-    onInput: (v) => setDockGap(v),
-  })))
-
-  list.appendChild(scRow('自动隐藏', '鼠标离开后收起，贴边滑出',
-    scToggle(!!(state.settings && state.settings.dockAutoHide), async (next) => {
-      await toggleDockAutoHide()
-      scRender()
-    })))
-
-  // 固定应用
-  const pins = el('div', 'st-pins')
-  if (!lastDockPicked.length) pins.appendChild(el('div', 'st-empty', 'Dock 上还没有固定应用'))
-  for (const app of lastDockPicked) {
-    const row = el('div', 'st-pin')
-    if (app.icon) {
-      const img = new Image()
-      img.src = app.icon
-      img.draggable = false
-      row.appendChild(img)
-    } else {
-      row.appendChild(el('span', 'st-pin-letter', (app.name || '?').trim().charAt(0)))
-    }
-    row.appendChild(el('span', 'st-pin-name', app.name || '应用'))
-    const rm = el('button', '', '移除')
-    rm.type = 'button'
-    rm.addEventListener('click', async () => {
-      await unpinDockApp(app)
-      scRender()
-    })
-    row.appendChild(rm)
-    pins.appendChild(row)
-  }
-  list.appendChild(scRow('固定应用', 'Dock 上常驻的入口；右键图标可固定 / 取消固定', pins, { block: true }))
-}
-
-function scRender() {
-  const modal = document.getElementById('settings-modal')
-  if (!modal) return
-  modal.classList.toggle('hidden', !sc.open)
-  if (!sc.open) return
-  for (const b of modal.querySelectorAll('.st-nav-item')) b.classList.toggle('on', b.dataset.tab === sc.tab)
-  const title = modal.querySelector('.st-title')
-  if (title) title.textContent = sc.tab === 'dock' ? 'Dock' : '外观'
-  const list = modal.querySelector('.st-list')
-  if (!list) return
-  list.innerHTML = ''
-  if (sc.tab === 'dock') scRenderDock(list)
-  else scRenderAppearance(list)
-}
-
-function openSettingsCenter(tab) {
-  sc.tab = tab === 'dock' ? 'dock' : 'appearance'
-  sc.open = true
-  scRender()
-}
-
-function closeSettingsCenter() {
-  if (!sc.open) return
-  sc.open = false
-  scRender()
-}
-
-function bindSettingsCenter() {
-  const modal = document.getElementById('settings-modal')
-  if (!modal || modal.dataset.bound) return
-  modal.dataset.bound = '1'
-  modal.addEventListener('mousedown', (e) => {
-    if (e.target === modal) closeSettingsCenter()
-  })
-  const close = modal.querySelector('.st-close')
-  if (close) close.addEventListener('click', closeSettingsCenter)
-  for (const b of modal.querySelectorAll('.st-nav-item')) {
-    b.addEventListener('click', () => {
-      sc.tab = b.dataset.tab === 'dock' ? 'dock' : 'appearance'
-      scRender()
-    })
-  }
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && sc.open) {
-      e.stopPropagation()
-      closeSettingsCenter()
-    }
-  }, true)
-}
-
-/* Dock 设置入口：右键 Dock 空白 / 点右端 ⚙ 入口都打开设置中心的 Dock 页（Tauri 风格） */
-function showDockSettingsMenu() {
-  openSettingsCenter('dock')
-}
-
-function openDockSettings() {
-  openSettingsCenter('dock')
-}
-
 let trayMenuSeq = 0 // 托盘浮层每次右键 +1：等窗口列表期间又右键了别处，旧请求作废
 
 /* 托盘浮层右键：通知区图标 → 打开 / 切到窗口 / 文件位置 / 关闭 / 强制结束 */
@@ -7914,6 +7638,8 @@ async function saveTaskbarCfg(cfg) {
   try { await window.desktop.settingsSet({ taskbarItems: cfg }) } catch {}
   applyTaskbarLayout()
 }
+// 设置中心「任务栏」页也要读写这份配置：这些声明在 boot 作用域内，挂到窗口上供顶层设置中心复用
+window.__scTaskbar = { items: TASKBAR_ITEMS, cfg: taskbarCfg, save: saveTaskbarCfg }
 
 function renderTaskbarCustom() {
   const host = $('#tb-custom')
@@ -8561,6 +8287,1073 @@ function bindAboutGuide() {
     if (gd && !gd.classList.contains('hidden')) { e.preventDefault(); e.stopPropagation(); closeGuide() }
   }, true)
 }
+
+/* ── 设置中心（Tauri 风格）：外观 / Dock / 任务栏 / 桌面 / 卡片 / 通知 / 系统 / 关于 ──
+   schema 驱动：分类与条目声明在 SC_CATS，渲染按 kind 分发；设置直接落到既有字段
+   （theme / perfTier / uiTune / dock* / taskbarItems / desk* / widgets / quickReplies …）。
+   入口：右键 Dock 空白 或 点 Dock 右端齿轮 → 打开并定位到 Dock 页。 */
+const sc = { tab: 'appearance', open: false, query: '', picker: false, draft: '', autostart: false }
+
+const SC_THEME_META = {
+  deep: { desc: '深蓝夜色，默认', swatch: 'linear-gradient(140deg,#1d3a6b,#0a1526)' },
+  light: { desc: '浅色磨砂', swatch: 'linear-gradient(140deg,#e8eef7,#c8d5e6)' },
+  minimal: { desc: '纯灰无装饰', swatch: 'linear-gradient(140deg,#3a3f47,#1c1f24)' },
+  warm: { desc: '暖棕米色', swatch: 'linear-gradient(140deg,#5a4633,#2b2119)' },
+  contrast: { desc: '纯黑高可读', swatch: 'linear-gradient(140deg,#000,#2b2b2b)' },
+}
+
+const SC_DEFAULT_WIDGETS = [
+  { id: 'w-weather', kind: 'weather' },
+  { id: 'w-media', kind: 'media' },
+  { id: 'w-cal', kind: 'calendar' },
+  { id: 'w-sys', kind: 'system' },
+]
+
+const SC_SHORTCUTS = [
+  ...ABOUT_KEYS,
+  ['Ctrl+Alt+I', '手动唤出灵动岛（通知 / 暂存架）'],
+  ['Ctrl+Alt+Shift+R', '安全复位：还原桌面与任务栏并重启外壳'],
+]
+
+/* 外观微调滑块的 Tauri 同款条目（键与 tauri/src/settings/schema.ts 一一对应） */
+const SC_TUNE_LABELS = {
+  dockGap: 'Dock 图标间距',
+  islandRadius: '灵动岛圆角',
+  islandAlpha: '灵动岛不透明度',
+  islandWidth: '灵动岛展开宽度',
+  islandDamping: '灵动岛动画阻尼',
+  folderRadius: '大文件夹圆角',
+  folderSize: '大文件夹尺寸',
+  folderAlpha: '大文件夹不透明度',
+}
+function scTuneItems() {
+  return ['dockGap', 'islandRadius', 'islandAlpha', 'islandWidth', 'islandDamping', 'folderRadius', 'folderSize', 'folderAlpha']
+    .map((key) => {
+      const def = UI_TUNE_DEFS.find((d) => d.key === key)
+      if (!def) return null
+      return {
+        id: 'uiTune.' + key,
+        label: SC_TUNE_LABELS[key] || def.name,
+        desc: key === 'islandDamping' ? '小 = 回弹明显，大 = 干脆利落' : '',
+        kind: 'slider',
+        min: def.min,
+        max: def.max,
+        step: 1,
+        def: def.def,
+        unit: def.unit || '',
+        get: () => uiTuneValue(def),
+        set: (v) => scTuneSet(key, v),
+      }
+    })
+    .filter(Boolean)
+}
+
+function scTaskbarItems() {
+  const api = window.__scTaskbar
+  if (!api || !Array.isArray(api.items)) return []
+  return api.items.filter((it) => !it.fixed).map((it) => ({
+    id: 'taskbar.' + it.id,
+    label: it.label,
+    kind: 'toggle',
+    get: () => {
+      const entry = api.cfg().find((x) => x.id === it.id)
+      return !entry || entry.show !== false
+    },
+    set: async (next) => {
+      const cfg = api.cfg()
+      const entry = cfg.find((x) => x.id === it.id)
+      if (entry) entry.show = !!next
+      await api.save(cfg)
+      toast(it.label + '：' + (next ? '显示' : '隐藏'))
+    },
+  }))
+}
+
+const SC_CATS = [
+  {
+    id: 'appearance',
+    label: '外观',
+    icon: 'palette',
+    items: [
+      { id: 'theme', label: '主题', desc: '整套配色与背景，立刻生效', kind: 'theme' },
+      {
+        id: 'perfTier',
+        label: '性能档位',
+        desc: '省电档会关闭模糊与动效，低配机更顺',
+        kind: 'segmented',
+        path: 'perfTier',
+        options: [
+          { value: 'high', label: '流畅优先' },
+          { value: 'balanced', label: '平衡' },
+          { value: 'low', label: '省电' },
+        ],
+        set: async (v) => {
+          await scWrite('perfTier', v)
+          applyPerfTier()
+        },
+      },
+      { id: 'wallpaper', label: '壁纸', desc: '选一张本地图片，或让第三方动态壁纸透出来', kind: 'wallpaper' },
+      { id: 'wallTransparent', label: '透明壁纸模式', desc: '不画自己的壁纸，给 Wallpaper Engine 等让位', kind: 'toggle', path: 'wallTransparent' },
+      ...scTuneItems(),
+    ],
+  },
+  {
+    id: 'dock',
+    label: 'Dock',
+    icon: 'dock',
+    items: [
+      {
+        id: 'dockPos',
+        label: '位置',
+        desc: '贴边方向，多屏会按显示器分别记忆（dockPosByDisplay）',
+        kind: 'segmented',
+        path: 'dockPos',
+        options: [
+          { value: 'bottom', label: '底部' },
+          { value: 'left', label: '左侧' },
+          { value: 'right', label: '右侧' },
+        ],
+        get: () => {
+          const id = iconLayout.displayId
+          const by = (state.settings && state.settings.dockPosByDisplay) || {}
+          return (id && by[id]) || (state.settings && state.settings.dockPos) || 'bottom'
+        },
+        set: async (v) => {
+          await setDockPos(v)
+        },
+      },
+      {
+        id: 'dockIconSize',
+        label: '图标尺寸',
+        kind: 'segmented',
+        path: 'dockIconSize',
+        options: DOCK_SIZE_DEFS.map((d) => ({ value: d.key, label: d.name + ' ' + d.item })),
+        get: () => dockSizeKey(),
+        set: async (v) => {
+          await setDockIconSize(v)
+        },
+      },
+      {
+        id: 'dockAutoHide',
+        label: '自动隐藏',
+        desc: '鼠标离开后收起，贴边滑出',
+        kind: 'toggle',
+        path: 'dockAutoHide',
+        set: async () => {
+          await toggleDockAutoHide()
+        },
+      },
+      { id: 'dockPinned', label: '固定应用', desc: 'Dock 上常驻的入口；可点「移除」或从应用列表添加', kind: 'pinned' },
+      { id: 'reset-recent', label: '最近使用记录', desc: '清空最近打开列表与隐藏记录', kind: 'action', action: 'reset-recent' },
+      {
+        id: 'dock-multi',
+        label: '多屏记忆',
+        desc: 'Dock 位置按「分辨率@缩放」分别保存各屏位置，切回来自动恢复',
+        kind: 'info',
+      },
+    ],
+  },
+  {
+    id: 'taskbar',
+    label: '任务栏',
+    icon: 'taskbar',
+    items: [
+      {
+        id: 'taskbar-material',
+        label: '材质',
+        desc: '沉浸式任务栏与 Dock 共用一套轻玻璃材质，透明壁纸模式下自动关闭模糊；开始按钮固定保留',
+        kind: 'info',
+      },
+    ],
+  },
+  {
+    id: 'desktop',
+    label: '桌面',
+    icon: 'grid',
+    items: [
+      {
+        id: 'deskLayout',
+        label: '图标排列',
+        kind: 'segmented',
+        path: 'deskLayout',
+        options: [
+          { value: 'free', label: '自由' },
+          { value: 'grid', label: '网格吸附' },
+          { value: 'auto', label: '自动整理' },
+        ],
+        get: () => deskLayoutMode(),
+        set: async (v) => {
+          await setDeskLayout(v)
+        },
+      },
+      {
+        id: 'deskSort',
+        label: '排序方式',
+        kind: 'segmented',
+        path: 'deskSort',
+        options: [
+          { value: 'name', label: '名称' },
+          { value: 'size', label: '大小' },
+          { value: 'type', label: '类型' },
+          { value: 'date', label: '修改日期' },
+        ],
+        get: () => (state.settings && state.settings.deskSort) || 'name',
+        set: async (v) => {
+          await scApplyDeskSort(v)
+        },
+      },
+      {
+        id: 'desktopApps',
+        label: '桌面应用',
+        desc: '钉到桌面的应用清单（desktopApps）',
+        kind: 'info',
+        getDesc: () => {
+          const n = Array.isArray(state.settings.desktopApps) ? state.settings.desktopApps.length : 0
+          return n ? '已钉选 ' + n + ' 个应用：' + state.settings.desktopApps.map((a) => a.name || '应用').join(' / ') : '还没有钉选应用（可从右侧应用列表 / 抽屉拖到桌面）'
+        },
+      },
+      { id: 'reset-icon-pos', label: '重置图标位置', desc: '清掉手动摆放位置，所有图标回到自动排布', kind: 'action', action: 'reset-icon-pos' },
+      { id: 'reset-desk-order', label: '重置文件与分类排序', desc: 'fileOrder / packOrder / groupOverrides 一并清空', kind: 'action', action: 'reset-desk-order' },
+      { id: 'reset-folders', label: '重置文件夹封面', desc: 'folderCovers 回默认', kind: 'action', action: 'reset-folders' },
+      { id: 'restore-hidden', label: '恢复被隐藏的自定义项', desc: '清空 hiddenCustom', kind: 'action', action: 'restore-hidden' },
+    ],
+  },
+  {
+    id: 'cards',
+    label: '卡片',
+    icon: 'cards',
+    items: [
+      {
+        id: 'widgetTheme',
+        label: '卡片风格',
+        desc: '右侧卡片栏的材质',
+        kind: 'segmented',
+        path: 'widgetTheme',
+        options: [
+          { value: 'glass', label: '毛玻璃' },
+          { value: 'solid', label: '纯色' },
+          { value: 'clear', label: '透明' },
+        ],
+        set: async (v) => {
+          await scWrite('widgetTheme', v)
+          document.body.dataset.widgetTheme = v
+          renderWidgets()
+        },
+      },
+      {
+        id: 'widgetLayout',
+        label: '卡片位置',
+        kind: 'segmented',
+        path: 'widgetLayout',
+        options: [
+          { value: 'right', label: '靠右栏' },
+          { value: 'left', label: '靠左栏' },
+          { value: 'free', label: '自由散落' },
+        ],
+        set: async (v) => {
+          applyWidgetLayout(v, true)
+          renderWidgets()
+        },
+      },
+      {
+        id: 'widgets',
+        label: '已启用卡片',
+        desc: '日历 / 播放器 / 系统 / 进程 / 便签 / 自定义组件（widgets）',
+        kind: 'info',
+        getDesc: () => {
+          const list = widgets.list || []
+          if (!list.length) return '还没有卡片，点右侧卡片栏的 + 添加'
+          return list.length + ' 张：' + list.map((w) => (WIDGET_KINDS[w.kind] || {}).name || w.kind).join(' / ')
+        },
+      },
+      { id: 'reset-widgets', label: '重置卡片', desc: '恢复默认卡片（天气 / 播放器 / 日历 / 系统）与靠右栏布局', kind: 'action', action: 'reset-widgets' },
+    ],
+  },
+  {
+    id: 'notify',
+    label: '通知',
+    icon: 'bell',
+    items: [
+      { id: 'quickReplies', label: '快捷回复', desc: '通知上直接点选发送的常用语；存在本机 settings.quickReplies', kind: 'list' },
+      { id: 'clear-notifications', label: '清空通知记录', desc: '清掉已删除 / 已忽略的通知记录（hiddenNotiIds）', kind: 'action', action: 'clear-notifications' },
+    ],
+  },
+  {
+    id: 'system',
+    label: '系统',
+    icon: 'cpu',
+    items: [
+      {
+        id: 'autostart',
+        label: '开机自启',
+        desc: '写入 HKCU 运行项，登录后自动启动桌面层',
+        kind: 'toggle',
+        get: () => !!sc.autostart,
+        set: async (next) => {
+          const r = await window.desktop.setAutostart(next).catch(() => null)
+          if (r && r.ok) {
+            sc.autostart = !!r.enabled
+            toast(r.enabled ? '已设置开机自启' : '已关闭开机自启')
+          } else {
+            sc.autostart = !next
+            toast('开机自启切换失败：' + ((r && r.error) || '无响应'))
+          }
+        },
+      },
+      {
+        id: 'desktopTakeover',
+        label: '接管桌面',
+        desc: '隐藏系统桌面图标与任务栏，由本外壳负责桌面',
+        kind: 'toggle',
+        get: () => !!(state.settings && state.settings.takeover),
+        set: async (next) => {
+          const r = await window.desktop.takeover(next).catch(() => null)
+          if (r && r.ok) {
+            state.settings.takeover = next
+            try { await applyTaskbar(next) } catch {}
+            toast(next ? '已接管桌面：原生图标与系统任务栏已隐藏' : '已还原原生桌面：图标与系统任务栏已恢复')
+          } else {
+            toast((next ? '接管' : '还原') + '失败：' + ((r && r.error) || '未知错误'))
+          }
+        },
+      },
+      { id: 'shortcuts', label: '快捷键', kind: 'shortcuts' },
+      { id: 'open-settings-file', label: '打开配置文件', desc: '直接定位 settings.json，方便备份与排查', kind: 'action', action: 'open-settings-file' },
+      { id: 'open-settings-folder', label: '打开配置目录', kind: 'action', action: 'open-settings-folder' },
+      { id: 'check-update', label: '检查更新', desc: '联网时从 GitHub Releases 检查新版本', kind: 'action', action: 'check-update', btn: '检查' },
+      { id: 'reset-all', label: '恢复默认设置', desc: '清空 settings.json 并重启外壳（不可撤销）', kind: 'action', action: 'reset-all', btn: '恢复默认', danger: true },
+      { id: 'quit', label: '退出桌面外壳', kind: 'action', action: 'quit', btn: '退出' },
+    ],
+  },
+  {
+    id: 'about',
+    label: '关于',
+    icon: 'info',
+    items: [{ id: 'about', label: '关于', kind: 'about' }],
+  },
+]
+
+/* ── 读写与渲染小工具 ──────────────────────────────────── */
+function scRead(path) {
+  let cur = state.settings || {}
+  for (const part of String(path || '').split('.')) {
+    if (cur == null || typeof cur !== 'object') return undefined
+    cur = cur[part]
+  }
+  return cur
+}
+
+async function scWrite(path, value) {
+  const parts = String(path || '').split('.')
+  let patch
+  if (parts.length === 1) {
+    state.settings[parts[0]] = value
+    patch = { [parts[0]]: value }
+  } else {
+    if (!state.settings[parts[0]] || typeof state.settings[parts[0]] !== 'object') state.settings[parts[0]] = {}
+    state.settings[parts[0]][parts[1]] = value
+    patch = { [parts[0]]: { ...state.settings[parts[0]] } }
+  }
+  try { await window.desktop.settingsSet(patch) } catch {}
+}
+
+function scTuneSet(key, value) {
+  if (!state.settings.uiTune || typeof state.settings.uiTune !== 'object') state.settings.uiTune = {}
+  state.settings.uiTune[key] = value
+  applyUiTune()
+  cloudFit()
+  uiTuneScheduleSave()
+}
+
+function scBlockHead(item) {
+  const head = el('div', 'st-row-head')
+  head.appendChild(el('div', 'st-label', item.label || ''))
+  const desc = item.getDesc ? item.getDesc() : item.desc
+  if (desc) head.appendChild(el('div', 'st-desc', desc))
+  return head
+}
+
+function scRow(item, control) {
+  const row = el('div', 'st-row')
+  row.appendChild(scBlockHead(item))
+  if (control) row.appendChild(control)
+  return row
+}
+
+function scSeg(options, current, onChange) {
+  const seg = el('div', 'st-seg')
+  for (const o of options) {
+    const b = el('button', current === o.value ? 'on' : '', o.label)
+    b.type = 'button'
+    b.addEventListener('click', () => { if (current !== o.value) onChange(o.value) })
+    seg.appendChild(b)
+  }
+  return seg
+}
+
+function scToggle(checked, onChange) {
+  const b = el('button', 'st-switch' + (checked ? ' on' : ''))
+  b.type = 'button'
+  b.setAttribute('role', 'switch')
+  b.setAttribute('aria-checked', checked ? 'true' : 'false')
+  b.appendChild(el('span', 'st-knob'))
+  b.addEventListener('click', () => onChange(!checked))
+  return b
+}
+
+function scSlider({ min, max, step = 1, value, unit = '', onInput }) {
+  const wrap = el('div', 'st-slider')
+  const range = document.createElement('input')
+  range.type = 'range'
+  range.min = min
+  range.max = max
+  range.step = step
+  range.value = value
+  const val = el('span', 'st-slider-value', value + unit)
+  range.addEventListener('input', () => {
+    val.textContent = range.value + unit
+    onInput(Number(range.value))
+  })
+  wrap.appendChild(range)
+  wrap.appendChild(val)
+  return wrap
+}
+
+/* ── 动作（系统 / 桌面 / 卡片 / 通知）──────────────────── */
+async function scRunAction(action) {
+  try {
+    switch (action) {
+      case 'reset-recent': {
+        state.settings.dockRecentHidden = []
+        state.settings.dockRecentOrder = []
+        dockRecentOrder = []
+        dockRecentCache = []
+        try { await window.desktop.settingsSet({ dockRecentHidden: [], dockRecentOrder: [] }) } catch {}
+        try { await window.desktop.clearRecentApps() } catch {}
+        renderDock()
+        toast('已清空最近使用记录')
+        return true
+      }
+      case 'reset-icon-pos':
+        state.settings.iconPos = {}
+        await saveIconLayout({})
+        renderDesktopIcons()
+        toast('已重置图标位置：全部回到整齐排列')
+        return true
+      case 'reset-desk-order':
+        state.settings.fileOrder = {}
+        state.settings.packOrder = []
+        state.settings.groupOverrides = {}
+        await window.desktop.settingsSet({ fileOrder: {}, packOrder: [], groupOverrides: {} })
+        renderDesktopIcons()
+        toast('已重置文件与分类排序')
+        return true
+      case 'reset-folders':
+        state.settings.folderCovers = {}
+        await window.desktop.settingsSet({ folderCovers: {} })
+        renderDesktopIcons()
+        toast('已重置文件夹封面')
+        return true
+      case 'restore-hidden':
+        state.settings.hiddenCustom = []
+        await window.desktop.settingsSet({ hiddenCustom: [] })
+        renderDesktopIcons()
+        toast('已恢复被隐藏的自定义项')
+        return true
+      case 'reset-widgets': {
+        widgets.list = SC_DEFAULT_WIDGETS.map((w) => ({ ...w }))
+        applyWidgetLayout('right', false)
+        state.settings.widgetLayout = 'right'
+        widgetSave()
+        try { await window.desktop.settingsSet({ widgetLayout: 'right' }) } catch {}
+        renderWidgets()
+        toast('卡片已重置为默认')
+        return true
+      }
+      case 'clear-notifications':
+        state.settings.hiddenNotiIds = []
+        await window.desktop.settingsSet({ hiddenNotiIds: [] })
+        await refreshNotifications()
+        toast('已清空通知记录')
+        return true
+      case 'open-settings-file': {
+        const r = await window.desktop.settingsOpenFile().catch(() => null)
+        toast(r && r.ok ? '已打开 settings.json' : '打开失败：' + ((r && r.error) || '未知错误'))
+        return true
+      }
+      case 'open-settings-folder': {
+        const r = await window.desktop.settingsOpenFolder().catch(() => null)
+        toast(r && r.ok ? '已定位到配置目录' : '打开失败：' + ((r && r.error) || '未知错误'))
+        return true
+      }
+      case 'check-update': {
+        const r = await window.desktop.checkUpdate().catch(() => null)
+        if (!r) { toast('检查更新失败：无响应'); return false }
+        if (!r.ok) {
+          toast(r.reason === 'dev' ? '开发态不检查更新（打包版可用）' : '检查更新失败')
+          return false
+        }
+        if (r.update) {
+          window.__scInfo = window.__scInfo || {}
+          window.__scInfo.update = r.update
+        }
+        toast('已发起更新检查，结果会显示在「关于」页')
+        return true
+      }
+      case 'reset-all': {
+        const r = await window.desktop.settingsResetAll().catch(() => null)
+        if (!r || !r.ok) toast('恢复默认失败：' + ((r && r.error) || '未知错误'))
+        else toast('已清空设置，正在重启外壳…')
+        return true
+      }
+      case 'quit':
+        try { await window.desktop.quit() } catch {}
+        return true
+      default:
+        return false
+    }
+  } catch (e) {
+    toast('操作失败：' + String((e && e.message) || e))
+    return false
+  }
+}
+
+async function scApplyDeskSort(key) {
+  let items = []
+  try { items = await window.desktop.getDesktopItems() } catch {}
+  const folders = items.filter((i) => i.isDir)
+  const byName = (a, b) => String(a.fullName || '').localeCompare(String(b.fullName || ''), 'zh-Hans-CN')
+  const cmp = {
+    name: byName,
+    size: (a, b) => (b.size || 0) - (a.size || 0),
+    type: (a, b) => String(a.ext || '').localeCompare(String(b.ext || '')) || byName(a, b),
+    date: (a, b) => (b.mtime || 0) - (a.mtime || 0),
+  }
+  folders.sort(cmp[key] || byName)
+  const order = folders.map((f) => f.path)
+  state.settings.deskSort = key
+  state.settings.deskOrder = order
+  await window.desktop.settingsSet({ deskSort: key, deskOrder: order })
+  renderDesktopIcons()
+  toast('已按「' + ({ name: '名称', size: '大小', type: '项目类型', date: '修改日期' }[key] || key) + '」排序')
+}
+
+/* ── 特殊条目渲染 ──────────────────────────────────────── */
+function scThemeNode(item) {
+  const curTheme = (state.settings && state.settings.theme) || 'deep'
+  const grid = el('div', 'st-themes')
+  for (const t of THEMES) {
+    const meta = SC_THEME_META[t.key] || { desc: '', swatch: '#222' }
+    const card = el('button', 'st-theme' + (curTheme === t.key ? ' on' : ''))
+    card.type = 'button'
+    const sw = el('div', 'st-theme-swatch')
+    sw.style.background = meta.swatch
+    card.appendChild(sw)
+    card.appendChild(el('div', 'st-theme-name', t.name))
+    card.appendChild(el('div', 'st-theme-desc', meta.desc))
+    if (curTheme === t.key) card.appendChild(el('span', 'st-theme-check', '✓'))
+    card.addEventListener('click', async () => {
+      await scWrite('theme', t.key)
+      applyTheme()
+      scRender()
+      toast('主题：' + t.name)
+    })
+    grid.appendChild(card)
+  }
+  const row = el('div', 'st-row st-row--block')
+  row.appendChild(scBlockHead(item))
+  row.appendChild(grid)
+  return row
+}
+
+function scWallpaperNode(item) {
+  const modeNames = { system: '跟随系统壁纸', custom: '自定义图片', slideshow: '文件夹轮播', video: '视频壁纸', transparent: '透明模式（第三方动态壁纸可见）' }
+  let cur = modeNames[wall.mode] || wall.mode || '跟随系统壁纸'
+  if (wall.mode === 'custom' && wall.url) {
+    try {
+      const u = decodeURIComponent(String(wall.url).replace(/^file:\/\/\//, ''))
+      cur = '当前：' + (u.split(/[\\/]/).pop() || u)
+    } catch {}
+  }
+  if (wall.mode === 'slideshow') cur = '文件夹轮播（' + ((wall.list && wall.list.length) || 0) + ' 张）'
+  const actions = el('div', 'st-actions')
+  const pick = el('button', 'st-btn', '选择图片')
+  pick.type = 'button'
+  pick.addEventListener('click', async () => {
+    try {
+      const r = await window.desktop.wallPickImage()
+      if (r && r.ok) {
+        wall.mode = 'custom'
+        wall.url = r.url
+        await window.desktop.wallSetMode('custom')
+        await applyWallpaper()
+        toast('壁纸已更换')
+      }
+    } catch {}
+    scRender()
+  })
+  actions.appendChild(pick)
+  if (wall.mode !== 'system') {
+    const back = el('button', 'st-btn', '跟随系统')
+    back.type = 'button'
+    back.addEventListener('click', async () => {
+      await setWallMode('system')
+      scRender()
+    })
+    actions.appendChild(back)
+  }
+  return scRow({ label: item.label, desc: item.desc + ' · ' + cur }, actions)
+}
+
+function scPinnedNode(item) {
+  const row = el('div', 'st-row st-row--block')
+  row.appendChild(scBlockHead(item))
+  const pins = el('div', 'st-pins')
+  if (!lastDockPicked.length) pins.appendChild(el('div', 'st-empty', '还没有固定项，点「添加应用」从应用列表里选'))
+  for (const app of lastDockPicked) {
+    const line = el('div', 'st-pin')
+    if (app.icon) {
+      const img = new Image()
+      img.src = app.icon
+      img.draggable = false
+      line.appendChild(img)
+    } else {
+      line.appendChild(el('span', 'st-pin-letter', String(app.name || '?').trim().charAt(0)))
+    }
+    line.appendChild(el('span', 'st-pin-name', app.name || '应用'))
+    const rm = el('button', '', '移除')
+    rm.type = 'button'
+    rm.title = '从 Dock 移除'
+    rm.addEventListener('click', async () => {
+      await unpinDockApp(app)
+      scRender()
+    })
+    line.appendChild(rm)
+    pins.appendChild(line)
+  }
+  row.appendChild(pins)
+  const tools = el('div', 'st-row-tools')
+  const add = el('button', 'st-btn', sc.picker ? '收起应用列表' : '+ 添加应用')
+  add.type = 'button'
+  add.addEventListener('click', () => {
+    sc.picker = !sc.picker
+    scRender()
+  })
+  tools.appendChild(add)
+  row.appendChild(tools)
+  if (sc.picker) row.appendChild(scAppPicker())
+  return row
+}
+
+function scAppPicker() {
+  const box = el('div', 'st-app-picker')
+  const input = el('input', 'st-input')
+  input.placeholder = '搜索要固定的应用…'
+  input.autocomplete = 'off'
+  input.spellcheck = false
+  const grid = el('div', 'st-app-grid')
+  const pinnedKeys = new Set(lastDockPicked.map((a) => dockKeyOf(a)))
+  const fill = (q) => {
+    grid.innerHTML = ''
+    const needle = String(q || '').trim().toLowerCase()
+    let n = 0
+    for (const app of state.apps) {
+      if (needle && !String(app.name || '').toLowerCase().includes(needle)) continue
+      if (pinnedKeys.has(dockKeyOf(app))) continue
+      if (n++ >= 120) break
+      const b = el('button', 'st-app-pick')
+      b.type = 'button'
+      b.title = app.path || app.name || ''
+      if (app.icon) {
+        const img = new Image()
+        img.src = app.icon
+        img.draggable = false
+        b.appendChild(img)
+      } else {
+        b.appendChild(el('span', 'st-pin-letter', String(app.name || '?').trim().charAt(0)))
+      }
+      b.appendChild(el('span', 'st-app-pick-name', app.name || '应用'))
+      b.addEventListener('click', async () => {
+        await pinDockApp(app)
+        sc.picker = false
+        scRender()
+      })
+      grid.appendChild(b)
+    }
+    if (!n) grid.appendChild(el('div', 'st-empty', '没有可添加的应用'))
+  }
+  input.addEventListener('input', () => fill(input.value))
+  fill('')
+  box.appendChild(input)
+  box.appendChild(grid)
+  return box
+}
+
+function scQuickNode(item) {
+  const row = el('div', 'st-row st-row--block')
+  row.appendChild(scBlockHead(item))
+  const list = replyList()
+  const chips = el('div', 'st-chips')
+  if (!list.length) chips.appendChild(el('div', 'st-empty', '暂无快捷回复'))
+  for (const text of list) {
+    const chip = el('span', 'st-chip')
+    chip.appendChild(el('span', 'st-chip-text', text))
+    const x = el('button', 'st-chip-x', '×')
+    x.type = 'button'
+    x.title = '删除这句'
+    x.addEventListener('click', async () => {
+      await replySave(replyList().filter((one) => one !== text))
+      cloudRenderReply()
+      cloudFit()
+      scRender()
+    })
+    chip.appendChild(x)
+    chips.appendChild(chip)
+  }
+  row.appendChild(chips)
+  const bar = el('div', 'st-chip-bar')
+  const input = el('input', 'st-input')
+  input.id = 'st-reply-input'
+  input.placeholder = '输入常用语后回车'
+  input.maxLength = REPLY_MAX_LEN
+  input.value = sc.draft || ''
+  input.addEventListener('input', () => { sc.draft = input.value })
+  const add = async () => {
+    const text = String(input.value || '').trim()
+    if (!text) { toast('先输入一句话'); return }
+    const cur = replyList()
+    if (cur.includes(text)) { toast('这句已经在列表里了'); return }
+    sc.draft = ''
+    await replySave([...cur, text].slice(0, REPLY_MAX_ITEMS))
+    cloudRenderReply()
+    cloudFit()
+    scRender()
+    const again = document.getElementById('st-reply-input')
+    if (again) again.focus()
+  }
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); add() }
+  })
+  const btn = el('button', 'st-btn', '添加')
+  btn.type = 'button'
+  btn.addEventListener('click', add)
+  bar.appendChild(input)
+  bar.appendChild(btn)
+  row.appendChild(bar)
+  return row
+}
+
+function scShortcutsNode() {
+  const row = el('div', 'st-row st-row--block')
+  row.appendChild(scBlockHead({ label: '快捷键与手势', desc: '只读清单；Alt 组合键需要外壳拿到键盘焦点' }))
+  const table = el('div', 'st-shortcuts')
+  for (const [keys, what] of SC_SHORTCUTS) {
+    const line = el('div', 'st-shortcut')
+    line.appendChild(el('kbd', '', keys))
+    line.appendChild(el('span', '', what))
+    table.appendChild(line)
+  }
+  row.appendChild(table)
+  return row
+}
+
+function scUpdateLine(u) {
+  if (!u) return '尚未检查更新（启动 30 秒后会自动检查一次）'
+  if (!u.packaged) return '开发态：不检查更新；可在发布页手动下载'
+  const st = u.state || 'idle'
+  if (st === 'checking') return '正在检查更新…'
+  if (st === 'downloading') return '发现新版本 v' + u.version + '，正在下载 ' + (u.percent || 0) + '%'
+  if (st === 'downloaded') return '新版本 v' + u.version + ' 已下载完成：托盘右键 →「重启并安装更新」'
+  if (st === 'latest') return '当前已是最新版本' + (u.version ? '（v' + u.version + '）' : '')
+  if (st === 'error') return '上次检查失败：可能是网络不通，可在发布页手动下载'
+  return '尚未检查更新（启动 30 秒后会自动检查一次）'
+}
+
+async function scLoadInfo(force) {
+  if (window.__scInfo && !force) return window.__scInfo
+  try {
+    window.__scInfo = (await window.desktop.appInfo()) || {}
+  } catch {
+    window.__scInfo = {}
+  }
+  return window.__scInfo
+}
+
+function scAboutNode() {
+  const wrap = el('div', 'st-row st-row--block')
+  const info = window.__scInfo
+  if (!info) {
+    scLoadInfo().then(() => { if (sc.open) scRender() })
+    wrap.appendChild(el('div', 'st-empty', '正在读取版本信息…'))
+    return wrap
+  }
+  const head = el('div', 'st-about-head')
+  head.appendChild(el('div', 'st-about-mark', 'D'))
+  const meta = el('div')
+  meta.appendChild(el('div', 'st-about-name', '桌面外壳 DesktopShell'))
+  meta.appendChild(el('div', 'st-about-ver', 'v' + (info.version || '0.6.8') + ' · Electron 版'))
+  head.appendChild(meta)
+  wrap.appendChild(head)
+  const lines = el('div', 'st-about-lines')
+  const addLine = (k, v) => {
+    const line = el('div', 'st-about-line')
+    line.appendChild(el('span', '', k))
+    line.appendChild(el('strong', '', v))
+    lines.appendChild(line)
+  }
+  addLine('技术栈', 'Electron ' + (info.electron || '—') + ' + Chromium ' + (info.chrome || '—') + ' + Node ' + (info.node || '—'))
+  addLine('渲染', 'Chromium 内置：桌面层 / 灵动岛 / 设置中心全自绘')
+  addLine('原生能力', 'C# 助手 DesktopSvc.exe（窗口枚举 / 图标隐藏 / 手势钩子）+ PowerShell 工具')
+  addLine('权限', info.admin ? '以管理员身份运行' : '普通用户运行')
+  addLine('助手', info.helper ? (info.helper.running ? '运行中' : '未运行') + (info.helper.mode ? '（' + info.helper.mode + '）' : '') : '未知')
+  addLine('多屏', (info.displays || 1) + ' 块显示器')
+  addLine('更新', scUpdateLine(info.update))
+  addLine('配置', 'settings.json（数据目录；可用下方「打开配置目录」定位）')
+  wrap.appendChild(lines)
+  const actions = el('div', 'st-about-actions')
+  const mk = (label, fn) => {
+    const b = el('button', 'st-btn', label)
+    b.type = 'button'
+    b.addEventListener('click', fn)
+    return b
+  }
+  actions.appendChild(mk('检查更新', async () => { await scRunAction('check-update'); scRender() }))
+  actions.appendChild(mk('打开发布页', async () => {
+    let url = GUIDE_DEFAULT_RELEASE_PAGE
+    try { if (info.update && info.update.releasePage) url = info.update.releasePage } catch {}
+    try { await window.desktop.openExternal(url) } catch {}
+  }))
+  actions.appendChild(mk('使用引导', () => { closeSettingsCenter(); openGuide() }))
+  actions.appendChild(mk('打开配置文件', async () => { await scRunAction('open-settings-file') }))
+  wrap.appendChild(actions)
+  return wrap
+}
+
+function scActionNode(item) {
+  const btn = el('button', 'st-btn' + (item.danger ? ' danger' : ''), item.btn || '执行')
+  btn.type = 'button'
+  const run = async () => {
+    btn.disabled = true
+    try {
+      const ok = await scRunAction(item.action)
+      if (ok && item.action !== 'quit') scRender()
+    } finally {
+      if (btn.isConnected) btn.disabled = false
+    }
+  }
+  if (item.action === 'reset-all') {
+    let armed = 0
+    btn.addEventListener('click', () => {
+      if (Date.now() > armed) {
+        armed = Date.now() + 4000
+        btn.textContent = '再点一次确认'
+        btn.classList.add('danger')
+        setTimeout(() => {
+          if (Date.now() >= armed && btn.isConnected) {
+            btn.textContent = item.btn || '执行'
+            btn.classList.remove('danger')
+          }
+        }, 4100)
+        return
+      }
+      run()
+    })
+  } else {
+    btn.addEventListener('click', run)
+  }
+  return scRow(item, btn)
+}
+
+function scItemNode(item) {
+  const kind = item.kind || 'info'
+  if (kind === 'theme') return scThemeNode(item)
+  if (kind === 'wallpaper') return scWallpaperNode(item)
+  if (kind === 'pinned') return scPinnedNode(item)
+  if (kind === 'list') return scQuickNode(item)
+  if (kind === 'shortcuts') return scShortcutsNode(item)
+  if (kind === 'about') return scAboutNode(item)
+  if (kind === 'action') return scActionNode(item)
+
+  if (kind === 'toggle') {
+    const checked = item.get ? !!item.get() : !!scRead(item.path)
+    const btn = scToggle(checked, async (next) => {
+      btn.disabled = true
+      try {
+        if (item.set) await item.set(next)
+        else await scWrite(item.path, next)
+      } finally {
+        if (btn.isConnected) btn.disabled = false
+      }
+      scRender()
+    })
+    if (item.id === 'autostart') {
+      window.desktop.getAutostart().then((r) => {
+        sc.autostart = !!(r && r.ok && r.enabled)
+        if (btn.isConnected) {
+          btn.classList.toggle('on', sc.autostart)
+          btn.setAttribute('aria-checked', sc.autostart ? 'true' : 'false')
+        }
+      }).catch(() => {})
+    }
+    return scRow(item, btn)
+  }
+
+  if (kind === 'segmented') {
+    const raw = item.get ? item.get() : scRead(item.path)
+    const cur = raw === undefined || raw === null ? '' : String(raw)
+    return scRow(item, scSeg(item.options || [], cur, async (v) => {
+      try {
+        if (item.set) await item.set(v)
+        else {
+          await scWrite(item.path, v)
+          if (item.after) item.after(v)
+        }
+      } finally {
+        scRender()
+      }
+    }))
+  }
+
+  if (kind === 'slider') {
+    const raw = item.get ? item.get() : scRead(item.path)
+    const def = item.def != null ? item.def : item.min || 0
+    const n = Number(raw)
+    const value = Number.isFinite(n) ? n : def
+    return scRow(item, scSlider({
+      min: item.min,
+      max: item.max,
+      step: item.step || 1,
+      value,
+      unit: item.unit || '',
+      onInput: (v) => {
+        if (item.set) item.set(v)
+        else scWrite(item.path, v)
+      },
+    }))
+  }
+
+  return scRow(item, null)
+}
+
+/* ── 外框 / 导航 / 搜索 ────────────────────────────────── */
+/** 分类条目：任务栏的开关来自 boot 作用域里的 TASKBAR_ITEMS，渲染时再取 */
+function scCatItems(cat) {
+  if (cat.id === 'taskbar') return [...scTaskbarItems(), ...cat.items]
+  return cat.items
+}
+
+function scMatches(item, q) {
+  const hay = [item.label || '', item.desc || '', item.keywords || '']
+    .concat((item.options || []).map((o) => o.label || ''))
+    .join(' ')
+    .toLowerCase()
+  return hay.includes(q)
+}
+
+function scRender() {
+  const modal = document.getElementById('settings-modal')
+  if (!modal) return
+  modal.classList.toggle('hidden', !sc.open)
+  if (!sc.open) return
+  const nav = modal.querySelector('#st-nav')
+  if (nav) {
+    nav.innerHTML = ''
+    for (const cat of SC_CATS) {
+      const active = sc.tab === cat.id && !sc.query.trim()
+      const b = el('button', 'st-nav-item' + (active ? ' on' : ''))
+      b.type = 'button'
+      b.dataset.tab = cat.id
+      b.innerHTML = svgIcon(cat.icon) + '<span>' + cat.label + '</span>'
+      b.addEventListener('click', () => {
+        sc.tab = cat.id
+        sc.query = ''
+        sc.picker = false
+        const s = modal.querySelector('#st-search')
+        if (s) s.value = ''
+        scRender()
+      })
+      nav.appendChild(b)
+    }
+  }
+  const q = sc.query.trim().toLowerCase()
+  const cur = SC_CATS.find((c) => c.id === sc.tab) || SC_CATS[0]
+  const title = modal.querySelector('.st-title')
+  if (title) title.textContent = q ? '搜索「' + sc.query.trim() + '」' : cur.label
+  const list = modal.querySelector('#st-list')
+  if (!list) return
+  list.innerHTML = ''
+  if (q) {
+    const hits = []
+    for (const cat of SC_CATS) for (const item of scCatItems(cat)) if (scMatches(item, q)) hits.push(item)
+    if (!hits.length) list.appendChild(el('div', 'st-empty', '没有找到匹配的设置项'))
+    for (const item of hits) list.appendChild(scItemNode(item))
+    return
+  }
+  for (const item of scCatItems(cur)) list.appendChild(scItemNode(item))
+}
+
+function openSettingsCenter(tab) {
+  sc.tab = tab === 'dock' ? 'dock' : 'appearance'
+  sc.query = ''
+  sc.picker = false
+  sc.open = true
+  const modal = document.getElementById('settings-modal')
+  if (modal) {
+    const s = modal.querySelector('#st-search')
+    if (s) s.value = ''
+  }
+  scRender()
+}
+
+function closeSettingsCenter() {
+  if (!sc.open) return
+  sc.open = false
+  sc.picker = false
+  scRender()
+}
+
+function bindSettingsCenter() {
+  const modal = document.getElementById('settings-modal')
+  if (!modal || modal.dataset.bound) return
+  modal.dataset.bound = '1'
+  modal.addEventListener('mousedown', (e) => {
+    if (e.target === modal) closeSettingsCenter()
+  })
+  const close = modal.querySelector('.st-close')
+  if (close) close.addEventListener('click', closeSettingsCenter)
+  const search = modal.querySelector('#st-search')
+  if (search) {
+    search.addEventListener('input', () => {
+      sc.query = search.value || ''
+      sc.picker = false
+      scRender()
+    })
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !sc.open) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (sc.picker) { sc.picker = false; scRender(); return }
+    closeSettingsCenter()
+  }, true)
+  try {
+    window.desktop.onUpdateState((u) => {
+      window.__scInfo = window.__scInfo || {}
+      window.__scInfo.update = u
+      if (sc.open) scRender()
+    })
+  } catch {}
+}
+
+/* Dock 设置入口：右键 Dock 空白 / 点右端 ⚙ 入口都打开设置中心的 Dock 页（Tauri 风格） */
+function showDockSettingsMenu() {
+  openSettingsCenter('dock')
+}
+
+function openDockSettings() {
+  openSettingsCenter('dock')
+}
+
 
 // 错误边界接管启动：boot 抛错 / 超时不返回时由 index.html 的内联守卫弹「可恢复」浮层；守卫缺失时按原行为直接启动
 if (window.__shellGuard) window.__shellGuard.run(boot)
