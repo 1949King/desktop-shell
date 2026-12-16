@@ -106,7 +106,9 @@ html:has(body.wall-transparent) { background: transparent !important; }
 html { background: transparent; }
 /* 透明模式下 backdrop-filter 采样不到任何内容（壁纸在别的进程窗口），
    且焦点/层级切换时其合成面易陈旧成白色残影；统一关闭，保留半透明底色。 */
-body.wall-transparent * { backdrop-filter: none !important; }
+body.wall-transparent *,
+body.wall-transparent *::before,
+body.wall-transparent *::after { backdrop-filter: none !important; }
 #wallpaper-scrim {
   position: fixed; inset: 0;
   background: linear-gradient(180deg, rgba(4, 10, 20, 0.42) 0%, rgba(4, 10, 20, 0.08) 40%, rgba(4, 10, 20, 0.46) 100%);
@@ -270,12 +272,7 @@ body.wall-transparent * { backdrop-filter: none !important; }
     box-shadow .4s var(--ease), transform .4s var(--ease-spring);
   overflow: hidden;
 }
-/* 顶部高光：玻璃质感（对标 ColorOS 流体云 / 灵动岛） */
-.fc-inner::before {
-  content: ''; position: absolute; inset: 0; border-radius: inherit;
-  pointer-events: none;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12), transparent 46%);
-}
+/* 光照层（sheen / shine / edge）与镜面描边由文件末尾「GlassDock 风格玻璃质感」段统一提供 */
 .fc-dot {
   width: 7px; height: 7px; border-radius: 50%;
   background: #6fa8ff; flex: 0 0 auto;
@@ -784,7 +781,8 @@ body[data-theme="contrast"] .widget,
 body[data-theme="contrast"] .sheet,
 body[data-theme="contrast"] #dock { background: rgba(6, 8, 12, 0.97) !important; border-color: rgba(255, 255, 255, 0.5) !important; }
 body[data-theme="contrast"] .widget,
-body[data-theme="contrast"] #dock { backdrop-filter: none !important; }
+body[data-theme="contrast"] #dock,
+body[data-theme="contrast"] #dock::before { backdrop-filter: none !important; }
 
 /* ── 性能档（阶段 4）：动画期间 / 省电档关掉毛玻璃 ───────────── */
 body.animating:not([data-perf-tier="high"]) .sheet,
@@ -792,9 +790,12 @@ body.animating:not([data-perf-tier="high"]) .sheet *,
 body.animating:not([data-perf-tier="high"]) .fluid-cloud,
 body.animating:not([data-perf-tier="high"]) .fluid-cloud *,
 body.animating:not([data-perf-tier="high"]) #dock,
-body.animating:not([data-perf-tier="high"]) #dock * { backdrop-filter: none !important; }
+body.animating:not([data-perf-tier="high"]) #dock *,
+body.animating:not([data-perf-tier="high"]) #dock::before { backdrop-filter: none !important; }
 /* 省电档：全程无毛玻璃、停掉装饰动画 */
-body[data-perf-tier="low"] * { backdrop-filter: none !important; }
+body[data-perf-tier="low"] *,
+body[data-perf-tier="low"] *::before,
+body[data-perf-tier="low"] *::after { backdrop-filter: none !important; }
 body[data-perf-tier="low"] .widget,
 body[data-perf-tier="low"] .fc-wave i { animation: none !important; }
 
@@ -1008,11 +1009,17 @@ body[data-widget-theme="clear"] .widget { background: rgba(255, 255, 255, 0.04);
   position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
   display: flex; align-items: flex-end; gap: var(--dock-gap, 10px);
   padding: 10px 16px 12px; border-radius: var(--ds-radius-xl);
-  /* 轻玻璃：面板色低透明度 + 顶部高光，而不是纯白蒙层 */
-  background: linear-gradient(180deg, rgba(37, 44, 56, 0.60), rgba(30, 36, 47, 0.44));
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  backdrop-filter: blur(24px) saturate(1.45);
-  box-shadow: var(--ds-shadow-3), var(--ds-inset-hi);
+  /* v0.6.8 玻璃升级（参考 GlassDock）：中性薄染 → 体渐变 → 顶部 sheen → 左上 shine。
+     光层写在自身 background 上（位于内容之下）；描边走 #dock::after，镜片渐进模糊走 #dock::before。
+     具体令牌与规则见文件末尾「GlassDock 风格玻璃质感」段。 */
+  background-color: var(--gd-tint);
+  background-image:
+    radial-gradient(55% 110% at 18% -10%, var(--gd-shine) 0%, transparent 70%),
+    linear-gradient(180deg, var(--gd-sheen) 0%, transparent 40%),
+    linear-gradient(180deg, var(--gd-fill-a) 0%, var(--gd-fill-b) 100%);
+  border: 1px solid transparent;
+  backdrop-filter: blur(var(--gd-blur-rim)) saturate(1.55) brightness(1.04);
+  box-shadow: var(--ds-shadow-3), 0 2px 10px rgba(0, 0, 0, 0.22);
   z-index: 25;
 }
 .dock-item {
@@ -2291,8 +2298,9 @@ body[data-theme="light"] .brand-name { color: rgba(20, 26, 36, 0.94); }
 
 /* 玻璃面板：白色玻璃替代深色玻璃 */
 body[data-theme="light"] #dock {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.78), rgba(244, 247, 251, 0.62));
-  border-color: rgba(23, 27, 36, 0.10);
+  /* 浅色同样走 GlassDock 分层：只换薄染底色（光层图沿用 --gd-* 浅色令牌） */
+  background-color: rgba(244, 246, 250, 0.58);
+  border-color: transparent;
 }
 body[data-theme="light"] .dock-item { background: rgba(23, 27, 36, 0.05); }
 body[data-theme="light"] .dock-item:hover { background: rgba(23, 27, 36, 0.10); }
@@ -3090,3 +3098,156 @@ body.secondary-display #settings-modal { display: none; }
   word-break: break-word;
 }
 .st-about-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; }
+
+/* ════════════════════════════════════════════════════════════════════
+   v0.6.8 · GlassDock 风格玻璃质感
+   参考 RC014/GlassDock 的分层玻璃配方（数值按 GlassOpacity .43 / Highlights .45 折算）：
+     ① 透镜底图：边缘清透、往中心逐渐柔化（GlassDock 用屏幕采样的折射+渐进模糊；
+        这里用「边缘轻模糊 backdrop-filter + 内层 mask 渐进模糊」近似，无需截屏）
+     ② GlassTint   中性薄染             rgba(28,28,32,.43)
+     ③ GlassFill   体渐变（上亮下暗）    白 .055 → .018
+     ④ GlassEdge   内缘柔光（左上受光）
+     ⑤ GlassSheen  顶部垂直高光（到 40% 渐隐）
+     ⑥ GlassShine  左上角径向反光（中心 18% / -10%，半径 55%×110%）
+     ⑦ GlassRim    1px 对角镜面描边（左上最亮 → 两侧隐去 → 右下收光），带一丝冷/暖色散
+   —— #dock：②③⑤⑥ 写在自身 background（内容之下），① 走 ::before，⑦ 走 ::after；
+   —— 其余玻璃面：保留各自原有底色（主题 / 外观微调对 background 的覆盖继续生效），
+      ③④⑤⑥ 走 ::before（z-index:-1，位于底色之上、内容之下），⑦ 走 ::after。
+   ════════════════════════════════════════════════════════════════════ */
+:root {
+  --gd-tint: rgba(28, 28, 32, 0.43);
+  --gd-fill-a: rgba(255, 255, 255, 0.055);
+  --gd-fill-b: rgba(255, 255, 255, 0.018);
+  --gd-sheen: rgba(255, 255, 255, 0.10);
+  --gd-shine: rgba(255, 255, 255, 0.085);
+  --gd-glow-hi: rgba(255, 255, 255, 0.11);
+  --gd-glow-lo: rgba(255, 255, 255, 0.045);
+  --gd-glow: rgba(255, 255, 255, 0.035);
+  --gd-rim-1: rgba(255, 255, 255, 0.34);
+  --gd-rim-1b: rgba(186, 224, 255, 0.15);
+  --gd-rim-2: rgba(255, 255, 255, 0.04);
+  --gd-rim-3b: rgba(255, 238, 210, 0.07);
+  --gd-rim-3: rgba(255, 255, 255, 0.17);
+  --gd-blur-rim: 5px;
+  --gd-blur-core: 18px;
+  --gd-sat: 1.65;
+}
+body[data-theme="light"] {
+  --gd-fill-a: rgba(255, 255, 255, 0.16);
+  --gd-fill-b: rgba(255, 255, 255, 0.05);
+  --gd-sheen: rgba(255, 255, 255, 0.18);
+  --gd-shine: rgba(255, 255, 255, 0.14);
+  --gd-glow-hi: rgba(255, 255, 255, 0.55);
+  --gd-glow-lo: rgba(255, 255, 255, 0.10);
+  --gd-glow: rgba(255, 255, 255, 0.06);
+  --gd-rim-1: rgba(255, 255, 255, 0.92);
+  --gd-rim-1b: rgba(214, 236, 255, 0.55);
+  --gd-rim-2: rgba(23, 27, 36, 0.06);
+  --gd-rim-3b: rgba(206, 226, 255, 0.30);
+  --gd-rim-3: rgba(255, 255, 255, 0.74);
+}
+
+/* ① Dock 镜片：边缘保留清晰底图（5px 轻模糊），往里 20px 渐入 18px 柔化 —— 对应 GlassDock 的
+   「rim 清晰、中心变厚变柔」。::before 落在 Dock 自身背景之上、图标之下。 */
+#dock::before {
+  content: '';
+  position: absolute; inset: 3px;
+  border-radius: calc(var(--ds-radius-xl) - 3px);
+  pointer-events: none;
+  z-index: -1;
+  backdrop-filter: blur(var(--gd-blur-core)) saturate(var(--gd-sat)) brightness(1.06);
+  /* 只用 -webkit-mask 系（Chromium 里与标准 mask 是同一套属性，标准简写会把 composite 重置掉） */
+  -webkit-mask:
+    linear-gradient(90deg, transparent 0, #000 20px, #000 calc(100% - 20px), transparent 100%),
+    linear-gradient(180deg, transparent 0, #000 14px, #000 calc(100% - 14px), transparent 100%);
+  -webkit-mask-composite: source-in;
+}
+
+/* ③④⑤⑥ 光照层 + 色彩提亮：其它玻璃面共用 */
+.widget,
+.pack-card,
+.sheet,
+.taskbar,
+.st-panel,
+.fc-inner { position: relative; }
+
+.widget::before,
+.pack-card::before,
+.sheet::before,
+.taskbar::before,
+.st-panel::before,
+.fc-inner::before {
+  content: '';
+  position: absolute; inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: -1;
+  background:
+    radial-gradient(55% 110% at 18% -10%, var(--gd-shine) 0%, transparent 70%),
+    linear-gradient(180deg, var(--gd-sheen) 0%, transparent 40%),
+    linear-gradient(180deg, var(--gd-fill-a) 0%, var(--gd-fill-b) 100%);
+  box-shadow:
+    inset 1.5px 1.5px 4px var(--gd-glow-hi),
+    inset -1.5px -1.5px 4px var(--gd-glow-lo),
+    inset 0 0 22px var(--gd-glow);
+}
+
+/* ⑦ 1px 对角镜面描边（带一丝色散冷/暖偏移）：用 mask 挖出 1px 环，跟随各自圆角 */
+#dock::after,
+.widget::after,
+.pack-card::after,
+.sheet::after,
+.taskbar::after,
+.st-panel::after,
+.fc-inner::after {
+  content: '';
+  position: absolute; inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 3;
+  padding: 1px;
+  background: linear-gradient(135deg,
+    var(--gd-rim-1) 0%,
+    var(--gd-rim-1b) 12%,
+    var(--gd-rim-2) 38%,
+    var(--gd-rim-2) 62%,
+    var(--gd-rim-3b) 88%,
+    var(--gd-rim-3) 100%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+}
+
+/* 各玻璃面的通透度 / 饱和：描边交给 ::after，原均匀描边置透明。
+   ① Dock = 清玻璃（rim 5px → 芯 18px 渐进模糊，图标大、不需要靠磨砂保可读）；
+   ② 承载文字的玻璃面（卡片 / 抽屉 / 灵动岛 / 任务栏 / 设置中心）保留较厚的柔化并略压一点亮度，
+      抵消新增白色光层带来的提亮，避免彩色壁纸上小字对比度下降（GlassDock 的有字面板同样另加 frosted）。 */
+.widget {
+  border-color: transparent;
+  backdrop-filter: blur(22px) saturate(1.55) brightness(0.96);
+}
+.pack-card {
+  border-color: transparent;
+  backdrop-filter: blur(18px) saturate(1.55) brightness(0.96);
+}
+.taskbar {
+  border-color: transparent;
+  backdrop-filter: blur(20px) saturate(1.55) brightness(0.97);
+}
+.sheet {
+  border-color: transparent;
+  backdrop-filter: blur(30px) saturate(1.5) brightness(0.98);
+}
+.fc-inner {
+  border-color: transparent;
+  backdrop-filter: blur(20px) saturate(1.6) brightness(0.94);
+}
+/* 设置中心：原来是实心深色面板，改成大块玻璃（薄染 + 柔化 + 描边）；大面积读字界面保留 86% 实体底保可读 */
+.st-panel {
+  border-color: transparent;
+  background-color: color-mix(in srgb, var(--surface-solid) 86%, transparent);
+  backdrop-filter: blur(26px) saturate(1.5);
+}
+
+/* Dock 悬停放大 / 拖拽时把该项抬到镜面描边（::after z-index:3）之上，避免 1px 描边压过悬浮提示 */
+.dock-item:hover,
+.dock-item.dock-dragging { z-index: 6; }
