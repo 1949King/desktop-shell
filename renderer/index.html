@@ -343,6 +343,24 @@
     </div>
   </section>
 
+  <!-- 设置中心（Tauri 风格）：外观 / Dock；右键 Dock 空白或点右端齿轮打开 -->
+  <section id="settings-modal" class="hidden">
+    <div class="st-panel">
+      <aside class="st-nav">
+        <div class="st-brand"><span class="st-brand-dot"></span>设置</div>
+        <button class="st-nav-item on" data-tab="appearance" type="button">外观</button>
+        <button class="st-nav-item" data-tab="dock" type="button">Dock</button>
+      </aside>
+      <section class="st-body">
+        <header class="st-head">
+          <div class="st-title">外观</div>
+          <button class="st-close" type="button" title="关闭（Esc）">×</button>
+        </header>
+        <div class="st-list"></div>
+      </section>
+    </div>
+  </section>
+
   <!-- 全局错误边界：外置脚本，必须先于 app.js 执行（严格 CSP 下不再允许内联脚本） -->
   <script src="./boot-guard.js"></script>
   <script src="./app.js"></script>

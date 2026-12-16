@@ -6820,45 +6820,285 @@ async function toggleDockAutoHide() {
   toast(next ? 'Dock 已设为自动隐藏：鼠标靠近边缘滑出' : 'Dock 已恢复固定显示')
 }
 
-/* Dock 设置菜单：右键 Dock 空白 / 点右端 ⚙ 入口都走这里 */
-function showDockSettingsMenu(x, y) {
-  const size = dockSizeKey()
-  const gap = dockGapValue()
-  const pos = (state.settings && state.settings.dockPosByDisplay && iconLayout.displayId
-    && state.settings.dockPosByDisplay[iconLayout.displayId])
-    || (state.settings && state.settings.dockPos) || 'bottom'
-  const auto = !!(state.settings && state.settings.dockAutoHide)
-  showMenuAt(x, y, (addItem, addSep, addLabel) => {
-    addLabel('Dock 设置')
-    addItem('图标大小', null, {
-      submenu: (add) => {
-        for (const d of DOCK_SIZE_DEFS) add((size === d.key ? '✓ ' : '') + d.name, () => setDockIconSize(d.key))
-      },
-    })
-    addItem('图标间距', null, {
-      submenu: (add) => {
-        for (const g of DOCK_GAP_DEFS) add((gap === g.value ? '✓ ' : '') + g.name + '（' + g.value + 'px）', () => setDockGap(g.value))
-      },
-    })
-    addItem('位置', null, {
-      submenu: (add) => {
-        add((pos === 'bottom' ? '✓ ' : '') + '屏幕底部', () => setDockPos('bottom'))
-        add((pos === 'left' ? '✓ ' : '') + '屏幕左侧', () => setDockPos('left'))
-        add((pos === 'right' ? '✓ ' : '') + '屏幕右侧', () => setDockPos('right'))
-      },
-    })
-    addItem((auto ? '✓ ' : '') + '自动隐藏', () => toggleDockAutoHide())
-  })
+/* ── 设置中心（Tauri 风格）：外观 / Dock ───────────────────────
+   右键 Dock 空白、点 Dock 右端齿轮都打开这里；所有项直接落到既有字段
+   （theme / perfTier / wall / uiTune / dock*），改了立即生效并持久化。 */
+const sc = { tab: 'appearance', open: false }
+
+const SC_THEME_META = {
+  deep: { desc: '深蓝夜色，默认', swatch: 'linear-gradient(135deg,#16233d,#0c1830)' },
+  light: { desc: '浅色磨砂', swatch: 'linear-gradient(135deg,#f4f7fc,#dfe7f3)' },
+  minimal: { desc: '纯灰无装饰', swatch: 'linear-gradient(135deg,#23262c,#15171b)' },
+  warm: { desc: '暖棕米色', swatch: 'linear-gradient(135deg,#4a3a2c,#2a211b)' },
+  contrast: { desc: '纯黑高可读', swatch: 'linear-gradient(135deg,#0b0d10,#000)' },
 }
 
-/** 点右端 ⚙：菜单贴着入口弹出（placeMenuAt 会把超出的部分夹回视口内） */
-function openDockSettings(anchor) {
-  if (!anchor) return
-  const r = anchor.getBoundingClientRect()
-  const side = document.body.classList.contains('dock-left') || document.body.classList.contains('dock-right')
-  const x = side ? Math.round(r.right + 8) : Math.round(r.left)
-  const y = Math.round(r.top)
-  showDockSettingsMenu(x, y)
+function scSave(patch) {
+  try { window.desktop.settingsSet(patch).catch(() => {}) } catch {}
+}
+
+function scRow(label, desc, control, opts = {}) {
+  const row = el('div', 'st-row' + (opts.block ? ' st-row--block' : ''))
+  if (!opts.noText) {
+    const text = el('div', 'st-text')
+    text.appendChild(el('div', 'st-label', label))
+    if (desc) text.appendChild(el('div', 'st-desc', desc))
+    row.appendChild(text)
+  }
+  if (control) row.appendChild(control)
+  return row
+}
+
+function scSeg(options, current, onChange) {
+  const seg = el('div', 'st-seg')
+  for (const o of options) {
+    const b = el('button', current === o.value ? 'on' : '', o.label)
+    b.type = 'button'
+    b.addEventListener('click', () => onChange(o.value))
+    seg.appendChild(b)
+  }
+  return seg
+}
+
+function scToggle(checked, onChange) {
+  const b = el('button', 'st-switch' + (checked ? ' on' : ''))
+  b.type = 'button'
+  b.setAttribute('role', 'switch')
+  b.setAttribute('aria-checked', checked ? 'true' : 'false')
+  b.appendChild(el('span', 'st-knob'))
+  b.addEventListener('click', () => onChange(!checked))
+  return b
+}
+
+function scSlider({ min, max, step = 1, value, unit = '', onInput }) {
+  const wrap = el('div', 'st-slider')
+  const range = document.createElement('input')
+  range.type = 'range'
+  range.min = min
+  range.max = max
+  range.step = step
+  range.value = value
+  const val = el('span', 'st-slider-value', value + unit)
+  range.addEventListener('input', () => {
+    val.textContent = range.value + unit
+    onInput(Number(range.value))
+  })
+  wrap.appendChild(range)
+  wrap.appendChild(val)
+  return wrap
+}
+
+function scTune(key, value) {
+  if (!state.settings.uiTune || typeof state.settings.uiTune !== 'object') state.settings.uiTune = {}
+  state.settings.uiTune[key] = value
+  applyUiTune()
+  cloudFit()
+  uiTuneScheduleSave()
+}
+
+function scRenderAppearance(list) {
+  // 主题（五套配色卡片）
+  const curTheme = (state.settings && state.settings.theme) || 'deep'
+  const grid = el('div', 'st-themes')
+  for (const t of THEMES) {
+    const meta = SC_THEME_META[t.key] || { desc: '', swatch: '#222' }
+    const card = el('button', 'st-theme' + (curTheme === t.key ? ' on' : ''))
+    card.type = 'button'
+    const sw = el('div', 'st-theme-swatch')
+    sw.style.background = meta.swatch
+    card.appendChild(sw)
+    card.appendChild(el('div', 'st-theme-name', t.name))
+    card.appendChild(el('div', 'st-theme-desc', meta.desc))
+    if (curTheme === t.key) card.appendChild(el('span', 'st-theme-check', '✓'))
+    card.addEventListener('click', () => {
+      state.settings.theme = t.key
+      applyTheme()
+      scSave({ theme: t.key })
+      scRender()
+      toast('主题：' + t.name)
+    })
+    grid.appendChild(card)
+  }
+  list.appendChild(scRow('主题', '整套配色与背景，立刻生效', grid, { block: true }))
+
+  // 性能档位
+  const curPerf = (state.settings && state.settings.perfTier) || 'balanced'
+  list.appendChild(scRow('性能档位', '省电档会关闭模糊与动效，低配机更顺',
+    scSeg([
+      { value: 'high', label: '流畅优先' },
+      { value: 'balanced', label: '平衡' },
+      { value: 'low', label: '省电' },
+    ], curPerf, (v) => {
+      state.settings.perfTier = v
+      applyPerfTier()
+      scSave({ perfTier: v })
+      scRender()
+    })))
+
+  // 壁纸
+  const wpBtn = el('button', 'st-btn', '选择图片')
+  wpBtn.type = 'button'
+  wpBtn.addEventListener('click', async () => {
+    try {
+      const r = await window.desktop.wallPickImage()
+      if (r && r.ok) {
+        wall.mode = 'custom'
+        wall.url = r.url
+        await window.desktop.wallSetMode('custom')
+        await applyWallpaper()
+      }
+    } catch {}
+    scRender()
+  })
+  list.appendChild(scRow('壁纸', '选一张本地图片，或让第三方动态壁纸透出来', wpBtn))
+
+  // 透明壁纸模式
+  const transparent = wall.mode === 'transparent'
+  list.appendChild(scRow('透明壁纸模式', '不画自己的壁纸，给 Wallpaper Engine 等让位',
+    scToggle(transparent, async (next) => {
+      await setWallMode(next ? 'transparent' : 'system')
+      scRender()
+    })))
+
+  // 外观微调（对应 Tauri 外观页：Dock 间距 + 灵动岛四项）
+  const wanted = ['dockGap', 'islandRadius', 'islandAlpha', 'islandWidth', 'islandDamping']
+  for (const key of wanted) {
+    const def = UI_TUNE_DEFS.find((d) => d.key === key)
+    if (!def) continue
+    const label = key === 'dockGap' ? 'Dock 图标间距' : '灵动岛' + def.name
+    const desc = key === 'islandDamping' ? '小 = 回弹明显，大 = 干脆利落' : ''
+    list.appendChild(scRow(label, desc, scSlider({
+      min: def.min,
+      max: def.max,
+      step: 1,
+      value: uiTuneValue(def),
+      unit: def.unit || '',
+      onInput: (v) => scTune(key, v),
+    })))
+  }
+}
+
+function scRenderDock(list) {
+  const pos = (() => {
+    const id = iconLayout.displayId
+    const by = (state.settings && state.settings.dockPosByDisplay) || {}
+    return (id && by[id]) || (state.settings && state.settings.dockPos) || 'bottom'
+  })()
+  list.appendChild(scRow('位置', '贴边方向，多屏按显示器分别记忆',
+    scSeg([
+      { value: 'bottom', label: '屏幕底部' },
+      { value: 'left', label: '屏幕左侧' },
+      { value: 'right', label: '屏幕右侧' },
+    ], pos, async (v) => {
+      await setDockPos(v)
+      scRender()
+    })))
+
+  const size = dockSizeKey()
+  list.appendChild(scRow('图标尺寸', '',
+    scSeg(DOCK_SIZE_DEFS.map((d) => ({ value: d.key, label: d.name + '（' + d.item + '）' })), size, async (v) => {
+      await setDockIconSize(v)
+      scRender()
+    })))
+
+  list.appendChild(scRow('图标间距', '', scSlider({
+    min: 2,
+    max: 24,
+    step: 1,
+    value: dockGapValue(),
+    unit: 'px',
+    onInput: (v) => setDockGap(v),
+  })))
+
+  list.appendChild(scRow('自动隐藏', '鼠标离开后收起，贴边滑出',
+    scToggle(!!(state.settings && state.settings.dockAutoHide), async (next) => {
+      await toggleDockAutoHide()
+      scRender()
+    })))
+
+  // 固定应用
+  const pins = el('div', 'st-pins')
+  if (!lastDockPicked.length) pins.appendChild(el('div', 'st-empty', 'Dock 上还没有固定应用'))
+  for (const app of lastDockPicked) {
+    const row = el('div', 'st-pin')
+    if (app.icon) {
+      const img = new Image()
+      img.src = app.icon
+      img.draggable = false
+      row.appendChild(img)
+    } else {
+      row.appendChild(el('span', 'st-pin-letter', (app.name || '?').trim().charAt(0)))
+    }
+    row.appendChild(el('span', 'st-pin-name', app.name || '应用'))
+    const rm = el('button', '', '移除')
+    rm.type = 'button'
+    rm.addEventListener('click', async () => {
+      await unpinDockApp(app)
+      scRender()
+    })
+    row.appendChild(rm)
+    pins.appendChild(row)
+  }
+  list.appendChild(scRow('固定应用', 'Dock 上常驻的入口；右键图标可固定 / 取消固定', pins, { block: true }))
+}
+
+function scRender() {
+  const modal = document.getElementById('settings-modal')
+  if (!modal) return
+  modal.classList.toggle('hidden', !sc.open)
+  if (!sc.open) return
+  for (const b of modal.querySelectorAll('.st-nav-item')) b.classList.toggle('on', b.dataset.tab === sc.tab)
+  const title = modal.querySelector('.st-title')
+  if (title) title.textContent = sc.tab === 'dock' ? 'Dock' : '外观'
+  const list = modal.querySelector('.st-list')
+  if (!list) return
+  list.innerHTML = ''
+  if (sc.tab === 'dock') scRenderDock(list)
+  else scRenderAppearance(list)
+}
+
+function openSettingsCenter(tab) {
+  sc.tab = tab === 'dock' ? 'dock' : 'appearance'
+  sc.open = true
+  scRender()
+}
+
+function closeSettingsCenter() {
+  if (!sc.open) return
+  sc.open = false
+  scRender()
+}
+
+function bindSettingsCenter() {
+  const modal = document.getElementById('settings-modal')
+  if (!modal || modal.dataset.bound) return
+  modal.dataset.bound = '1'
+  modal.addEventListener('mousedown', (e) => {
+    if (e.target === modal) closeSettingsCenter()
+  })
+  const close = modal.querySelector('.st-close')
+  if (close) close.addEventListener('click', closeSettingsCenter)
+  for (const b of modal.querySelectorAll('.st-nav-item')) {
+    b.addEventListener('click', () => {
+      sc.tab = b.dataset.tab === 'dock' ? 'dock' : 'appearance'
+      scRender()
+    })
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && sc.open) {
+      e.stopPropagation()
+      closeSettingsCenter()
+    }
+  }, true)
+}
+
+/* Dock 设置入口：右键 Dock 空白 / 点右端 ⚙ 入口都打开设置中心的 Dock 页（Tauri 风格） */
+function showDockSettingsMenu() {
+  openSettingsCenter('dock')
+}
+
+function openDockSettings() {
+  openSettingsCenter('dock')
 }
 
 let trayMenuSeq = 0 // 托盘浮层每次右键 +1：等窗口列表期间又右键了别处，旧请求作废
@@ -7978,6 +8218,7 @@ function toggleTaskbarCustom() {
   playFirstLaunchIfDue().catch(() => {})
   // 关于面板 / 使用引导（2026-12-05）：绑定按钮；没看过引导且没关「自动显示」时自动弹一次
   bindAboutGuide()
+  bindSettingsCenter()
   openGuideIfDue().catch(() => {})
 }
 
@@ -8069,7 +8310,7 @@ function bindFileDragOut(el, getPath, send) {
    主进程浮起后由这里按指针下的元素决定：落在壳自己的可交互元素上就接管点击，否则让点击穿到应用。
    面板 / 浮层 / 弹窗打开时整窗接管——滚轮收起与遮罩点击必须留在壳里
    （Windows 上穿透只转发鼠标移动，不转发滚轮）。 */
-const SHELL_HIT = '#fluid-cloud, #dock, .dk-item, .file-tile, .widget, #widget-add, #edge-top, #edge-bottom, #edge-right, #drawer, #shade, #niagara, #clip, #traypop, #cmenu, #file-modal, #about-modal, #guide-modal, #recover'
+const SHELL_HIT = '#fluid-cloud, #dock, .dk-item, .file-tile, .widget, #widget-add, #edge-top, #edge-bottom, #edge-right, #drawer, #shade, #niagara, #clip, #traypop, #cmenu, #file-modal, #about-modal, #guide-modal, #settings-modal, #recover'
 let shellThrough = false      // 当前是否已请求穿透（true = 点击落到下面的应用）
 let shellAboveApps = false    // 主进程确认过「有应用压在壳之上」；否则壳就是最上层桌面，不需要沉层
 let throughBusy = false
@@ -8079,7 +8320,7 @@ let idleSinkTimer = 0
 
 function shellTakeover() {
   if (panel.current || trayPop.open) return true
-  for (const sel of ['#file-modal', '#about-modal', '#guide-modal', '#cmenu', '#recover']) {
+  for (const sel of ['#file-modal', '#about-modal', '#guide-modal', '#settings-modal', '#cmenu', '#recover']) {
     const node = document.querySelector(sel)
     if (node && !node.classList.contains('hidden')) return true
   }

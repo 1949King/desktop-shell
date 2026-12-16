@@ -17,6 +17,7 @@ _ud-test/
 _udd/
 _root_backup/
 _smoke/
+_runtime/
 
 # 日志
 *.log
