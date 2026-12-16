@@ -3163,13 +3163,12 @@ body[data-theme="light"] {
   -webkit-mask-composite: source-in;
 }
 
-/* ③④⑤⑥ 光照层 + 色彩提亮：其它玻璃面共用 */
-.widget,
+/* ③④⑤⑥ 光照层 + 色彩提亮：其它玻璃面共用。
+   只给原本 static 的两个容器补定位锚点（.pack-card / .st-panel）；
+   .widget / .fc-inner 本来就是 relative，.sheet / .taskbar 本来就是 fixed —— 这里绝对不能改它们的 position，
+   否则抽屉与沉浸栏会脱离视口固定定位（0.6.8 回归，已修）。 */
 .pack-card,
-.sheet,
-.taskbar,
-.st-panel,
-.fc-inner { position: relative; }
+.st-panel { position: relative; }
 
 .widget::before,
 .pack-card::before,
